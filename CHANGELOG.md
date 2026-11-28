@@ -5,6 +5,42 @@ All notable changes to Dawn are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-11-29
+
+### Added
+- **Radio standby, all year** (`power.dab_standby`, Display → Cool mode → Radio standby): the DAB decoder stops after
+  five minutes in which nothing uses the radio (no touch, controls or open control UI; no station, scan or DAB
+  diagnostics page; AirPlay or Bluetooth playing does not count), whatever the weather. It runs again 15 minutes
+  before any alarm on DAB or its light wake (`dab_standby_lead_minutes`), never stops while an alarm rings, is
+  snoozed or light-waking, and still wakes for DAB time without NTP or GPS. *Radio on* from standby takes a few
+  seconds. The bedtime readiness check now starts a decoder in standby (up to three minutes), tunes it to the
+  alarm's station and checks it is on air, instead of skipping the check.
+- **Heat protection** (`power.heat_protect`, on whatever cool mode says): after 30 s at 80 °C the screen goes black
+  with the backlight off (a tap shows the sleep clock, a second tap the face; the backup alarm stays armed), the
+  CPU is capped at 600 MHz, the radio stops unless a station is playing, and AirPlay and Bluetooth are stopped
+  unless they stream. Alarms ring as usual, lit and uncapped. It ends after 10 minutes below 70 °C and the
+  services start again. **At 90 °C for a minute Dawn powers off, even during an alarm**, after a warning on the
+  face; the next start says when and how hot. Shown under Diagnostics → System → Heat protection (with the last
+  seven days) and Display → Cool mode. New sudo rules let dawn-core stop and start shairport-sync and bluetooth.
+- Without a light sensor the brightness follows the sun's height (`display.brightness.sun_fallback`): the day level
+  with the sun 6° up, easing to the dimmest exactly at sunset (no step), up to a quarter dimmer by day under full
+  cloud (`overcast_dim_percent`).
+
+### Changed
+- **Every alarm and nap stops an hour after it first sounds, snoozes included** (`max_ring_minutes`, now counted
+  from the first sound, default and maximum 60; an alarm can stop sooner). A snooze no longer carries a ring past
+  it, a ring carried on after a restart keeps its end, and the face's own backup alarm stops at the same time.
+  Alarms on the old default of 30 minutes move to 60 once; config files move to version 2 (30 → 60).
+
+### Fixed
+- A light sensor that stops answering no longer leaves the brightness stuck at its last reading: after 5 s
+  without a reading it is let go, and a missing sensor is looked for every minute, so one wired up later is
+  found without a restart.
+- install.sh flushes the journal into `/var/log/journal` at once, so the persistent journal works before the
+  next reboot.
+- Tests: the supervisor tests no longer hang on a Raspberry Pi (a `sudo systemctl start` still starting when the
+  test's event loop closed).
+
 ## [0.3.1] - 2026-11-29
 
 ### Changed
