@@ -141,7 +141,12 @@ class BrightnessConfig(StrictModel):
     night_hysteresis_lux: float = Field(2.0, ge=0)
     post_sunset_cap_percent: int = Field(40, ge=1, le=100, description="Brightness cap in the hour after sunset.")
     post_sunset_cap_minutes: int = Field(60, ge=0, le=240)
-    sunset_night_palette: bool = Field(True, description="Use the night palette from sunset to sunrise (schedule).")
+    sunset_night_palette: bool = Field(True, description="Without a light sensor, use the night palette from sunset (or night_palette_from, if later) to sunrise.")
+    night_palette_from: str | None = Field(
+        "21:45",
+        description="The night palette waits for this time (HH:MM) every evening, sensor or not: from sunset until then the face "
+        "keeps its normal colours and background, at the night brightness. null = no wait (from sunset, or whenever the room is dark).",
+    )
     manual_override_until: Literal["sunrise", "forever"] = Field(
         "sunrise", description="Manual slider override lasts until the next sunrise, or forever."
     )
@@ -157,6 +162,11 @@ class BrightnessConfig(StrictModel):
             raise ValueError("curve points must be sorted by lux")
         return v
 
+    @field_validator("night_palette_from", mode="before")
+    @classmethod
+    def _night_from(cls, v: object) -> str | None:
+        return None if v is None else _time_of_day(v)
+
 
 def _hhmm(v: str) -> str:
     try:
@@ -166,6 +176,14 @@ def _hhmm(v: str) -> str:
     if not (0 <= h < 24 and 0 <= m < 60):
         raise ValueError(f"expected HH:MM, got {v!r}")
     return f"{h:02d}:{m:02d}"
+
+
+def _time_of_day(v: object) -> str:
+    if isinstance(v, int) and not isinstance(v, bool) and 0 <= v < 24 * 60:
+        v = f"{v // 60}:{v % 60}"  # YAML 1.1 reads an unquoted 22:30 as the number 1350 (base 60)
+    if not isinstance(v, str):
+        raise ValueError(f"expected HH:MM, got {v!r}")
+    return _hhmm(v)
 
 
 class SleepConfig(StrictModel):
@@ -188,16 +206,12 @@ class SleepConfig(StrictModel):
     level_percent: int = Field(72, ge=10, le=100, description="Brightness of the sleep clock's amber, in the pixels (on top of the backlight).")
     backlight_percent: int | None = Field(None, ge=0, le=100, description="Backlight while asleep (null = the backlight minimum).")
     screen_off: bool = Field(False, description="Backlight fully off on a black screen while asleep; a tap shows the sleep clock for 10 s, a second tap the full face.")
-    wake_percent: int = Field(15, ge=1, le=100, description="Brightness of a tap-to-wake while asleep or in the night palette.")
+    wake_percent: int = Field(15, ge=1, le=100, description="Brightness of a tap-to-wake (and of a ring) while asleep or at night: a dark room, or after sunset without a light sensor.")
 
     @field_validator("start", "end", mode="before")
     @classmethod
     def _time(cls, v: object) -> str:
-        if isinstance(v, int) and not isinstance(v, bool) and 0 <= v < 24 * 60:
-            v = f"{v // 60}:{v % 60}"  # YAML 1.1 reads an unquoted 22:30 as the number 1350 (base 60)
-        if not isinstance(v, str):
-            raise ValueError(f"expected HH:MM, got {v!r}")
-        return _hhmm(v)
+        return _time_of_day(v)
 
     @model_validator(mode="after")
     def _distinct(self) -> SleepConfig:

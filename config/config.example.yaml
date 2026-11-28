@@ -121,7 +121,7 @@ display:
     backlight_percent: null
     # Backlight fully off on a black screen while asleep; a tap shows the sleep clock for 10 s, a second tap the full face.
     screen_off: false
-    # Brightness of a tap-to-wake while asleep or in the night palette.
+    # Brightness of a tap-to-wake (and of a ring) while asleep or at night: a dark room, or after sunset without a light sensor.
     wake_percent: 15
   burn_in:
     # Drift the face's text a few pixels over time (±8 × 6 px, 1 px a minute): invisible, but no edge stays put.
@@ -178,8 +178,10 @@ display:
     # Brightness cap in the hour after sunset.
     post_sunset_cap_percent: 40
     post_sunset_cap_minutes: 60
-    # Use the night palette from sunset to sunrise (schedule).
+    # Without a light sensor, use the night palette from sunset (or night_palette_from, if later) to sunrise.
     sunset_night_palette: true
+    # The night palette waits for this time (HH:MM) every evening, sensor or not: from sunset until then the face keeps its normal colours and background, at the night brightness. null = no wait (from sunset, or whenever the room is dark).
+    night_palette_from: '21:45'
     # Manual slider override lasts until the next sunrise, or forever.
     manual_override_until: sunrise
     standby_wake_percent: 100

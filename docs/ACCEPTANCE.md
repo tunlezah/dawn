@@ -86,8 +86,9 @@ http://localhost:8099/.
   - sim/tests: `test_brightness.py::test_night_threshold_scenario_within_three_seconds`; live check:
     lux 150 → 0.5 gives palette `night` within 1 s and brightness 6 % by 3.2 s; back to 150 restores
     within 3.2 s. Manual slider → `mode=manual`, `manual_until=<next sunrise>`. Playwright
-    "night palette follows the light sensor".
-  - device: cover the VEML6030; use the slider in *Display* or the face menu; *Display* shows
+    "night palette follows the light sensor". Since 0.3.1 the palette waits for "Not before" (21:45)
+    between sunrise and that time; the dimming does not (`test_night_palette.py`).
+  - device: cover the VEML6030 after 21:45, or with *Display → Night palette → Not before* off; use the slider in *Display* or the face menu; *Display* shows
     "until sunrise".
 
 - [x] **Pull the GPS: status shows DAB as active source within 2 min, then NTP if the SDR is also

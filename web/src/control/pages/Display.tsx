@@ -14,7 +14,7 @@ interface BurnInCfg { pixel_orbit: boolean; strip_autohide_s: number; scene_dail
 interface DisplayCfg {
   layout: 'rect' | 'round'; theme: 'dark' | 'light'; low_cpu: string; show_seconds: boolean; clock_24h: boolean; ambient_after_s: number; scene: boolean;
   sleep: SleepCfg; burn_in: BurnInCfg;
-  brightness: { curve: Pt[]; hysteresis_percent: number; slew_s: number; night_lux_threshold: number; night_hysteresis_lux: number; post_sunset_cap_percent: number; post_sunset_cap_minutes: number; sunset_night_palette: boolean; manual_override_until: string; manual_percent: number };
+  brightness: { curve: Pt[]; hysteresis_percent: number; slew_s: number; night_lux_threshold: number; night_hysteresis_lux: number; post_sunset_cap_percent: number; post_sunset_cap_minutes: number; sunset_night_palette: boolean; night_palette_from: string | null; manual_override_until: string; manual_percent: number };
 }
 
 /** A number committed on blur or Enter, never per keystroke. Out of range, not whole when `step` is whole,
@@ -140,7 +140,11 @@ export function Display() {
       {cfg && (
         <Card title="Night palette" action={<span className={`chip ${d.night ? 'text-accent' : ''}`}>{d.night ? 'night now' : 'day'}</span>}>
           <Row label="Below lux" hint={`exit above ${cfg.brightness.night_lux_threshold + cfg.brightness.night_hysteresis_lux} lx`}><input type="number" min={0} step="any" value={cfg.brightness.night_lux_threshold} onChange={(e) => patch({ brightness: { night_lux_threshold: Number(e.target.value) } })} className="w-20" /></Row>
-          <Row label="Night palette from sunset to sunrise" hint={`schedule: ${fmtShort(d.sunrise, s.tz, s.settings.clock_24h)} – ${fmtShort(d.sunset, s.tz, s.settings.clock_24h)} · used when there is no sensor`}><Switch on={cfg.brightness.sunset_night_palette} onChange={(v) => patch({ brightness: { sunset_night_palette: v } })} /></Row>
+          <Row label="Night palette from sunset to sunrise" hint={`sunrise ${fmtShort(d.sunrise, s.tz, s.settings.clock_24h)} · sunset ${fmtShort(d.sunset, s.tz, s.settings.clock_24h)} · used when there is no sensor`}><Switch on={cfg.brightness.sunset_night_palette} onChange={(v) => patch({ brightness: { sunset_night_palette: v } })} /></Row>
+          <Row label="Not before" hint="until then the evening keeps the normal colours and background, dimmed as at night · off = from sunset (or when the room is dark)">
+            <TimeField label="Night palette not before" value={cfg.brightness.night_palette_from ?? '21:45'} onCommit={(v) => patch({ brightness: { night_palette_from: v } })} disabled={cfg.brightness.night_palette_from === null} />
+            <Switch label="Night palette not before a time" on={cfg.brightness.night_palette_from !== null} onChange={(v) => patch({ brightness: { night_palette_from: v ? '21:45' : null } })} />
+          </Row>
           <Row label="Cap after sunset" hint={`${cfg.brightness.post_sunset_cap_minutes} min after sunset`}><input type="number" min={1} max={100} value={cfg.brightness.post_sunset_cap_percent} onChange={(e) => patch({ brightness: { post_sunset_cap_percent: Number(e.target.value) } })} className="w-20" /><span className="text-sm text-muted">%</span></Row>
           <Row label="Manual override lasts"><select value={cfg.brightness.manual_override_until} onChange={(e) => patch({ brightness: { manual_override_until: e.target.value } })} className="w-40"><option value="sunrise">until sunrise</option><option value="forever">until auto is re-enabled</option></select></Row>
         </Card>
