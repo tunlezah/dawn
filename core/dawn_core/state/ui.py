@@ -473,6 +473,10 @@ class PowerState(BaseModel):
     reason: str = "starting"
     hot: bool = False  # the SoC has been above power.enter_temp_c long enough
     standby: bool = False  # radio standby (power.dab_standby): nothing uses the radio, so the decoder may stop
+    heat: bool = False  # heat protection (power.heat_protect): the screen dark, the CPU capped, idle services stopped
+    heat_since: str | None = None
+    heat_stopped: list[str] = []  # services heat protection stopped (started again when it ends)
+    poweroff_in_s: int | None = None  # at the power-off temperature: seconds left before Dawn powers off
     dab_paused: bool = False
     dab_reason: str = ""
     cpu_cap_mhz: int | None = None

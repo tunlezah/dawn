@@ -29,6 +29,8 @@ log = logging.getLogger("dawn.power")
 TICK_S = 5.0
 CPUFREQ = Path("/sys/devices/system/cpu/cpufreq/policy0")
 DAB_PAGE_S = 60.0  # the DAB diagnostics page polled this recently counts as open
+HEAT_UNITS = ("shairport-sync", "bluetooth")  # stopped by heat protection while they do not stream
+POWEROFF_MARKER = "heat-poweroff.json"  # in the data directory: the next start says why the box went off
 
 
 def cool_plan(ctx: DawnContext) -> CoolPlan | None:
@@ -56,8 +58,14 @@ class PowerService(Service):
         self._cool_day: str | None = None
         self._cool_today_s = 0.0
         self._last_tick: float | None = None
+        self._heat_since: str | None = None
+        self._heat_stopped: list[str] = []  # units heat protection stopped, to start again when it ends
+        self._heat_refused: set[str] = set()  # ...and ones it could not stop (not installed, no sudo rule): once per spell
+        self._warned = False  # the power-off warning is on the face
+        self._powering_off = False
 
     async def start(self) -> None:
+        self._report_heat_poweroff()
         if self._task is None or self._task.done():
             self._task = spawn(self._loop(), name="power")
         self.ctx.liveness.register("power", max_age_s=6 * TICK_S + 30, restart=self.restart_loop)
@@ -76,9 +84,9 @@ class PowerService(Service):
 
     async def on_config(self, old: DawnConfig, new: DawnConfig) -> None:
         if old.power != new.power or old.alarm_defaults.prepare_minutes != new.alarm_defaults.prepare_minutes:
-            hot = self.planner.hot
+            hot, heat = self.planner.hot, self.planner.heat
             self.planner = CoolPlanner(new.power, new.alarm_defaults.prepare_minutes)
-            self.planner.hot = hot
+            self.planner.hot, self.planner.heat = hot, heat and new.power.heat_protect
 
     async def _loop(self) -> None:
         while True:
@@ -96,15 +104,38 @@ class PowerService(Service):
         inputs = self.inputs(now, wall)
         plan = self.planner.update(now, wall, inputs)
         changed = plan.cool != self.plan.cool
+        heat_changed = plan.heat != self.plan.heat
         self.plan = plan
         if changed:
             log.info("cool mode %s: %s", "on" if plan.cool else "off", plan.reason)
             self.ctx.db.log_event("cool_mode", on=plan.cool, reason=plan.reason)
+        if heat_changed:
+            t = inputs.soc_temp_c
+            if plan.heat:
+                self._heat_since = self.ctx.store.iso()
+                log.warning("heat protection on: SoC %s °C", t)
+            else:
+                self._heat_since = None
+                self._heat_refused.clear()
+                log.warning("heat protection off: SoC %s °C", t)
+            self.ctx.db.log_event("heat_protect", on=plan.heat, temp_c=t)
         await self._apply(plan)
+        await self._apply_heat(plan)
+        await self._poweroff_guard(plan, inputs.soc_temp_c)
         self._account(now, wall, plan)
         self._publish(plan, inputs)
+        if heat_changed:
+            self._face_recompute()  # the screen goes dark (or comes back) now, not at the face's next tick
         self._first = False
         return plan
+
+    def _face_recompute(self) -> None:
+        try:
+            from ..face.service import FaceService
+
+            self.ctx.svc(FaceService).recompute()
+        except Exception:  # noqa: BLE001
+            log.exception("could not update the face for heat protection")
 
     def inputs(self, now: float, wall: datetime) -> CoolInputs:
         st = self.ctx.store.state
@@ -220,6 +251,110 @@ class PowerService(Service):
             disp.cool = plan.freeze
             self.ctx.store.touch()
 
+    # ---- heat protection ----------------------------------------------------------------------------------------------
+    async def _apply_heat(self, plan: CoolPlan) -> None:
+        """AirPlay and Bluetooth stopped while hot unless they stream (a stream that ends is stopped then); started
+        again when it is over. The screen and the CPU follow the plan elsewhere (display, face, _write_cap)."""
+        st = self.ctx.store.state
+        if plan.heat and self.ctx.config.power.heat_stop_streaming:
+            streaming = {"shairport-sync": st.airplay.playing, "bluetooth": st.bluetooth.playing}
+            for unit in HEAT_UNITS:
+                if streaming[unit] or unit in self._heat_stopped or unit in self._heat_refused:
+                    continue
+                if await self._systemctl("stop", unit):
+                    self._heat_stopped.append(unit)
+                    log.warning("heat protection: %s stopped (not streaming)", unit)
+                    self.ctx.db.log_event("heat_service", unit=unit, action="stop")
+                else:
+                    self._heat_refused.add(unit)
+        elif self._heat_stopped:
+            for unit in list(self._heat_stopped):
+                if await self._systemctl("start", unit):
+                    self._heat_stopped.remove(unit)
+                    log.info("heat protection over: %s started again", unit)
+                    self.ctx.db.log_event("heat_service", unit=unit, action="start")
+
+    async def _systemctl(self, verb: str, unit: str | None = None) -> bool:
+        """`sudo -n systemctl verb [unit]`, exactly as deploy/sudoers/dawn allows it. True on success."""
+        if self.ctx.sim:
+            return True
+        try:
+            proc = await asyncio.create_subprocess_exec(self.ctx.config.system.sudo_binary, "-n", "systemctl", verb, *([unit] if unit else []),
+                                                        stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
+            _out, err = await asyncio.wait_for(proc.communicate(), 60)
+        except (OSError, TimeoutError) as e:
+            log.warning("systemctl %s %s failed: %s", verb, unit, e)
+            return False
+        if proc.returncode != 0:
+            log.warning("systemctl %s %s failed (%s): %s", verb, unit, proc.returncode, err.decode(errors="ignore").strip())
+        return proc.returncode == 0
+
+    async def _poweroff_guard(self, plan: CoolPlan, temp: float | None) -> None:
+        """The last resort: a warning on the face at poweroff_c, then, held for poweroff_hold_s, power off (even
+        while an alarm rings: the firmware should hold the SoC near 85 °C, so this is a fault), noting why for the
+        next boot."""
+        from ..face.service import FaceService
+
+        try:
+            face: FaceService | None = self.ctx.svc(FaceService)
+        except KeyError:
+            face = None
+        if plan.poweroff_in is not None and not self._warned:
+            self._warned = True
+            log.error("SoC at %s °C: powering off in %.0f s unless it cools", temp, plan.poweroff_in)
+            self.ctx.db.log_event("heat_poweroff_warning", temp_c=temp, in_s=round(plan.poweroff_in))
+            if face is not None:
+                face.toast("Too hot: switching off", f"The Pi is at {temp:.0f} °C. Dawn switches itself off in "
+                           f"{plan.poweroff_in:.0f} s unless it cools down.", level="error", seconds=None)
+        elif plan.poweroff_in is None and self._warned:
+            self._warned = False
+            log.warning("SoC back below %s °C: not powering off", self.ctx.config.power.poweroff_c)
+            self.ctx.db.log_event("heat_poweroff_cancelled", temp_c=temp)
+            msg = self.ctx.store.state.face.message
+            if face is not None and msg is not None and msg.title == "Too hot: switching off":
+                face.dismiss_message()
+        if plan.poweroff and not self._powering_off:
+            self._powering_off = True
+            log.critical("SoC at %s °C for %d s: powering off", temp, self.ctx.config.power.poweroff_hold_s)
+            self.ctx.db.log_event("heat_poweroff", temp_c=temp)
+            try:
+                (self.ctx.data_dir / POWEROFF_MARKER).write_text(json.dumps({"at": self.ctx.store.iso(), "temp_c": temp}))
+            except OSError:
+                log.exception("could not note the power-off for the next boot")
+            if not await self._systemctl("poweroff"):
+                self._powering_off = False  # tried again on the next tick
+
+    def _report_heat_poweroff(self) -> None:
+        """The box powered itself off for heat: say so on the face (until dismissed, half a day at most) and in the log."""
+        marker = self.ctx.data_dir / POWEROFF_MARKER
+        try:
+            data = json.loads(marker.read_text())
+        except FileNotFoundError:
+            return
+        except (OSError, ValueError):
+            data = {}
+        try:
+            marker.unlink()
+        except OSError:
+            pass
+        at, temp = data.get("at"), data.get("temp_c")
+        when = ""
+        try:
+            when = datetime.fromisoformat(at).astimezone(self.ctx.store.tz).strftime("%H:%M on %a %d %b") if at else ""
+        except (TypeError, ValueError):
+            pass
+        log.warning("Dawn powered itself off for heat (%s, %s °C)", at, temp)
+        self.ctx.db.log_event("heat_poweroff_reported", at=at, temp_c=temp)
+        try:
+            from ..face.service import FaceService
+
+            self.ctx.svc(FaceService).toast(
+                "Switched off because it was too hot",
+                f"At {when or 'some point'} the Pi reached {temp if temp is not None else 'over 90'} °C, so Dawn powered itself off. "
+                "Check its airflow: the case, the vents, direct sun.", level="warning", seconds=12 * 3600)
+        except Exception:  # noqa: BLE001
+            log.exception("could not show the heat power-off note")
+
     def _write_cap(self, mhz: int | None) -> None:
         """scaling_max_freq as wanted (kHz): the cap, never below cpuinfo_min_freq, or cpuinfo_max_freq for none. Written
         only when it differs; dawn-core may write it thanks to a tmpfiles rule (deploy/tmpfiles.d/dawn-cpufreq.conf)."""
@@ -252,6 +387,8 @@ class PowerService(Service):
         dab = self._dab()
         p.mode = self.ctx.config.power.cool_mode
         p.cool, p.reason, p.hot, p.standby = plan.cool, plan.reason, plan.hot, plan.standby
+        p.heat, p.heat_since, p.heat_stopped = plan.heat, self._heat_since, list(self._heat_stopped)
+        p.poweroff_in_s = round(plan.poweroff_in) if plan.poweroff_in is not None else None
         p.dab_paused = bool(dab and dab.paused)
         p.dab_reason = plan.dab_reason
         p.cpu_cap_mhz = self._cap_written

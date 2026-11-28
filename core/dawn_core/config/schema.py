@@ -589,6 +589,25 @@ class PowerConfig(StrictModel):
     freeze_animations: bool = Field(True, description="Stop the face's moving background while cool (it does not change your low-CPU setting).")
     lux_sample_hz: float = Field(2.0, ge=0.5, le=20, description="Light sensor reads per second while cool.")
     max_backlight_percent: int | None = Field(None, ge=1, le=100, description="Cap the backlight while cool (null = no cap).")
+    # heat protection: whatever cool_mode says
+    heat_protect: bool = Field(
+        True,
+        description="Heat protection, whatever cool_mode says: at heat_enter_c for heat_hold_s the screen goes dark (a tap shows it), the CPU is "
+        "capped at heat_cpu_mhz, the radio stops unless it is playing, and AirPlay and Bluetooth stop unless they are streaming; alarms still ring "
+        "normally. It ends after heat_exit_hold_s below heat_exit_c.",
+    )
+    heat_enter_c: float = Field(80.0, ge=60, le=95)
+    heat_hold_s: int = Field(30, ge=0, le=600)
+    heat_exit_c: float = Field(70.0, ge=40, le=90)
+    heat_exit_hold_s: int = Field(600, ge=0, le=7200)
+    heat_cpu_mhz: int = Field(600, ge=0, le=4000, description="CPU frequency cap while heat protection is on (0 = leave it alone).")
+    heat_stop_streaming: bool = Field(True, description="Stop shairport-sync (AirPlay) and Bluetooth while heat protection is on, unless they are streaming.")
+    poweroff_c: float | None = Field(
+        90.0, ge=80, le=110,
+        description="Last resort: at this SoC temperature for poweroff_hold_s, Dawn powers off (even while an alarm rings), after a warning on the face; "
+        "the next boot says why. null = never.",
+    )
+    poweroff_hold_s: int = Field(60, ge=10, le=600)
 
     @field_validator("summer")
     @classmethod
@@ -601,6 +620,10 @@ class PowerConfig(StrictModel):
     def _hysteresis(self) -> PowerConfig:
         if self.exit_temp_c >= self.enter_temp_c:
             raise ValueError("power.exit_temp_c must be below power.enter_temp_c")
+        if self.heat_exit_c >= self.heat_enter_c:
+            raise ValueError("power.heat_exit_c must be below power.heat_enter_c")
+        if self.poweroff_c is not None and self.poweroff_c <= self.heat_enter_c:
+            raise ValueError("power.poweroff_c must be above power.heat_enter_c")
         return self
 
 

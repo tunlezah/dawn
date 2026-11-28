@@ -496,6 +496,19 @@ power:
   lux_sample_hz: 2.0
   # Cap the backlight while cool (null = no cap).
   max_backlight_percent: null
+  # Heat protection, whatever cool_mode says: at heat_enter_c for heat_hold_s the screen goes dark (a tap shows it), the CPU is capped at heat_cpu_mhz, the radio stops unless it is playing, and AirPlay and Bluetooth stop unless they are streaming; alarms still ring normally. It ends after heat_exit_hold_s below heat_exit_c.
+  heat_protect: true
+  heat_enter_c: 80.0
+  heat_hold_s: 30
+  heat_exit_c: 70.0
+  heat_exit_hold_s: 600
+  # CPU frequency cap while heat protection is on (0 = leave it alone).
+  heat_cpu_mhz: 600
+  # Stop shairport-sync (AirPlay) and Bluetooth while heat protection is on, unless they are streaming.
+  heat_stop_streaming: true
+  # Last resort: at this SoC temperature for poweroff_hold_s, Dawn powers off (even while an alarm rings), after a warning on the face; the next boot says why. null = never.
+  poweroff_c: 90.0
+  poweroff_hold_s: 60
 
 sim:
   # Sim hub base URL (used when DAWN_SIM=1).

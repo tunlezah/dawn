@@ -315,6 +315,15 @@ station playing, scan or DAB diagnostics page; AirPlay or Bluetooth playing does
 (woken for up to three minutes to check the alarm's station is on air), and every few hours for DAB time when there is
 no NTP or GPS. Pressing *Radio on* from standby takes a few seconds while the decoder starts.
 
+**Heat protection** (always, whatever cool mode says; `power.heat_protect`): when the SoC has been at 80 °C for 30 s,
+the screen goes black and its backlight off (as screen-off sleep: a tap shows the sleep clock, a second tap the face,
+and the face's backup alarm stays armed), the CPU is capped at 600 MHz, the radio stops unless a station is playing,
+and AirPlay (shairport-sync) and Bluetooth are stopped unless they are streaming. Alarms ring as usual, with the
+screen lit and the cap lifted for their preparation and ring. It ends after 10 minutes below 70 °C, and the stopped
+services start again. As a last resort, at 90 °C for a full minute Dawn powers off, even during an alarm (the
+firmware throttles at 80-85 °C, so 90 means something is badly wrong); the face warns first, and after the next boot
+it says when and how hot. *Diagnostics → System → Heat protection* shows the state and the last seven days.
+
 ### Sleep mode and burn-in
 
 In Standby at night the face shows the clock alone: small, deep amber on black at the lowest

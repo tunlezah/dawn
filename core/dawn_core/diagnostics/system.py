@@ -44,7 +44,15 @@ async def collect(ctx: DawnContext, host: Host) -> dict[str, Any]:
     alarms = _svc(ctx, "dawn_core.alarms.service", "AlarmService")
     supervisor = _svc(ctx, "dawn_core.system.supervisor", "SupervisorService")
     events = await asyncio.to_thread(ctx.db.events_since, ctx.store.now() - timedelta(hours=24), ["ring_fallback", "alarm_missed", "ring_restored"])
+    heat_events = await asyncio.to_thread(ctx.db.events_since, ctx.store.now() - timedelta(days=7), ["heat_protect", "heat_poweroff", "heat_poweroff_reported"])
+    for e in heat_events:  # local times, as everything else on the page
+        try:
+            e["at"] = datetime.fromisoformat(e["at"]).astimezone(ctx.store.tz).isoformat(timespec="seconds")
+        except (KeyError, TypeError, ValueError):
+            pass
     return {
+        "heat_events": heat_events,
+        "heat_cfg": {"enter_c": cfg.power.heat_enter_c, "protect": cfg.power.heat_protect, "poweroff_c": cfg.power.poweroff_c},
         "units": units,
         "task_failures": list(st.system.task_failures),
         "update_result": st.system.update_result,
@@ -101,6 +109,37 @@ async def collect(ctx: DawnContext, host: Host) -> dict[str, Any]:
             "db_mode": ctx.db.mode, "db_open_error": ctx.db.open_error, "db_path": str(ctx.db.path), "db_stale": ctx.db.stale,
         },
     }
+
+
+def _heat(f: dict[str, Any], add: Any) -> None:
+    """Heat protection: on now, a power-off for heat, or spells in the last 7 days."""
+    pw = f.get("power") or {}
+    hc = f.get("heat_cfg") or {}
+    ev = f.get("heat_events") or []
+    hint = "Give it air: out of direct sun, the case vents clear, nothing stacked on it. Heat protection darkens the screen, caps the CPU and stops idle AirPlay and Bluetooth; alarms ring as usual."
+    if pw.get("poweroff_in_s") is not None:
+        add("system", "heat", "Heat protection", "fail", f"The SoC is at the power-off temperature: Dawn switches itself off in {pw['poweroff_in_s']} s unless it cools.", hint)
+        return
+    if pw.get("heat"):
+        stopped = pw.get("heat_stopped") or []
+        add("system", "heat", "Heat protection", "warn",
+            f"On since {str(pw.get('heat_since') or '')[11:16]}: the screen dark, the CPU capped, the radio stopped unless playing"
+            + (f", {' and '.join(stopped)} stopped" if stopped else "") + ". Alarms ring as usual.", hint)
+        return
+    offs = [e for e in ev if e["kind"] in ("heat_poweroff", "heat_poweroff_reported")]
+    spells = [e for e in ev if e["kind"] == "heat_protect" and e.get("on")]
+    if offs:
+        last = offs[0]
+        add("system", "heat", "Heat protection", "fail", f"Dawn powered itself off for heat in the last 7 days ({str(last.get('at', ''))[:16].replace('T', ' ')}"
+            + (f", {last['temp_c']} °C" if last.get("temp_c") is not None else "") + ").", hint)
+    elif spells:
+        last = spells[0]
+        add("system", "heat", "Heat protection", "warn", f"Needed {len(spells)} time{'s' if len(spells) > 1 else ''} in the last 7 days; last at "
+            f"{str(last.get('at', ''))[:16].replace('T', ' ')}" + (f" ({last['temp_c']} °C)" if last.get("temp_c") is not None else "") + ".", hint)
+    elif hc.get("protect", True):
+        add("system", "heat", "Heat protection", "ok", f"Not needed in the last 7 days (it starts at {hc.get('enter_c', 80):.0f} °C).")
+    else:
+        add("system", "heat", "Heat protection", "info", "Off (power.heat_protect)" + (f"; Dawn still powers off at {hc['poweroff_c']:.0f} °C." if hc.get("poweroff_c") else "."))
 
 
 def checks(f: dict[str, Any]) -> list[Check]:
@@ -283,6 +322,7 @@ def checks(f: dict[str, Any]) -> list[Check]:
         extra = ", the radio paused" if pw.get("dab_paused") else ""
         extra += f", the CPU capped at {pw['cpu_cap_mhz']} MHz" if pw.get("cpu_cap_mhz") else ""
         add("system", "cool", "Cool mode", "info", f"{pw.get('mode', '?').capitalize()}: {state} ({pw.get('reason', '')}{extra}); {mins} min in cool mode today.")
+    _heat(f, add)
     ur = f.get("update_result")
     if ur and ur.get("status") == "rolled_back":
         add("system", "update", "Software update", "warn",

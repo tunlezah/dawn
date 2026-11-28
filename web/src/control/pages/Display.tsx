@@ -10,7 +10,7 @@ interface SleepCfg {
   alarm_lead_minutes: number; end_when_bright: boolean; dark_lux: number; dark_after_s: number; bright_lux: number; bright_after_s: number;
   jump_every_s: number; level_percent: number; backlight_percent: number | null; screen_off: boolean; wake_percent: number;
 }
-interface PowerCfg { dab_standby: boolean; dab_standby_lead_minutes: number; idle_after_s: number }
+interface PowerCfg { dab_standby: boolean; dab_standby_lead_minutes: number; idle_after_s: number; heat_enter_c: number; poweroff_c: number | null }
 interface BurnInCfg { pixel_orbit: boolean; strip_autohide_s: number; scene_daily: boolean }
 interface DisplayCfg {
   layout: 'rect' | 'round'; theme: 'dark' | 'light'; low_cpu: string; show_seconds: boolean; clock_24h: boolean; ambient_after_s: number; scene: boolean;
@@ -113,7 +113,7 @@ export function Display() {
           <Slider label="Manual brightness" min={1} max={100} value={manual} onChange={setManual} onCommit={(v) => actions.brightness(v)} />
           <span className="tnum w-10 text-right text-sm">{manual}%</span>
         </div>
-        <p className="text-xs text-muted mt-2">Moving the slider switches to manual until the next sunrise (configurable). Driver: {d.backlight_driver}{!d.sensor_found && ' · no light sensor: using the sunrise/sunset schedule'}</p>
+        <p className="text-xs text-muted mt-2">Moving the slider switches to manual until the next sunrise (configurable). Driver: {d.backlight_driver}{!d.sensor_found && ` · no light sensor: following the sun${d.sun_elevation !== null ? ` (${Math.round(d.sun_elevation)}° up)` : ''}, dimmest from sunset${d.sensor_note ? ` · ${d.sensor_note}` : ''}`}</p>
       </Card>
 
       <Card title="Auto curve" action={dirty ? <button className="btn btn-sm btn-primary" onClick={() => api.put('/api/display/curve', { curve }).then(() => patch({}))}>Save curve</button> : undefined}>
@@ -288,6 +288,14 @@ function CoolModeCard() {
         </Row>
       )}
       <div className="text-xs text-muted" data-testid="radio-state">Radio: {p.dab_paused ? (p.standby && !p.cool ? 'in standby' : 'paused') : 'on'} ({p.dab_reason || '–'}).</div>
+      {(p.heat || p.poweroff_in_s !== null) && (
+        <div className="text-sm text-warn mt-2" data-testid="heat-state">
+          {p.poweroff_in_s !== null
+            ? `Too hot: Dawn switches itself off in ${p.poweroff_in_s} s unless it cools.`
+            : `Heat protection on${p.heat_since ? ` since ${fmtShort(p.heat_since, s.tz, s.settings.clock_24h)}` : ''}: the screen dark, the CPU capped${p.heat_stopped.length ? `, ${p.heat_stopped.join(' and ')} stopped` : ''}. Alarms ring as usual.`}
+        </div>
+      )}
+      <div className="text-xs text-faint mt-1">Heat protection (always on): from {cfg ? Math.round(cfg.heat_enter_c) : 80} °C the screen goes dark, the CPU is capped and idle AirPlay and Bluetooth stop; at {cfg?.poweroff_c ? Math.round(cfg.poweroff_c) : 90} °C for a minute Dawn switches itself off.</div>
     </Card>
   );
 }

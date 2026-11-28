@@ -181,7 +181,8 @@ class DisplayService(Service):
         # 5. target
         sl = cfg.display.sleep
         sleeping = st.face.mode == "sleep"
-        dark = sl.screen_off and not (st.face.peek_until and datetime.fromisoformat(st.face.peek_until) > now)
+        screen_off = sl.screen_off or st.power.heat  # heat protection darkens the screen as screen-off sleep does
+        dark = screen_off and not (st.face.peek_until and datetime.fromisoformat(st.face.peek_until) > now)
         floor = sl.backlight_percent if sl.backlight_percent is not None else cfg.display.backlight.min_percent
         self.controller.lo = 0 if sleeping and (dark or floor == 0) else cfg.display.backlight.min_percent
         forced: float | None = None
@@ -227,8 +228,10 @@ class DisplayService(Service):
 
         # 6. publish (throttled to 2 Hz unless something notable changed)
         d = st.display
-        changed = d.night != night or d.brightness != applied or d.mode != self.mode or d.schedule_night != schedule_night
+        changed = d.night != night or d.brightness != applied or d.mode != self.mode or d.schedule_night != schedule_night \
+            or d.sleep_screen_off != screen_off
         if changed or time.monotonic() - self._last_publish > 0.5:
+            d.sleep_screen_off = screen_off
             self._last_publish = time.monotonic()
             d.lux = round(self.lux, 1) if self.lux is not None else None
             d.night = night

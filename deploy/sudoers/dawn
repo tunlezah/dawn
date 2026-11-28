@@ -1,7 +1,8 @@
 # Dawn: the dawn service user may run exactly these privileged actions.
 # The restarts are what Diagnostics' fix buttons and dawn-core's own supervisor (system.supervisor) run when a
-# supporting program has failed, stopped answering or hit systemd's start limit. Cool mode stops and starts the DAB
-# decoder (dawn-dab) while nothing uses the radio.
+# supporting program has failed, stopped answering or hit systemd's start limit. Radio standby and cool mode stop and
+# start the DAB decoder (dawn-dab) while nothing uses the radio; heat protection stops AirPlay and Bluetooth while they
+# do not stream and starts them again afterwards, and powers off as a last resort.
 Cmnd_Alias DAWN_SERVICES = /usr/bin/systemctl restart dawn-dab, /usr/bin/systemctl restart dawn-dab.service, \
     /usr/bin/systemctl restart dawn-face, /usr/bin/systemctl restart dawn-face.service, \
     /usr/bin/systemctl restart dawn-timed, /usr/bin/systemctl restart shairport-sync, \
@@ -9,7 +10,9 @@ Cmnd_Alias DAWN_SERVICES = /usr/bin/systemctl restart dawn-dab, /usr/bin/systemc
     /usr/bin/systemctl restart gpsd, /usr/bin/systemctl restart chrony, \
     /usr/bin/systemctl restart nqptp, /usr/bin/systemctl restart bluetooth, \
     /usr/bin/systemctl restart avahi-daemon, /usr/bin/systemctl restart NetworkManager, \
-    /usr/bin/systemctl stop dawn-dab, /usr/bin/systemctl start dawn-dab
+    /usr/bin/systemctl stop dawn-dab, /usr/bin/systemctl start dawn-dab, \
+    /usr/bin/systemctl stop shairport-sync, /usr/bin/systemctl start shairport-sync, \
+    /usr/bin/systemctl stop bluetooth, /usr/bin/systemctl start bluetooth
 # Diagnostics: chrony 4.6 only answers selectdata/ntpdata (why a time source is or is not used) on its root-only
 # socket; burst makes it poll every source now. Exact argument lists, nothing else.
 Cmnd_Alias DAWN_TIME = /usr/bin/chronyc -n -c selectdata, /usr/bin/chronyc -n -c ntpdata, /usr/bin/chronyc burst 4/4

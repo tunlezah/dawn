@@ -1,5 +1,10 @@
 """Cool mode and radio standby: a pure planner, walked minute by minute in the tests like the sleep planner.
 
+Heat protection (`heat_protect`, whatever cool_mode says): at heat_enter_c for heat_hold_s the screen goes dark, the
+CPU is capped at heat_cpu_mhz, the radio stops unless it is playing, and PowerService stops AirPlay and Bluetooth
+unless they stream; alarms ring as usual, and the cap comes off for an alarm's preparation and its ring. At poweroff_c
+for poweroff_hold_s the plan says power off.
+
 Radio standby (all year, `dab_standby`): whenever nothing uses the radio (idle_after_s without a touch, the controls
 or the web UI, and no station, scan or DAB diagnostics page), the DAB decoder is stopped. It is running again
 `dab_standby_lead_minutes` before any alarm on DAB (or its light wake), for the bedtime readiness check, and for DAB
@@ -58,6 +63,9 @@ class CoolPlan:
     lux_hz: float | None = None  # None: the configured rate
     poll_scale: float = 1.0
     hot: bool = False
+    heat: bool = False  # heat protection is on
+    poweroff_in: float | None = None  # at the power-off temperature: seconds left
+    poweroff: bool = False  # ...and none are: power off now
 
 
 @dataclass
@@ -65,7 +73,11 @@ class CoolPlanner:
     cfg: PowerConfig
     prepare_minutes: int = 5
     hot: bool = False
+    heat: bool = False
     _hot_since: float | None = None
+    _heat_since: float | None = None
+    _heat_cool_since: float | None = None
+    _off_since: float | None = None
     _cool_since: float | None = None
     _sync_started: float | None = None  # a DAB time-sync window that is running
     _last_sync: float | None = None  # when the last window ended (monotonic)
@@ -101,6 +113,38 @@ class CoolPlanner:
             else:
                 self._cool_since = None
 
+    def _update_heat(self, now: float, temp: float | None) -> None:
+        """Heat protection on after heat_enter_c held for heat_hold_s; off after below heat_exit_c for heat_exit_hold_s."""
+        c = self.cfg
+        if not c.heat_protect or temp is None:
+            self.heat, self._heat_since, self._heat_cool_since = False, None, None
+            return
+        if not self.heat:
+            self._heat_cool_since = None
+            if temp >= c.heat_enter_c:
+                self._heat_since = now if self._heat_since is None else self._heat_since
+                if now - self._heat_since >= c.heat_hold_s:
+                    self.heat = True
+            else:
+                self._heat_since = None
+        else:
+            self._heat_since = None
+            if temp < c.heat_exit_c:
+                self._heat_cool_since = now if self._heat_cool_since is None else self._heat_cool_since
+                if now - self._heat_cool_since >= c.heat_exit_hold_s:
+                    self.heat = False
+            else:
+                self._heat_cool_since = None
+
+    def _poweroff_in(self, now: float, temp: float | None) -> float | None:
+        """At poweroff_c (every reading since): the seconds left of poweroff_hold_s; None below it."""
+        c = self.cfg
+        if c.poweroff_c is None or temp is None or temp < c.poweroff_c:
+            self._off_since = None
+            return None
+        self._off_since = now if self._off_since is None else self._off_since
+        return max(0.0, c.poweroff_hold_s - (now - self._off_since))
+
     def _time_sync(self, now: float, i: CoolInputs) -> str | None:
         """With no live NTP or GPS time, the decoder runs every dab_time_sync_every_h for dab_time_sync_minutes (or until
         dawn-timed wrote a sample) so the clock still gets DAB time. Why it must run now, or None."""
@@ -124,6 +168,8 @@ class CoolPlanner:
     def update(self, now: float, wall: datetime, i: CoolInputs) -> CoolPlan:
         c = self.cfg
         self._update_hot(now, i.soc_temp_c)
+        self._update_heat(now, i.soc_temp_c)
+        off_in = self._poweroff_in(now, i.soc_temp_c)
         idle_for = now - i.last_activity
         if c.cool_mode == "off":
             cool, reason = False, "cool mode is off"
@@ -143,7 +189,7 @@ class CoolPlanner:
         # ---- the decoder ---------------------------------------------------------------------------------------
         # standby: idle, whatever the weather (playing AirPlay or Bluetooth is not using the radio)
         standby = c.dab_standby and idle_for >= c.idle_after_s and not i.alarm_on
-        may_pause = standby or (cool and c.pause_dab)
+        may_pause = standby or (cool and c.pause_dab) or self.heat
         dab_lead = prep + timedelta(minutes=c.dab_wake_lead_minutes + 1)
         if c.dab_standby:
             dab_lead = max(dab_lead, timedelta(minutes=c.dab_standby_lead_minutes))
@@ -165,13 +211,16 @@ class CoolPlanner:
         elif sync_why:
             dab_wanted, dab_reason = True, sync_why
         else:
-            dab_wanted, dab_reason = False, "standby: nothing uses the radio" if standby else "paused (cool mode)"
+            dab_wanted, dab_reason = False, ("standby: nothing uses the radio" if standby else
+                                             "paused (heat protection)" if self.heat else "paused (cool mode)")
         # ---- the rest ------------------------------------------------------------------------------------------
-        cap = c.cpu_max_mhz if cool and c.cpu_max_mhz > 0 and not in_prep else None
+        caps = [m for m, on in ((c.cpu_max_mhz, cool), (c.heat_cpu_mhz, self.heat and not i.alarm_on)) if on and m > 0]
+        cap = min(caps) if caps and not in_prep else None
         self.plan = CoolPlan(
             cool=cool, reason=reason, dab_wanted=dab_wanted, dab_reason=dab_reason, standby=standby,
-            dab_pause_reason="standby" if standby else "cool mode", cpu_cap_mhz=cap,
-            freeze=cool and c.freeze_animations, lux_hz=c.lux_sample_hz if cool else None,
-            poll_scale=2.0 if cool and not in_prep else 1.0, hot=self.hot,
+            dab_pause_reason="standby" if standby else "heat protection" if self.heat else "cool mode", cpu_cap_mhz=cap,
+            freeze=(cool and c.freeze_animations) or self.heat, lux_hz=c.lux_sample_hz if cool or self.heat else None,
+            poll_scale=2.0 if (cool or self.heat) and not in_prep else 1.0, hot=self.hot,
+            heat=self.heat, poweroff_in=off_in, poweroff=off_in is not None and off_in <= 0,
         )
         return self.plan
