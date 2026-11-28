@@ -151,6 +151,12 @@ class BrightnessConfig(StrictModel):
         "sunrise", description="Manual slider override lasts until the next sunrise, or forever."
     )
     standby_wake_percent: int = Field(100, ge=1, le=100)
+    sun_fallback: bool = Field(
+        True,
+        description="Without a light sensor, follow the sun's height: manual_percent with the sun 6° or more up, easing down to the curve's "
+        "minimum at sunset (and up again after sunrise). Off: manual_percent by day, a step down at sunset.",
+    )
+    overcast_dim_percent: int = Field(25, ge=0, le=80, description="...and this much dimmer by day under full cloud (from the weather; none below half cover).")
 
     @field_validator("curve")
     @classmethod

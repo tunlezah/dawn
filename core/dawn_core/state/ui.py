@@ -61,6 +61,8 @@ class DisplayState(BaseModel):
     sunrise: str | None = None
     sunset: str | None = None
     schedule_night: bool = False
+    sun_elevation: float | None = None  # degrees, for brightness without a light sensor
+    sensor_note: str | None = None  # the light sensor is missing or was lost, and is looked for
     show_seconds: bool = False
     ambient_after_s: int = 20  # playing face -> ambient clock after this many idle seconds (0 = never)
     scene: bool = True  # scenic ambient background
