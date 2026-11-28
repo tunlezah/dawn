@@ -21,7 +21,7 @@ class AlarmIn(BaseModel):
     ramp_seconds: int = Field(60, ge=0, le=600)
     snooze_minutes: int = Field(9, ge=1, le=60)
     fallback_after_s: int = Field(15, ge=3, le=120)
-    max_ring_minutes: int = Field(30, ge=1, le=180)
+    max_ring_minutes: int = Field(60, ge=1, le=60, description="Stop this long after the first sound, snoozes included (an hour at most).")
     skip_next: bool = False
     light_wake: bool = False
     light_wake_minutes: int = Field(10, ge=1, le=60)
@@ -33,6 +33,12 @@ class AlarmIn(BaseModel):
         if not (0 <= int(h) <= 23 and 0 <= int(m) <= 59):
             raise ValueError("time must be HH:MM")
         return f"{int(h):02d}:{int(m):02d}"
+
+    @field_validator("max_ring_minutes", mode="before")
+    @classmethod
+    def _at_most_an_hour(cls, v: object) -> object:
+        # an alarm saved before the hour's limit (up to 180) reads as what now rings: 60
+        return 60 if isinstance(v, int) and not isinstance(v, bool) and v > 60 else v
 
     @field_validator("days")
     @classmethod

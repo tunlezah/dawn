@@ -36,7 +36,7 @@ from ..state.ui import AlarmPrep, AlarmSummary, NextAlarm
 from ..tasks import spawn
 from .buzzer import Buzzer, BuzzerSource
 from .holidays import HolidayCalendar
-from .ringing import RingRequest, RingSession
+from .ringing import MAX_RING_MINUTES, RingRequest, RingSession, ring_limit_s
 from .scheduler import AlarmSpec, due_occurrence, next_occurrence, parse_stamp
 from .schemas import AlarmIn, AlarmOut
 
@@ -146,7 +146,28 @@ class AlarmService(Service):
         except Exception:  # noqa: BLE001
             log.exception("cannot read the leave setting")
         self.publish_safe(force=True)
+        self._migrate_max_ring()
         await self._resume_ring()
+
+    def _migrate_max_ring(self) -> None:
+        """Once: alarms saved before the hour's limit, on the old default of 30 min or above an hour, move to 60."""
+        try:
+            if self.ctx.db.get("migrations.max_ring_60"):
+                return
+            moved = 0
+            with self.ctx.db.session() as s:
+                for row in s.exec(select(AlarmRow)).all():
+                    if row.max_ring_minutes == 30 or row.max_ring_minutes > MAX_RING_MINUTES:
+                        row.max_ring_minutes = MAX_RING_MINUTES
+                        s.add(row)
+                        moved += 1
+                s.commit()
+            self.ctx.db.set("migrations.max_ring_60", True)
+            if moved:
+                log.info("%d alarm(s) now stop an hour after they first ring", moved)
+                self._invalidate()
+        except Exception:  # noqa: BLE001
+            log.exception("could not move the alarms to the hour's limit (they still stop within an hour)")
 
     async def stop(self) -> None:
         if self._task:
@@ -571,7 +592,7 @@ class AlarmService(Service):
             kind="alarm", label=str(row.label or "Alarm"), source=str(row.source or f"chime:{d.chime}"), volume=num(row.volume, d.volume, 1, 100),
             ramp_seconds=num(row.ramp_seconds, d.ramp_seconds, 0, 600), ramp_start_percent=d.ramp_start_percent,
             snooze_minutes=num(row.snooze_minutes, d.snooze_minutes, 1, 60), fallback_after_s=num(row.fallback_after_s, d.fallback_after_s, 3, 120),
-            buzzer_after_s=d.buzzer_after_s, max_ring_minutes=num(row.max_ring_minutes, d.max_ring_minutes, 1, 180), chime=d.chime,
+            buzzer_after_s=d.buzzer_after_s, max_ring_minutes=min(num(row.max_ring_minutes, d.max_ring_minutes, 1, 180), MAX_RING_MINUTES), chime=d.chime,
             alarm_id=row.id, occurrence=occurrence.isoformat(), start_tier=tier, start_reason=reason,
         )
 
@@ -755,12 +776,11 @@ class AlarmService(Service):
             return
         grace = timedelta(minutes=self.ctx.config.alarm_defaults.missed_grace_minutes)
         elapsed = float(data.get("ring_elapsed") or 0.0)
-        if snoozed is not None:
-            alive = now - snoozed <= grace  # still snoozed, or the snooze ended while core was down
-        else:
-            # it would still be ringing: the time core was down counts, so a crash loop cannot ring past its max ring
-            elapsed += max(0.0, (now - saved).total_seconds())
-            alive = elapsed < req.max_ring_minutes * 60
+        if snoozed is None:
+            elapsed += max(0.0, (now - saved).total_seconds())  # for the log: it would have been sounding meanwhile
+        # within the hour from the first sound (the time core was down counts, so a crash loop cannot ring past it),
+        # and, when snoozed, still snoozed or not long past the snooze's end
+        alive = (now - started).total_seconds() < ring_limit_s(req.max_ring_minutes) and (snoozed is None or now - snoozed <= grace)
         try:
             stopped = (self.ctx.runtime_dir / "ring-stopped").read_text().strip() == data["started_at"]
         except OSError:
@@ -777,7 +797,7 @@ class AlarmService(Service):
         session.snooze_count = int(data.get("snooze_count") or 0)
         session.prev_volume = int(data.get("prev_volume", session.prev_volume))
         session.prev_muted = bool(data.get("prev_muted", False))
-        session.ring_elapsed = elapsed if snoozed is None else float(data.get("ring_elapsed") or 0.0)
+        session.ring_elapsed = elapsed
         self.ring = session
         self._light_wake_dismissed = req.occurrence
         await session.start(snoozed_until=snoozed)
@@ -817,7 +837,8 @@ class AlarmService(Service):
         t = self.ctx.config.timers
         d = self.ctx.config.alarm_defaults
         return await self.start_ring(RingRequest(kind="nap", label="Nap", source=f"chime:{t.nap_chime}", volume=t.nap_volume, ramp_seconds=0,
-                                                 chime=t.nap_chime, snooze_minutes=d.snooze_minutes, buzzer_after_s=d.buzzer_after_s))
+                                                 chime=t.nap_chime, snooze_minutes=d.snooze_minutes, buzzer_after_s=d.buzzer_after_s,
+                                                 max_ring_minutes=d.max_ring_minutes))
 
     async def test_ring(self, row: AlarmRow | None = None, *, source: str | None = None, label: str = "Test", volume: int = 60, ramp_seconds: int = 0) -> None:
         d = self.ctx.config.alarm_defaults

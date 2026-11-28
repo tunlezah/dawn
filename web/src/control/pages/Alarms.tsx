@@ -17,7 +17,7 @@ interface AlarmForm {
 
 const EMPTY: AlarmForm = {
   label: 'Alarm', enabled: true, time: '06:30', repeat: 'weekdays', days: [], skip_public_holidays: false, holiday_region: null, holiday_scope: null,
-  source: 'chime:gentle_bell', volume: 70, ramp_seconds: 60, snooze_minutes: 9, fallback_after_s: 15, max_ring_minutes: 30, skip_next: false, light_wake: false, light_wake_minutes: 10,
+  source: 'chime:gentle_bell', volume: 70, ramp_seconds: 60, snooze_minutes: 9, fallback_after_s: 15, max_ring_minutes: 60, skip_next: false, light_wake: false, light_wake_minutes: 10,
 };
 
 function repeatLabel(a: { repeat: string; days: number[] }): string {
@@ -140,7 +140,7 @@ export function Alarms() {
             <Row label="Light wake" hint="Screen to full white before the alarm"><input type="number" min={1} max={60} value={editing.light_wake_minutes} onChange={(e) => set('light_wake_minutes', Number(e.target.value))} className="w-20" disabled={!editing.light_wake} /><Switch on={editing.light_wake} onChange={(v) => set('light_wake', v)} /></Row>
             <details className="text-sm"><summary className="text-muted cursor-pointer">Advanced</summary>
               <Row label="Chime fallback after (s)" hint="without audio flowing"><input type="number" min={3} max={120} value={editing.fallback_after_s} onChange={(e) => set('fallback_after_s', Number(e.target.value))} className="w-24" /></Row>
-              <Row label="Max ring (min)"><input type="number" min={1} max={180} value={editing.max_ring_minutes} onChange={(e) => set('max_ring_minutes', Number(e.target.value))} className="w-24" /></Row>
+              <Row label="Stop after (min)" hint="from the first ring, snoozes included · an hour at most"><input type="number" min={1} max={60} value={editing.max_ring_minutes} onChange={(e) => set('max_ring_minutes', Math.max(1, Math.min(60, Number(e.target.value) || 60)))} className="w-24" /></Row>
             </details>
             <div className="flex gap-2 pt-2">
               {editing.id && <button className="btn" onClick={() => api.post(`/api/alarms/${editing.id}/test`)}>Test ring</button>}

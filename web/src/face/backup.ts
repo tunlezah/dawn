@@ -13,7 +13,7 @@ import type { UIState } from '../shared/types';
 
 export const STALE_MS = 20_000; // no state from core for this long, and no answer from /api/health: core is down
 export const LOCAL_AFTER_MS = 45_000; // how long the face waits for core past an alarm (or a lost ring) before ringing
-export const LOCAL_MAX_MS = 30 * 60_000; // how long it rings by itself at most
+export const LOCAL_MAX_MS = 60 * 60_000; // an alarm stops an hour after it first rang (as core's), snoozes included
 export const LOCAL_SNOOZE_MS = 9 * 60_000;
 const KEY = 'dawn.face.backup';
 export const DOWN_WHY = 'Dawn is not responding';
@@ -24,30 +24,34 @@ export const STUCK_WHY = 'Dawn is not keeping time';
 export interface Heard {
   next: { id: number; label: string; at: string } | null;
   // `beep`: core had asked the face to beep along (its own sound may not be getting out)
-  ring: { label: string; started: string; snoozedUntil: string | null; beep?: boolean } | null;
+  // `ends`: when core would stop it (an hour from the first sound at most)
+  ring: { label: string; started: string; snoozedUntil: string | null; beep?: boolean; ends?: string | null } | null;
   at: number; // when (ms)
 }
 
-/** A ring the face is running by itself; `why` says what is wrong with core. */
-export interface LocalRing { key: string; label: string; since: number; snoozedUntil: number | null; why: string }
+/** A ring the face is running by itself until `until` (ms); `why` says what is wrong with core. */
+export interface LocalRing { key: string; label: string; since: number; until: number; snoozedUntil: number | null; why: string }
 
 /** The ring the face owes while core is down, or null. Pure: `heard` is the last thing core said, `silenced` the
  *  rings stopped on the face already. */
-export function owedRing(heard: Heard | null, now: number, silenced: readonly string[]): { key: string; label: string; due: number } | null {
+export function owedRing(heard: Heard | null, now: number, silenced: readonly string[]): { key: string; label: string; due: number; until: number } | null {
   if (!heard) return null;
-  const cands: { key: string; label: string; due: number }[] = [];
+  // `until`: an alarm stops an hour after it first rang, whoever rings it and however often it was snoozed
+  const cands: { key: string; label: string; due: number; until: number }[] = [];
   if (heard.ring) {
     // core went away while ringing (rings again 45 s later; at once if the face was already beeping along, so there
     // is no silent gap), or while snoozed (rings 45 s after the snooze's end)
     const snooze = heard.ring.snoozedUntil ? Date.parse(heard.ring.snoozedUntil) : NaN;
     const wait = heard.ring.beep && !Number.isFinite(snooze) ? 0 : LOCAL_AFTER_MS;
-    cands.push({ key: `ring:${heard.ring.started}`, label: heard.ring.label, due: (Number.isFinite(snooze) ? Math.max(snooze, heard.at) : heard.at) + wait });
+    const ends = heard.ring.ends ? Date.parse(heard.ring.ends) : NaN;
+    const until = Number.isFinite(ends) ? ends : Date.parse(heard.ring.started) + LOCAL_MAX_MS;
+    cands.push({ key: `ring:${heard.ring.started}`, label: heard.ring.label, due: (Number.isFinite(snooze) ? Math.max(snooze, heard.at) : heard.at) + wait, until });
   }
   if (heard.next) {
     const at = Date.parse(heard.next.at);
-    if (Number.isFinite(at)) cands.push({ key: `alarm:${heard.next.id}:${heard.next.at}`, label: heard.next.label, due: at + LOCAL_AFTER_MS });
+    if (Number.isFinite(at)) cands.push({ key: `alarm:${heard.next.id}:${heard.next.at}`, label: heard.next.label, due: at + LOCAL_AFTER_MS, until: at + LOCAL_MAX_MS });
   }
-  return cands.find((c) => now >= c.due && now <= c.due + LOCAL_MAX_MS && !silenced.includes(c.key)) ?? null;
+  return cands.find((c) => now >= c.due && now < c.until && !silenced.includes(c.key)) ?? null;
 }
 
 /** What core's state says to remember. A core that cannot read its alarms (`degraded`) knows nothing about them:
@@ -56,7 +60,7 @@ export function hear(s: UIState, now: number, prev: Heard | null = null): Heard 
   const r = s.alarms.ringing;
   return {
     next: s.alarms.degraded ? prev?.next ?? null : s.alarms.next ? { id: s.alarms.next.id, label: s.alarms.next.label, at: s.alarms.next.at } : null,
-    ring: r ? { label: r.label, started: r.started_at, snoozedUntil: r.snoozed_until, beep: r.face_beep && !r.snoozed_until } : null,
+    ring: r ? { label: r.label, started: r.started_at, snoozedUntil: r.snoozed_until, beep: r.face_beep && !r.snoozed_until, ends: r.ends_at } : null,
     at: now,
   };
 }
@@ -214,12 +218,12 @@ export function useBackup(s: UIState, connected: boolean): Backup {
     const now = Date.now();
     if (local) {
       if (connected && stateAt.current > local.since && s.alarms.ringing) setLocal(null);
-      else if (now - local.since > LOCAL_MAX_MS) setLocal(null);
+      else if (now >= local.until) setLocal(null);
       return;
     }
     if (coreUp && !degraded) return;
     const owed = owedRing(saved.current.heard, now, saved.current.silenced);
-    if (owed) setLocal({ key: owed.key, label: owed.label, since: now, snoozedUntil: null, why: degraded ? DEGRADED_WHY : stuck ? STUCK_WHY : DOWN_WHY });
+    if (owed) setLocal({ key: owed.key, label: owed.label, since: now, until: owed.until, snoozedUntil: null, why: degraded ? DEGRADED_WHY : stuck ? STUCK_WHY : DOWN_WHY });
   }, [tick, coreUp, degraded, stuck, connected, s.alarms.ringing, local]);
 
   const r = s.alarms.ringing;

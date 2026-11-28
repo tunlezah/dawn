@@ -247,6 +247,8 @@ ringing:
   silence; the next-alarm card and *Diagnostics → Audio* say what was found.
 - **The radio is the alarm's while it rings or is snoozed**: retunes, decoder restarts and gain changes from the
   web wait, and the alarm has mpv players of its own, so nothing that was playing can pause it.
+- **An hour, then it stops**: every alarm and nap stops an hour after it first sounds, snoozes included (an alarm
+  can be set to stop sooner, never later). The face's own backup alarm keeps to the same hour.
 - **Restarts don't drop it**: a ring or a snooze in progress is saved, and dawn-core carries on with it after a
   crash, a watchdog restart or an update; a nap timer too. A nap stays saved until its ring has started, and a ring
   that will not start is retried and then falls back to the backup tone.

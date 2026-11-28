@@ -2,7 +2,7 @@
 # Generated from dawn_core.config.schema; every value shown is the default.
 # The file is validated on load and hot-reloaded when it changes.
 
-version: 1
+version: 2
 
 general:
   # Device name, used for AirPlay, Bluetooth and mDNS.
@@ -329,7 +329,8 @@ alarm_defaults:
   buzzer_after_s: 8
   # Get each alarm's sound ready this many minutes ahead: the players are started, the DAB radio is tuned and in sync, and scans wait until it has rung (0 = off).
   prepare_minutes: 5
-  max_ring_minutes: 30
+  # Every alarm and nap stops this long after it first sounds, snoozes included (an hour at most; an alarm's own limit can be shorter).
+  max_ring_minutes: 60
   # An alarm found this many whole minutes late (after a boot or a clock step) still rings; later than that it is logged as missed. 0 = only within the alarm's own minute.
   missed_grace_minutes: 10
   light_wake_minutes: 10

@@ -379,7 +379,10 @@ class AlarmDefaults(StrictModel):
         5, ge=0, le=30,
         description="Get each alarm's sound ready this many minutes ahead: the players are started, the DAB radio is tuned and in sync, and scans wait until it has rung (0 = off).",
     )
-    max_ring_minutes: int = Field(30, ge=1, le=180)
+    max_ring_minutes: int = Field(
+        60, ge=1, le=60,
+        description="Every alarm and nap stops this long after it first sounds, snoozes included (an hour at most; an alarm's own limit can be shorter).",
+    )
     missed_grace_minutes: int = Field(
         10, ge=0, le=60,
         description="An alarm found this many whole minutes late (after a boot or a clock step) still rings; later than that it is logged as missed. 0 = only within the alarm's own minute.",
@@ -387,6 +390,12 @@ class AlarmDefaults(StrictModel):
     light_wake_minutes: int = Field(10, ge=1, le=60)
     chime: Literal["gentle_bell", "rising_synth", "birds"] = "gentle_bell"
     buzzer: BuzzerConfig = BuzzerConfig()
+
+    @field_validator("max_ring_minutes", mode="before")
+    @classmethod
+    def _at_most_an_hour(cls, v: object) -> object:
+        # a file from before the hour's limit (up to 180) is read as 60, not refused (that would reset the section)
+        return 60 if isinstance(v, int) and not isinstance(v, bool) and v > 60 else v
 
 
 class TimersConfig(StrictModel):
@@ -592,7 +601,7 @@ class PowerConfig(StrictModel):
 class DawnConfig(StrictModel):
     """Root of config.yaml."""
 
-    version: Annotated[int, Field(ge=1)] = 1
+    version: Annotated[int, Field(ge=1)] = 2  # config/loader.py CONFIG_VERSION; older files are migrated on reading
     general: GeneralConfig = GeneralConfig()
     location: LocationConfig = LocationConfig()
     holidays: HolidayConfig = HolidayConfig()
