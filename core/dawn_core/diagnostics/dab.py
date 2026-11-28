@@ -139,8 +139,9 @@ def checks(f: dict[str, Any]) -> list[Check]:
         return c
     if f.get("paused"):
         # stopped on purpose: not a fault, and the chain below would only report its consequences
-        add("decoder", "DAB decoder (welle-cli)", "off", "Paused by cool mode: the decoder is stopped to keep the Pi cool while nothing uses the radio.",
-            "It starts again by itself before an alarm on the radio, when you play a station or scan, or when this page is open for a moment.")
+        why = "Radio standby" if f["paused"] == "standby" else f"Paused ({f['paused']})"
+        add("decoder", "DAB decoder (welle-cli)", "off", f"{why}: the decoder is stopped while nothing uses the radio, to save power and heat.",
+            "It starts again by itself before an alarm on the radio, for the bedtime check, when you play a station or scan, or when this page is open for a moment.")
         return c
     sdr = f["sdr"]
     if sdr["present"]:

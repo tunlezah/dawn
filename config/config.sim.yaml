@@ -268,3 +268,4 @@ sim:
   hub_url: http://127.0.0.1:8099
 power:
   cool_mode: "off"  # the e2e tests turn it on themselves (auto depends on the month)
+  dab_standby: false  # likewise: the simulated radio stays up through the browser tests

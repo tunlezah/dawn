@@ -10,6 +10,7 @@ interface SleepCfg {
   alarm_lead_minutes: number; end_when_bright: boolean; dark_lux: number; dark_after_s: number; bright_lux: number; bright_after_s: number;
   jump_every_s: number; level_percent: number; backlight_percent: number | null; screen_off: boolean; wake_percent: number;
 }
+interface PowerCfg { dab_standby: boolean; dab_standby_lead_minutes: number; idle_after_s: number }
 interface BurnInCfg { pixel_orbit: boolean; strip_autohide_s: number; scene_daily: boolean }
 interface DisplayCfg {
   layout: 'rect' | 'round'; theme: 'dark' | 'light'; low_cpu: string; show_seconds: boolean; clock_24h: boolean; ambient_after_s: number; scene: boolean;
@@ -260,6 +261,9 @@ function CoolModeCard() {
   const [mode, setMode] = useReactState<string | null>(null);
   const shown = mode ?? p.mode;
   const set = (m: string) => { setMode(m); api.patch('/api/config', { power: { cool_mode: m } }).catch(() => setMode(null)); };
+  const [cfg, setCfg] = useReactState<PowerCfg | null>(null);
+  useEffect(() => { api.get<{ power: PowerCfg }>('/api/config').then((c) => setCfg(c.power)).catch(() => {}); }, []);
+  const patchPower = (v: Partial<PowerCfg>) => api.patch('/api/config', { power: v }).then(() => api.get<{ power: PowerCfg }>('/api/config').then((c) => setCfg(c.power)));
   const temp = s.system.cpu_temp_c !== null ? ` · SoC ${Math.round(s.system.cpu_temp_c)} °C` : '';
   const parts = p.cool
     ? [`Cool${temp}`, p.dab_paused ? 'radio paused' : null, p.cpu_cap_mhz ? `CPU capped at ${(p.cpu_cap_mhz / 1000).toFixed(1)} GHz` : null].filter(Boolean).join(' · ')
@@ -276,8 +280,14 @@ function CoolModeCard() {
         </div>
       </Row>
       <div className="text-sm py-1">{parts}</div>
-      <div className="text-xs text-muted">{p.cool ? `Why: ${p.reason}.` : `Not cool: ${p.reason}.`}{p.dab_paused ? '' : p.cool ? ` Radio: ${p.dab_reason}.` : ''}{today ? ` ${today} min in cool mode today.` : ''}</div>
+      <div className="text-xs text-muted">{p.cool ? `Why: ${p.reason}.` : `Not cool: ${p.reason}.`}{today ? ` ${today} min in cool mode today.` : ''}</div>
       <div className="text-xs text-faint mt-1">Pausing the radio, a CPU cap and frozen animations; the radio is back minutes before any alarm on DAB.</div>
+      {cfg && (
+        <Row label="Radio standby" hint={`all year: the DAB decoder stops when nothing uses the radio for ${Math.round(cfg.idle_after_s / 60)} min, and is back ${cfg.dab_standby_lead_minutes} min before an alarm on DAB · Radio on then takes a few seconds`}>
+          <Switch label="Radio standby" on={cfg.dab_standby} onChange={(v) => patchPower({ dab_standby: v })} />
+        </Row>
+      )}
+      <div className="text-xs text-muted" data-testid="radio-state">Radio: {p.dab_paused ? (p.standby && !p.cool ? 'in standby' : 'paused') : 'on'} ({p.dab_reason || '–'}).</div>
     </Card>
   );
 }

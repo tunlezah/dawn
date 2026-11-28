@@ -139,8 +139,17 @@ class PowerService(Service):
             dab_in_slot=self._dab_in_slot(), dab_page_open=bool(dab and dab.page_polled_at and now - dab.page_polled_at < DAB_PAGE_S),
             ntp_live=any(s.kind == "ntp" and s.live for s in st.time_sources.sources),
             gps_live=any(s.kind == "gps" and s.live for s in st.time_sources.sources),
-            dab_last_sample=self._dab_sample(now),
+            dab_last_sample=self._dab_sample(now), dab_check=self._dab_check(),
+            alarm_on=st.alarms.ringing is not None or st.alarms.light_wake_active,
         )
+
+    def _dab_check(self) -> str | None:
+        try:
+            from ..alarms.service import AlarmService
+
+            return self.ctx.svc(AlarmService).dab_check
+        except (ImportError, KeyError, AttributeError):
+            return None
 
     def _busy(self, wall: datetime) -> str | None:
         st = self.ctx.store.state
@@ -202,9 +211,9 @@ class PowerService(Service):
                         # paused by us, or the first tick after a start (a crash while it was stopped): bring it back
                         dab.wake(force_start=self._first)
                 elif not dab.paused:
-                    await dab.pause("cool mode")
+                    await dab.pause(plan.dab_pause_reason)
             except Exception:  # noqa: BLE001
-                log.exception("cool mode: the decoder could not be paused or woken")
+                log.exception("the decoder could not be paused or woken (%s)", plan.dab_reason)
         self._write_cap(plan.cpu_cap_mhz)
         disp = self.ctx.store.state.display
         if disp.cool != plan.freeze:
@@ -242,7 +251,7 @@ class PowerService(Service):
         p = self.ctx.store.state.power
         dab = self._dab()
         p.mode = self.ctx.config.power.cool_mode
-        p.cool, p.reason, p.hot = plan.cool, plan.reason, plan.hot
+        p.cool, p.reason, p.hot, p.standby = plan.cool, plan.reason, plan.hot, plan.standby
         p.dab_paused = bool(dab and dab.paused)
         p.dab_reason = plan.dab_reason
         p.cpu_cap_mhz = self._cap_written

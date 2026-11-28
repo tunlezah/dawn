@@ -127,6 +127,7 @@ class AlarmService(Service):
         self._next_dab: tuple[str, datetime] | None = None  # the next alarm on DAB: (label, when)
         self.next_dab_wake: datetime | None = None  # ...and when it first needs the radio's attention (its light wake if earlier)
         self._evening_on: str | None = None  # the day the evening readiness check ran
+        self.dab_check: str | None = None  # the evening check is using the radio: power/ keeps the decoder running
         self._evening_task: asyncio.Task[None] | None = None
 
     # ---- lifecycle -------------------------------------------------------

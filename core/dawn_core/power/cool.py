@@ -1,4 +1,9 @@
-"""Cool mode: a pure planner, walked minute by minute in the tests like the sleep planner.
+"""Cool mode and radio standby: a pure planner, walked minute by minute in the tests like the sleep planner.
+
+Radio standby (all year, `dab_standby`): whenever nothing uses the radio (idle_after_s without a touch, the controls
+or the web UI, and no station, scan or DAB diagnostics page), the DAB decoder is stopped. It is running again
+`dab_standby_lead_minutes` before any alarm on DAB (or its light wake), for the bedtime readiness check, and for DAB
+time when there is no NTP or GPS. Playing a station starts it on the spot (a few seconds).
 
 On a hot day, while nothing much is happening, the Pi runs cooler: the DAB decoder is stopped (the stick streams
 2 MS/s and welle-cli demodulates around the clock, playing or not), the CPU is capped, the face's animations freeze,
@@ -36,6 +41,8 @@ class CoolInputs:
     ntp_live: bool = False
     gps_live: bool = False
     dab_last_sample: float | None = None  # monotonic time dawn-timed last wrote a time sample
+    dab_check: str | None = None  # something checks the radio now (the bedtime readiness check): why
+    alarm_on: bool = False  # an alarm or nap is ringing or snoozed, or a light wake is on
 
 
 @dataclass(frozen=True)
@@ -44,6 +51,8 @@ class CoolPlan:
     reason: str = "starting"
     dab_wanted: bool = True
     dab_reason: str = "not cool"
+    standby: bool = False  # radio standby: nothing uses the radio
+    dab_pause_reason: str = "cool mode"  # what a pause is put down to: "standby" or "cool mode"
     cpu_cap_mhz: int | None = None
     freeze: bool = False
     lux_hz: float | None = None  # None: the configured rate
@@ -132,13 +141,17 @@ class CoolPlanner:
         prep = timedelta(minutes=self.prepare_minutes)
         in_prep = i.next_alarm_at is not None and i.next_alarm_at - wall <= prep + timedelta(minutes=1)
         # ---- the decoder ---------------------------------------------------------------------------------------
+        # standby: idle, whatever the weather (playing AirPlay or Bluetooth is not using the radio)
+        standby = c.dab_standby and idle_for >= c.idle_after_s and not i.alarm_on
+        may_pause = standby or (cool and c.pause_dab)
         dab_lead = prep + timedelta(minutes=c.dab_wake_lead_minutes + 1)
-        sync_why = self._time_sync(now, i) if cool and c.pause_dab else None
-        if not cool:
-            dab_wanted, dab_reason = True, "not cool"
+        if c.dab_standby:
+            dab_lead = max(dab_lead, timedelta(minutes=c.dab_standby_lead_minutes))
+        sync_why = self._time_sync(now, i) if may_pause else None
+        if not may_pause:
+            dab_wanted = True
+            dab_reason = f"in use {idle_for:.0f} s ago" if c.dab_standby else "pausing the radio is off" if cool else "not cool"
             self._sync_started = None
-        elif not c.pause_dab:
-            dab_wanted, dab_reason = True, "pausing the radio is off"
         elif i.next_dab_alarm_at is not None and i.next_dab_alarm_at - wall <= dab_lead:
             dab_wanted, dab_reason = True, "an alarm on the radio is coming"
         elif i.dab_in_slot:
@@ -147,14 +160,17 @@ class CoolPlanner:
             dab_wanted, dab_reason = True, "a scan is running"
         elif i.dab_page_open:
             dab_wanted, dab_reason = True, "the DAB diagnostics page is open"
+        elif i.dab_check:
+            dab_wanted, dab_reason = True, i.dab_check
         elif sync_why:
             dab_wanted, dab_reason = True, sync_why
         else:
-            dab_wanted, dab_reason = False, "paused (cool mode)"
+            dab_wanted, dab_reason = False, "standby: nothing uses the radio" if standby else "paused (cool mode)"
         # ---- the rest ------------------------------------------------------------------------------------------
         cap = c.cpu_max_mhz if cool and c.cpu_max_mhz > 0 and not in_prep else None
         self.plan = CoolPlan(
-            cool=cool, reason=reason, dab_wanted=dab_wanted, dab_reason=dab_reason, cpu_cap_mhz=cap,
+            cool=cool, reason=reason, dab_wanted=dab_wanted, dab_reason=dab_reason, standby=standby,
+            dab_pause_reason="standby" if standby else "cool mode", cpu_cap_mhz=cap,
             freeze=cool and c.freeze_animations, lux_hz=c.lux_sample_hz if cool else None,
             poll_scale=2.0 if cool and not in_prep else 1.0, hot=self.hot,
         )

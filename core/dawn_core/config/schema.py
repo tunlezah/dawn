@@ -576,6 +576,12 @@ class PowerConfig(StrictModel):
     hot_day_c: float = Field(30.0, ge=10, le=50, description="auto: today's forecast maximum at or above this means cool mode for the day.")
     idle_after_s: int = Field(300, ge=30, le=7200, description="No activity (touch, controls, playing, the web UI) for this long before cool mode starts.")
     pause_dab: bool = Field(True, description="Stop the DAB decoder while cool (the stick and its decoding are the largest load); it is back before any alarm on DAB.")
+    dab_standby: bool = Field(
+        True,
+        description="Radio standby, all year: stop the DAB decoder whenever nothing uses the radio (no touch, controls or web UI for idle_after_s); "
+        "it starts again for a station, a scan or the DAB diagnostics page (a few seconds), and dab_standby_lead_minutes before an alarm on DAB.",
+    )
+    dab_standby_lead_minutes: int = Field(15, ge=1, le=60, description="In standby, the decoder is running again this long before an alarm on DAB (or its light wake).")
     dab_wake_lead_minutes: int = Field(3, ge=1, le=30, description="The decoder is running again this long before an alarm's preparation (alarm_defaults.prepare_minutes) starts.")
     dab_time_sync_every_h: float = Field(6.0, ge=0.5, le=48, description="With no live NTP or GPS time, run the decoder this often for DAB time.")
     dab_time_sync_minutes: int = Field(10, ge=1, le=120, description="...for this long, or until dawn-timed has written samples.")

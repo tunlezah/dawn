@@ -276,7 +276,7 @@ class DabState(BaseModel):
     scan: ScanProgress = ScanProgress()
     last_scan_at: str | None = None
     service_state: str = "unknown"  # systemd state of dawn-dab
-    paused: str | None = None  # the decoder was stopped on purpose (cool mode): why
+    paused: str | None = None  # the decoder was stopped on purpose (radio standby or cool mode): why
 
 
 class Preset(BaseModel):
@@ -472,6 +472,7 @@ class PowerState(BaseModel):
     cool: bool = False
     reason: str = "starting"
     hot: bool = False  # the SoC has been above power.enter_temp_c long enough
+    standby: bool = False  # radio standby (power.dab_standby): nothing uses the radio, so the decoder may stop
     dab_paused: bool = False
     dab_reason: str = ""
     cpu_cap_mhz: int | None = None

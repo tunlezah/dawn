@@ -40,7 +40,7 @@ def test_a_summer_night_with_a_dab_alarm_at_0630() -> None:
 
     def inputs(wall, mono):
         busy = "an alarm is ringing or snoozed" if alarm <= wall < alarm + timedelta(minutes=10) else None
-        return CoolInputs(month=wall.month, latitude=-33.9, last_activity=last_touch, busy=busy, ntp_live=True,
+        return CoolInputs(month=wall.month, latitude=-33.9, last_activity=last_touch, busy=busy, ntp_live=True, alarm_on=busy is not None,
                           next_alarm_at=alarm if wall < alarm else None, next_dab_alarm_at=alarm if wall < alarm else None)
 
     plans = list(walk(p, datetime(2027, 1, 15, 5, 0, tzinfo=SYD), 100, inputs))
@@ -126,7 +126,7 @@ def test_the_radio_runs_while_something_needs_it(why, field) -> None:
 def test_off_is_never_cool_and_pause_dab_false_keeps_the_radio() -> None:
     wall = datetime(2027, 1, 10, 13, 0, tzinfo=SYD)
     assert not CoolPlanner(PowerConfig(cool_mode="off")).update(10_000.0, wall, CoolInputs(last_activity=0.0)).cool
-    plan = CoolPlanner(PowerConfig(cool_mode="on", pause_dab=False)).update(10_000.0, wall, CoolInputs(last_activity=0.0, ntp_live=True))
+    plan = CoolPlanner(PowerConfig(cool_mode="on", pause_dab=False, dab_standby=False)).update(10_000.0, wall, CoolInputs(last_activity=0.0, ntp_live=True))
     assert plan.cool and plan.dab_wanted
 
 
@@ -233,3 +233,67 @@ async def test_the_supervisor_leaves_a_paused_decoder_alone_until_the_power_loop
     await s.check(now=t + 100)
     await s.check(now=t + 140)
     assert restarts(host) == ["dawn-dab"]
+
+
+# ---- radio standby (all year) ---------------------------------------------------------------------------------------
+def test_radio_standby_all_year_with_a_dab_alarm_at_0630() -> None:
+    p = CoolPlanner(PowerConfig(cool_mode="off", dab_standby=True, idle_after_s=300, dab_standby_lead_minutes=15), prepare_minutes=5)
+    alarm = datetime(2027, 6, 15, 6, 30, tzinfo=SYD)  # June: winter, cool mode off
+
+    def inputs(wall, mono):
+        busy = "an alarm is ringing or snoozed" if alarm <= wall < alarm + timedelta(minutes=10) else None
+        return CoolInputs(month=wall.month, latitude=-33.9, last_activity=10_000.0, busy=busy, ntp_live=True,
+                          alarm_on=busy is not None, next_alarm_at=alarm if wall < alarm else None,
+                          next_dab_alarm_at=alarm if wall < alarm else None)
+
+    by_min = {w.strftime("%H:%M"): pl for w, pl in walk(p, datetime(2027, 6, 15, 5, 0, tzinfo=SYD), 100, inputs)}
+    assert by_min["05:04"].dab_wanted and by_min["05:04"].dab_reason.startswith("in use")
+    assert not by_min["05:05"].dab_wanted and by_min["05:05"].standby and not by_min["05:05"].cool
+    assert by_min["05:05"].dab_reason == "standby: nothing uses the radio" and by_min["05:05"].dab_pause_reason == "standby"
+    assert by_min["05:05"].cpu_cap_mhz is None and not by_min["05:05"].freeze  # standby is the radio only
+    assert not by_min["06:14"].dab_wanted
+    assert all(by_min[f"06:{m:02d}"].dab_wanted for m in range(15, 40)), "back 15 min before the alarm, and while it rings"
+
+
+def test_standby_does_not_wait_for_airplay_and_wakes_for_what_needs_the_radio() -> None:
+    p = CoolPlanner(PowerConfig(cool_mode="off", dab_standby=True, idle_after_s=300))
+    wall = datetime(2027, 6, 15, 14, 0, tzinfo=SYD)
+
+    def plan(**kw):
+        return p.update(10_000.0, wall, CoolInputs(**{"last_activity": 0.0, "ntp_live": True, **kw}))
+
+    assert not plan(busy="something is playing").dab_wanted  # AirPlay or Bluetooth playing: not the radio
+    assert plan(dab_in_slot=True).dab_wanted
+    assert plan(scan_running=True).dab_wanted and plan(dab_page_open=True).dab_wanted
+    check = plan(dab_check="the bedtime check")
+    assert check.dab_wanted and check.dab_reason == "the bedtime check"
+    assert plan(last_activity=9_990.0).dab_wanted  # a touch ten seconds ago
+    off = CoolPlanner(PowerConfig(cool_mode="off", dab_standby=False)).update(10_000.0, wall, CoolInputs(last_activity=0.0, ntp_live=True))
+    assert off.dab_wanted and off.dab_reason == "not cool"
+
+
+def test_standby_without_network_time_still_runs_the_radio_for_dab_time() -> None:
+    p = CoolPlanner(PowerConfig(cool_mode="off", dab_standby=True, dab_time_sync_every_h=6, dab_time_sync_minutes=10))
+    wall = datetime(2027, 6, 15, 14, 0, tzinfo=SYD)
+    assert p.update(0.0, wall, CoolInputs(last_activity=-10_000.0)).dab_wanted
+    assert not p.update(601.0, wall, CoolInputs(last_activity=-10_000.0)).dab_wanted
+    assert p.update(601.0 + 6 * 3600, wall, CoolInputs(last_activity=-10_000.0)).dab_wanted
+
+
+async def test_the_service_puts_the_radio_in_standby_and_a_station_wakes_it(app_ctx) -> None:
+    ctx, pw, dab, units = app_ctx
+    await ctx.cfg_mgr.update({"power": {"dab_standby": True, "idle_after_s": 60}})
+    from dawn_core.state.ui import TimeSource
+
+    ctx.store.state.time_sources.sources = [TimeSource(name="pool", kind="ntp", live=True)]
+    ctx.last_activity = pw._started = -1000.0
+    pw._first = False
+    wall = datetime(2027, 6, 10, 14, 0, tzinfo=SYD)
+    plan = await pw.tick(now=10.0, wall=wall)
+    assert not plan.cool and plan.standby and dab.paused == "standby" and units == ["stop"]
+    assert ctx.store.state.power.standby and ctx.store.state.power.dab_paused and not ctx.store.state.display.cool
+    pw._dab_in_slot = lambda: True  # "Radio on"
+    plan = await pw.tick(now=15.0, wall=wall)
+    assert plan.dab_wanted
+    await asyncio.wait([dab._waking], timeout=2)
+    assert units == ["stop", "start"] and dab.paused is None

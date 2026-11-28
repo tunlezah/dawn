@@ -308,6 +308,13 @@ preparation starts, and any use of the clock ends cool mode at once. Diagnostics
 as a fault. *On* cools whenever idle; *Off* never. Measure it on the device before tuning the defaults (see the
 work-package notes): log `sys.temp` for 45 minutes with cool mode off and then on, at the same room temperature.
 
+**Radio standby** (all year, *Display → Cool mode → Radio standby*, `power.dab_standby`): whatever the weather, the DAB
+decoder stops after five minutes in which nothing uses the radio (no touch, controls or open control UI, and no
+station playing, scan or DAB diagnostics page; AirPlay or Bluetooth playing does not keep it). It is running again
+15 minutes before any alarm on DAB or its light wake (`dab_standby_lead_minutes`), for the bedtime readiness check
+(woken for up to three minutes to check the alarm's station is on air), and every few hours for DAB time when there is
+no NTP or GPS. Pressing *Radio on* from standby takes a few seconds while the decoder starts.
+
 ### Sleep mode and burn-in
 
 In Standby at night the face shows the clock alone: small, deep amber on black at the lowest
@@ -430,7 +437,7 @@ set the tuner gain, poll the time sources, play a test tone):
 | Time not synced | *Diagnostics → Time sync* (the first failing step in each chain); `chronyc sources -v`; `gpsd` on `/dev/gps0`; `ipcs -m` shows SHM 0 and 2 |
 | No GPS fix | *Diagnostics → GPS*: satellites heard and their signal (four or more above 30 dBHz for a reliable fix), the sky plot shows what the window or walls block |
 | GPS shows "Not fitted" (hollow yellow ring) | no GPS module is plugged in, which is fine: GPS is optional. Plug a u-blox USB receiver in and it is picked up within 30 s. "Missing" (amber) means one was there and has gone: plug it back in, or *Forget the GPS module* if it was removed on purpose |
-| The radio takes a few seconds to start, or *Diagnostics → DAB radio* says "Paused by cool mode" | cool mode stopped the decoder while nothing used it (*Display → Cool mode*); it comes back by itself for alarms, playback, scans and the diagnostics page. Set it to *Off* to keep the decoder running |
+| The radio takes a few seconds to start, or *Diagnostics → DAB radio* says "Radio standby" or "Paused (cool mode)" | radio standby or cool mode stopped the decoder while nothing used it (*Display → Cool mode*); it comes back by itself for alarms, the bedtime check, playback, scans and the diagnostics page. Switch *Radio standby* off and set cool mode to *Off* to keep the decoder running |
 | Brightness does not react | *Status → Hardware → Light sensor*; `i2cdetect -y 1` (0x10/0x48); without a sensor the schedule is used |
 | AirPlay missing on the phone | `systemctl status shairport-sync nqptp`; same subnet; name in *Audio → AirPlay* |
 | Bluetooth will not pair | *Audio → Bluetooth → Pair new device* (discoverable 3 min); `bluetoothctl show`; user dawn in group `bluetooth` |
