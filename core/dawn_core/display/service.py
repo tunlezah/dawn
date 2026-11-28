@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from ..config import DawnConfig
 from ..context import DawnContext
@@ -15,7 +15,7 @@ from ..tasks import spawn
 from .backlight import Backlight, make_backlight
 from .curve import BrightnessController, Hysteresis
 from .sensors import LuxSensor, make_sensor
-from .sleep import SleepPlanner, SleepSettings, parse_hhmm
+from .sleep import SleepPlanner, SleepSettings, last_at, parse_hhmm
 from .sun import next_sunrise, sun_times
 
 log = logging.getLogger("dawn.display")
@@ -112,6 +112,16 @@ class DisplayService(Service):
     def is_daytime(self, now: datetime) -> bool:
         return bool(self._sun) and self._sun["sunrise"] <= now < self._sun["sunset"]
 
+    def palette_hours(self, now: datetime) -> bool:
+        """May the face use the night palette now? Only once `night_palette_from` has passed since the last sunrise:
+        the evening keeps the normal colours and background (dimmed) until bedtime, sensor or not."""
+        frm = self.ctx.config.display.brightness.night_palette_from
+        if frm is None or not self._sun:
+            return True
+        rise = self._sun["sunrise"]
+        last_rise = rise if rise <= now else rise - timedelta(days=1)
+        return last_at(now, parse_hhmm(frm)).timestamp() >= last_rise.timestamp()
+
     # ---- loop ------------------------------------------------------------
     async def restart_loop(self) -> None:
         if self._task and not self._task.done():
@@ -148,12 +158,14 @@ class DisplayService(Service):
                 a = cfg.display.lux_sensor.smoothing
                 self.lux = raw if self.lux is None else (self.lux + a * (raw - self.lux))
 
-        # 2. night palette
+        # 2. night: `dim` is night for the eyes (a dark room, or after sunset without a sensor) and sets the tap and
+        # ring levels; the night palette (`night`) also waits for night_palette_from, so the evening keeps its colours
         schedule_night = not self.is_daytime(now)
         if self.sensor and self.lux is not None:
-            night = self.night_hys.update(self.lux)
+            dim = self.night_hys.update(self.lux)
         else:
-            night = schedule_night and b.sunset_night_palette
+            dim = schedule_night and b.sunset_night_palette
+        night = dim and self.palette_hours(now)
 
         # 3. manual override expiry
         if self.mode == "manual" and self.manual_until and now >= self.manual_until:
@@ -179,12 +191,12 @@ class DisplayService(Service):
         elif ringing:
             # an alarm lights the screen as a tap does, so its time and how to snooze or stop it can be read at once
             # (dimly at night: the curve alone would leave it at the backlight minimum in a dark bedroom)
-            forced = sl.wake_percent if (night or st.display.sleep) else b.standby_wake_percent
+            forced = sl.wake_percent if (dim or st.display.sleep) else b.standby_wake_percent
         elif sleeping:
             forced = 0 if dark else floor
         elif st.face.wake_until and datetime.fromisoformat(st.face.wake_until) > now and st.face.mode == "standby":
             # a tap at night (or out of sleep mode) must not be a torch in the face
-            forced = sl.wake_percent if (night or st.display.sleep) else b.standby_wake_percent
+            forced = sl.wake_percent if (dim or st.display.sleep) else b.standby_wake_percent
         # cool mode's optional backlight cap; never on a ring or a light wake
         from ..power.service import cool_plan
 

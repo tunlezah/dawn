@@ -107,6 +107,7 @@ display:
     post_sunset_cap_percent: 40
     post_sunset_cap_minutes: 60
     sunset_night_palette: true
+    night_palette_from: '21:45'
     manual_override_until: sunrise
     standby_wake_percent: 100
   kiosk_url: http://127.0.0.1:8080/face

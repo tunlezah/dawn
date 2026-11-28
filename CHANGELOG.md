@@ -5,6 +5,16 @@ All notable changes to Dawn are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-11-29
+
+### Changed
+- The night palette now waits for 21:45 every evening (`display.brightness.night_palette_from`, Display → Night
+  palette → "Not before"). From sunset until then the face keeps its normal colours and background picture, but
+  at the night brightness: the dimmest level without a light sensor, the room's level with one. A tap or a ring
+  in that time is dim too (`sleep.wake_percent`), as at night. With a sensor, a dark room no longer brings the
+  night palette by day either; it comes between 21:45 and sunrise when the room is dark. Switch "Not before"
+  off for the old behaviour (from sunset, or whenever the room is dark).
+
 ## [0.3.0] - 2026-11-28
 
 ### Changed

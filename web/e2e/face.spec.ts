@@ -163,13 +163,19 @@ test('menu sheet: holding Standby shows the shutdown countdown and releasing can
 });
 
 test('night palette follows the light sensor', async ({ page }) => {
-  await page.goto('/face');
-  await hub({ lux: 0.5 });
-  await waitFor((s) => s.display.palette === 'night', 5000);
-  await expect.poll(async () => page.evaluate(() => document.documentElement.dataset.palette)).toBe('night');
-  await hub({ lux: 150 });
-  await waitFor((s) => s.display.palette === 'dark', 5000);
-  await expect.poll(async () => page.evaluate(() => document.documentElement.dataset.palette)).toBe('dark');
+  // no "not before" time here (the simulator ships 21:45), so the result does not depend on the hour
+  await config({ display: { brightness: { night_palette_from: null } } });
+  try {
+    await page.goto('/face');
+    await hub({ lux: 0.5 });
+    await waitFor((s) => s.display.palette === 'night', 5000);
+    await expect.poll(async () => page.evaluate(() => document.documentElement.dataset.palette)).toBe('night');
+    await hub({ lux: 150 });
+    await waitFor((s) => s.display.palette === 'dark', 5000);
+    await expect.poll(async () => page.evaluate(() => document.documentElement.dataset.palette)).toBe('dark');
+  } finally {
+    await config({ display: { brightness: { night_palette_from: '21:45' } } });
+  }
 });
 
 test('DAB playback shows station, DLS and slide; the encoder still pops the volume overlay', async ({ page }) => {
