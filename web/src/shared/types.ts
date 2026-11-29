@@ -15,7 +15,7 @@ export interface DisplayState {
   brightness: number; target: number; mode: 'auto' | 'manual'; manual_until: string | null; night: boolean;
   palette: 'dark' | 'light' | 'night'; lux: number | null; sensor: string | null; sensor_found: boolean;
   layout: 'rect' | 'round'; low_cpu: boolean; overlay_dim: number; backlight_driver: string;
-  sunrise: string | null; sunset: string | null; schedule_night: boolean; show_seconds: boolean; ambient_after_s: number; scene: boolean;
+  sunrise: string | null; sunset: string | null; schedule_night: boolean; sun_elevation: number | null; sensor_note: string | null; show_seconds: boolean; ambient_after_s: number; scene: boolean;
   sleep: boolean; sleep_reason: string | null; sleep_enabled: boolean; sleep_next_start: string | null; sleep_next_end: string | null;
   sleep_screen_off: boolean; sleep_jump_s: number; sleep_level: number; room: 'dark' | 'bright' | 'between' | null;
   orbit: boolean; strip_autohide_s: number; scene_daily: boolean; cool: boolean;
@@ -67,7 +67,7 @@ export interface DabService {
 }
 export interface ScanProgress { running: boolean; channel: string | null; index: number; total: number; found_services: number; found_ensembles: number; started_at: string | null }
 export interface PowerState {
-  mode: 'off' | 'auto' | 'on'; cool: boolean; reason: string; hot: boolean; dab_paused: boolean; dab_reason: string; cpu_cap_mhz: number | null; cool_today_s: number;
+  mode: 'off' | 'auto' | 'on'; cool: boolean; reason: string; hot: boolean; standby: boolean; heat: boolean; heat_since: string | null; heat_stopped: string[]; poweroff_in_s: number | null; poweroff_step: string | null; dab_paused: boolean; dab_reason: string; cpu_cap_mhz: number | null; cool_today_s: number;
 }
 export interface DabState {
   enabled: boolean; available: boolean; sdr_present: boolean; tuner: string | null; channel: string | null; ensemble: string | null;
@@ -120,7 +120,7 @@ export interface UIState {
 export const EMPTY_STATE: UIState = {
   version: 0, now: '', tz: 'Australia/Sydney',
   face: { mode: 'standby', message: null, hint: null, menu_open: false, menu_page: null, wake_until: null, peek_until: null, shutdown_countdown: null, setup: null, setup_open: false },
-  display: { brightness: 60, target: 60, mode: 'auto', manual_until: null, night: false, palette: 'dark', lux: null, sensor: null, sensor_found: false, layout: 'rect', low_cpu: false, overlay_dim: 0, backlight_driver: 'none', sunrise: null, sunset: null, schedule_night: false, show_seconds: false, ambient_after_s: 20, scene: true,
+  display: { brightness: 60, target: 60, mode: 'auto', manual_until: null, night: false, palette: 'dark', lux: null, sensor: null, sensor_found: false, layout: 'rect', low_cpu: false, overlay_dim: 0, backlight_driver: 'none', sunrise: null, sunset: null, schedule_night: false, sun_elevation: null, sensor_note: null, show_seconds: false, ambient_after_s: 20, scene: true,
     sleep: false, sleep_reason: null, sleep_enabled: true, sleep_next_start: null, sleep_next_end: null, sleep_screen_off: false, sleep_jump_s: 120, sleep_level: 72, room: null,
     orbit: true, strip_autohide_s: 120, scene_daily: true, cool: false },
   audio: { volume: 35, muted: false, sink: null, sinks: [], pinned_sink: null, eq: { enabled: true, bass_db: 0, treble_db: 0, bass_max_db: 0, highpass_hz: null }, active_source: 'none', sources: [], volume_overlay_until: null, backend: 'sim', audio_flowing: false },
@@ -136,5 +136,5 @@ export const EMPTY_STATE: UIState = {
   airplay: { available: false, name: 'Dawn', active: false, client: null, playing: false },
   settings: { timezone: 'Australia/Sydney', holiday_region: 'NSW', holiday_scope: 'statewide', latitude: 0, longitude: 0, location_source: 'config', name: 'Dawn', clock_24h: true, theme: 'dark', auth_required: false },
   diagnostics: { updated_at: null, fail: 0, warn: 0, problems: [] },
-  power: { mode: 'auto', cool: false, reason: 'starting', hot: false, dab_paused: false, dab_reason: '', cpu_cap_mhz: null, cool_today_s: 0 },
+  power: { mode: 'auto', cool: false, reason: 'starting', hot: false, standby: false, heat: false, heat_since: null, heat_stopped: [], poweroff_in_s: null, poweroff_step: null, dab_paused: false, dab_reason: '', cpu_cap_mhz: null, cool_today_s: 0 },
 };

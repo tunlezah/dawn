@@ -17,6 +17,7 @@ from .schema import DawnConfig
 log = logging.getLogger("dawn.config")
 
 DEFAULT_PATH = "/etc/dawn/config.yaml"
+CONFIG_VERSION = 2  # 2: alarms stop an hour after the first sound (the old default of 30 min becomes 60)
 
 
 def config_path() -> Path:
@@ -34,7 +35,36 @@ def _read_yaml(path: Path) -> dict[str, Any]:
         data = yaml.safe_load(f) or {}
     if not isinstance(data, dict):
         raise ValueError(f"{path}: top level must be a mapping")
+    migrate(data)
     return data
+
+
+def migrate(data: dict[str, Any]) -> bool:
+    """Bring a file written by an older version up to CONFIG_VERSION, in place. True when anything changed."""
+    if not data:
+        return False
+    try:
+        version = int(data.get("version", 1))
+    except (TypeError, ValueError):
+        return False  # left for validation to report
+    if version >= CONFIG_VERSION:
+        return False
+    if version < 2:
+        # every config file written so far holds all the defaults: 30 here is the old default, not a choice
+        ad = data.get("alarm_defaults")
+        if isinstance(ad, dict) and ad.get("max_ring_minutes") == 30:
+            ad["max_ring_minutes"] = 60
+    data["version"] = CONFIG_VERSION
+    return True
+
+
+def _file_version(path: Path) -> int | None:
+    try:
+        with path.open("r", encoding="utf-8") as f:
+            data = yaml.safe_load(f)
+        return int(data.get("version", 1)) if isinstance(data, dict) and data else None
+    except (OSError, ValueError, TypeError, yaml.YAMLError):
+        return None
 
 
 def load_config(path: Path | None = None) -> DawnConfig:
@@ -113,6 +143,7 @@ class ConfigManager:
         # a file that fails validation does not stop dawn-core: the sections that validate are used, the others
         # fall back to their defaults, and `last_error` says so until the file is fixed
         self.config, self.last_error = load_config_lenient(self.path)
+        self._save_migrated()
         self._mtime = self._stat()
         self._listeners: list[Listener] = []
         self._error_listeners: list[Callable[[str | None], None]] = []
@@ -123,6 +154,18 @@ class ConfigManager:
             return self.path.stat().st_mtime
         except FileNotFoundError:
             return 0.0
+
+    def _save_migrated(self) -> None:
+        """A file from an older version was migrated as it was read: write it back once, so it says what is used.
+        Only a file that validated whole (one with errors keeps its own text for the user to fix)."""
+        v = _file_version(self.path)
+        if v is None or v >= CONFIG_VERSION or self.last_error is not None:
+            return
+        try:
+            write_config(self.config, self.path)
+            log.info("%s migrated from version %d to %d", self.path, v, CONFIG_VERSION)
+        except OSError as e:
+            log.warning("%s could not be rewritten after its migration (%s); it is migrated each time it is read", self.path, e)
 
     def on_change(self, fn: Listener) -> None:
         self._listeners.append(fn)

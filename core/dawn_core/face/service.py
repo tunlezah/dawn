@@ -54,6 +54,8 @@ class FaceService(Service):
             mode = "ringing"
         elif st.alarms.light_wake_active:
             mode = "lightwake"
+        elif self._heat_dark(now):
+            mode = "sleep"  # heat protection: the screen dark whatever was on it; a tap shows it, an alarm lights it
         elif st.timers.nap is not None and st.audio.active_source == "none":
             mode = "countdown"
         elif st.audio.active_source != "none":
@@ -76,6 +78,14 @@ class FaceService(Service):
             if mode == "ringing":
                 f.menu_open = False
             self.ctx.store.touch()
+
+    def _heat_dark(self, now: datetime) -> bool:
+        st = self.ctx.store.state
+        f = st.face
+        if not st.power.heat or f.menu_open or (f.wake_until and datetime.fromisoformat(f.wake_until) > now):
+            return False
+        # a message stays readable (the power-off warning among them)
+        return not (f.message is not None and (f.message.until is None or datetime.fromisoformat(f.message.until) > now))
 
     async def restart_loop(self) -> None:
         if self._task and not self._task.done():
@@ -134,7 +144,8 @@ class FaceService(Service):
             return
         if f.mode == "sleep":
             now = self.ctx.store.now()
-            if self.ctx.config.display.sleep.screen_off and not (f.peek_until and datetime.fromisoformat(f.peek_until) > now):
+            dark = self.ctx.config.display.sleep.screen_off or self.ctx.store.state.power.heat
+            if dark and not (f.peek_until and datetime.fromisoformat(f.peek_until) > now):
                 # a dark screen: the first tap shows the sleep clock for a few seconds, the next wakes the face
                 f.peek_until = (now + timedelta(seconds=PEEK_S)).isoformat(timespec="seconds")
                 self.ctx.store.touch()

@@ -68,6 +68,16 @@ async def sv(tmp_config, monkeypatch):
         s: SupervisorService = ctx.svc(SupervisorService)
         s._task.cancel()  # checks run by hand
         s.host = FakeHost(ctx)
+        # the power loop's first tick starts the decoder (sim: a post to the hub); let that finish before playing the
+        # Pi, or on a real Pi it runs `sudo systemctl start`, and a subprocess still starting when the loop closes
+        # hangs the test's teardown
+        from dawn_core.dab.service import DabService
+        from dawn_core.power.service import PowerService
+
+        ctx.svc(PowerService)._first = False
+        waking = ctx.svc(DabService)._waking
+        if waking is not None:
+            await asyncio.wait([waking], timeout=5)
         monkeypatch.setattr(ctx, "sim", False)  # the fake host plays the Pi
         ctx.store.state.dab.sdr_present = False  # welle is not looked at unless a test says so
         s.host.states["dawn-face"] = "unknown"  # no kiosk in these tests unless one says so (with_face)

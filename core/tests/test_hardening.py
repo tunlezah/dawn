@@ -132,9 +132,32 @@ async def test_a_chime_alarm_is_ready_and_a_dab_alarm_says_what_it_will_start_on
     monkeypatch.setattr(dab, "prepare_for", prepare_for)
     res = await evening.run(ctx, a, now)
     assert res.ok is False and res.message == "will start on the chime: no DAB signal on 9A" and asked == [False]  # never a retune
-    dab.paused = "cool mode"
+    # a decoder in standby is started for the check, may be tuned (nobody listens to a stopped radio), and the
+    # power planner is told to keep it running meanwhile
+    dab.paused = "standby"
+    during: list = []
+
+    async def ensure_running(timeout_s=15.0, *, force_start=False):
+        dab.paused = None
+        return True
+
+    answers = iter([("tuning", "tuned to 9A"), ("ok", "")])
+
+    async def prepare_woken(sid, *, may_retune, occurrence=None):
+        asked.append(may_retune)
+        during.append(a.dab_check)
+        return next(answers)
+
+    monkeypatch.setattr(dab, "ensure_running", ensure_running)
+    monkeypatch.setattr(dab, "prepare_for", prepare_woken)
+    monkeypatch.setattr(evening, "POLL_S", 0.01)
     res = await evening.run(ctx, a, now)
-    assert res.ok is None and "cool mode" in res.message and asked == [False]  # not woken for a check
+    assert res.ok is True and asked == [False, True, True] and during == ["the bedtime check"] * 2 and a.dab_check is None
+    dab.paused = "standby"
+    monkeypatch.setattr(evening, "SETTLE_S", 0.0)
+    monkeypatch.setattr(dab, "prepare_for", prepare_for)  # no signal, after the decoder had its time to find it
+    res = await evening.run(ctx, a, now)
+    assert res.ok is False and res.message == "will start on the chime: no DAB signal on 9A" and a.dab_check is None
     dab.paused = None
     ctx.store.state.alarms.next = NextAlarm(id=row.id, label="Radio", at=(now + timedelta(hours=20)).isoformat(), in_seconds=20 * 3600)
     assert await evening.run(ctx, a, now) is None  # more than 14 hours away

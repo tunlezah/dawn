@@ -151,6 +151,12 @@ class BrightnessConfig(StrictModel):
         "sunrise", description="Manual slider override lasts until the next sunrise, or forever."
     )
     standby_wake_percent: int = Field(100, ge=1, le=100)
+    sun_fallback: bool = Field(
+        True,
+        description="Without a light sensor, follow the sun's height: manual_percent with the sun 6° or more up, easing down to the curve's "
+        "minimum at sunset (and up again after sunrise). Off: manual_percent by day, a step down at sunset.",
+    )
+    overcast_dim_percent: int = Field(25, ge=0, le=80, description="...and this much dimmer by day under full cloud (from the weather; none below half cover).")
 
     @field_validator("curve")
     @classmethod
@@ -379,7 +385,10 @@ class AlarmDefaults(StrictModel):
         5, ge=0, le=30,
         description="Get each alarm's sound ready this many minutes ahead: the players are started, the DAB radio is tuned and in sync, and scans wait until it has rung (0 = off).",
     )
-    max_ring_minutes: int = Field(30, ge=1, le=180)
+    max_ring_minutes: int = Field(
+        60, ge=1, le=60,
+        description="Every alarm and nap stops this long after it first sounds, snoozes included (an hour at most; an alarm's own limit can be shorter).",
+    )
     missed_grace_minutes: int = Field(
         10, ge=0, le=60,
         description="An alarm found this many whole minutes late (after a boot or a clock step) still rings; later than that it is logged as missed. 0 = only within the alarm's own minute.",
@@ -387,6 +396,12 @@ class AlarmDefaults(StrictModel):
     light_wake_minutes: int = Field(10, ge=1, le=60)
     chime: Literal["gentle_bell", "rising_synth", "birds"] = "gentle_bell"
     buzzer: BuzzerConfig = BuzzerConfig()
+
+    @field_validator("max_ring_minutes", mode="before")
+    @classmethod
+    def _at_most_an_hour(cls, v: object) -> object:
+        # a file from before the hour's limit (up to 180) is read as 60, not refused (that would reset the section)
+        return 60 if isinstance(v, int) and not isinstance(v, bool) and v > 60 else v
 
 
 class TimersConfig(StrictModel):
@@ -567,6 +582,12 @@ class PowerConfig(StrictModel):
     hot_day_c: float = Field(30.0, ge=10, le=50, description="auto: today's forecast maximum at or above this means cool mode for the day.")
     idle_after_s: int = Field(300, ge=30, le=7200, description="No activity (touch, controls, playing, the web UI) for this long before cool mode starts.")
     pause_dab: bool = Field(True, description="Stop the DAB decoder while cool (the stick and its decoding are the largest load); it is back before any alarm on DAB.")
+    dab_standby: bool = Field(
+        True,
+        description="Radio standby, all year: stop the DAB decoder whenever nothing uses the radio (no touch, controls or web UI for idle_after_s); "
+        "it starts again for a station, a scan or the DAB diagnostics page (a few seconds), and dab_standby_lead_minutes before an alarm on DAB.",
+    )
+    dab_standby_lead_minutes: int = Field(15, ge=1, le=60, description="In standby, the decoder is running again this long before an alarm on DAB (or its light wake).")
     dab_wake_lead_minutes: int = Field(3, ge=1, le=30, description="The decoder is running again this long before an alarm's preparation (alarm_defaults.prepare_minutes) starts.")
     dab_time_sync_every_h: float = Field(6.0, ge=0.5, le=48, description="With no live NTP or GPS time, run the decoder this often for DAB time.")
     dab_time_sync_minutes: int = Field(10, ge=1, le=120, description="...for this long, or until dawn-timed has written samples.")
@@ -574,6 +595,31 @@ class PowerConfig(StrictModel):
     freeze_animations: bool = Field(True, description="Stop the face's moving background while cool (it does not change your low-CPU setting).")
     lux_sample_hz: float = Field(2.0, ge=0.5, le=20, description="Light sensor reads per second while cool.")
     max_backlight_percent: int | None = Field(None, ge=1, le=100, description="Cap the backlight while cool (null = no cap).")
+    # heat protection: whatever cool_mode says
+    heat_protect: bool = Field(
+        True,
+        description="Heat protection, whatever cool_mode says: at heat_enter_c for heat_hold_s the screen goes dark (a tap shows it), the CPU is "
+        "capped at heat_cpu_mhz, the radio stops unless it is playing, and AirPlay and Bluetooth stop unless they are streaming; alarms still ring "
+        "normally. It ends after heat_exit_hold_s below heat_exit_c.",
+    )
+    heat_enter_c: float = Field(80.0, ge=60, le=95)
+    heat_hold_s: int = Field(30, ge=0, le=600)
+    heat_exit_c: float = Field(70.0, ge=40, le=90)
+    heat_exit_hold_s: int = Field(600, ge=0, le=7200)
+    heat_cpu_mhz: int = Field(600, ge=0, le=4000, description="CPU frequency cap while heat protection is on (0 = leave it alone).")
+    heat_stop_streaming: bool = Field(True, description="Stop shairport-sync (AirPlay) and Bluetooth while heat protection is on, unless they are streaming.")
+    poweroff_c: float | None = Field(
+        90.0, ge=80, le=110,
+        description="Last resort: at this SoC temperature for poweroff_hold_s, Dawn powers off (even while an alarm rings), after a warning on the face "
+        "and, with poweroff_restart, a try at restarting what is using the CPU; the next boot says why. null = never.",
+    )
+    poweroff_hold_s: int = Field(60, ge=10, le=600)
+    poweroff_restart: bool = Field(
+        True,
+        description="Before powering off, restart the services using the CPU (a stuck process can be the heat) and power off only if the SoC is still "
+        "at poweroff_c poweroff_restart_wait_s later, or if nothing Dawn may restart is busy, or a restart fails. Once per 30 minutes.",
+    )
+    poweroff_restart_wait_s: int = Field(30, ge=10, le=300)
 
     @field_validator("summer")
     @classmethod
@@ -586,13 +632,17 @@ class PowerConfig(StrictModel):
     def _hysteresis(self) -> PowerConfig:
         if self.exit_temp_c >= self.enter_temp_c:
             raise ValueError("power.exit_temp_c must be below power.enter_temp_c")
+        if self.heat_exit_c >= self.heat_enter_c:
+            raise ValueError("power.heat_exit_c must be below power.heat_enter_c")
+        if self.poweroff_c is not None and self.poweroff_c <= self.heat_enter_c:
+            raise ValueError("power.poweroff_c must be above power.heat_enter_c")
         return self
 
 
 class DawnConfig(StrictModel):
     """Root of config.yaml."""
 
-    version: Annotated[int, Field(ge=1)] = 1
+    version: Annotated[int, Field(ge=1)] = 2  # config/loader.py CONFIG_VERSION; older files are migrated on reading
     general: GeneralConfig = GeneralConfig()
     location: LocationConfig = LocationConfig()
     holidays: HolidayConfig = HolidayConfig()

@@ -80,7 +80,8 @@ async def test_the_evening_keeps_its_colours_dimmed_until_the_time(disp) -> None
     assert small_hours["palette"] == "night"
 
     morning = await at(d._sun["sunrise"] + timedelta(minutes=5))
-    assert morning["palette"] == "dark" and morning["target"] == 60
+    assert morning["palette"] == "dark" and 1 <= morning["target"] < 60  # brightening with the sun (test_light_sensor)
+    assert (await at(d._sun["sunrise"] + timedelta(hours=2)))["target"] == 60
 
 
 async def test_a_dark_room_waits_for_the_time_too(disp) -> None:

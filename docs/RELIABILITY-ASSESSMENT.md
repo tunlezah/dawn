@@ -193,13 +193,13 @@ it is the thing to watch, and it does not affect whether the alarm rings.
   a closed IPC, a hung tone player, a failing sound check, a backup tone that stops: all climb (suite). The face beeps
   on the tone rung.
 - **Restarts.** A ring and a snooze are saved every 30 s and resumed (`_resume_ring`) with the downtime counted
-  against `max_ring_minutes`; the nap timer too; a stop that could not be saved leaves a marker in `/run/dawn`
+  against `max_ring_minutes` (since 0.4.0 counted from the first sound, snoozes included, an hour at most); the nap timer too; a stop that could not be saved leaves a marker in `/run/dawn`
   (`RuntimeDirectoryPreserve=yes`). `dawn-core.service`: `Restart=always`, `StartLimitIntervalSec=0`, `WatchdogSec=60`
   fed every 5 s only while the engine ticked within 30 s, `READY=1` sent by the first service; the hardware watchdog
   at 15 s.
 - **The face as the last line.** `web/src/face/backup.ts` keeps the next alarm and any ring in localStorage, counts
   core as down when no state has come for 20 s and `/api/health` does not answer (or answers `alarms_alive: false`),
-  and rings by itself 45 s after the alarm for up to 30 minutes, snooze and stop on the face, handing back when core
+  and rings by itself 45 s after the alarm until an hour after it first rang (30 minutes before 0.4.0), snooze and stop on the face, handing back when core
   rings. The five backup unit specs pass. End to end (`scratchpad/soak/run_hang.sh`, a real `dawn-core` process
   and Chromium on the simulator): an alarm set for 14:01, dawn-core frozen with SIGSTOP 25 s before it; the face
   rang by itself and beeped 46 s after the alarm ("backup alarm · Dawn is not responding"); core thawed 60 s after

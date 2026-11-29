@@ -14,11 +14,15 @@ from ..system.sysinfo import SysInfoService
 from ..tasks import spawn
 from .backlight import Backlight, make_backlight
 from .curve import BrightnessController, Hysteresis
-from .sensors import LuxSensor, make_sensor
+from .sensors import LuxSensor, SimLuxSensor, make_sensor
 from .sleep import SleepPlanner, SleepSettings, last_at, parse_hhmm
-from .sun import next_sunrise, sun_times
+from .sun import next_sunrise, solar_elevation, sun_times, twilight_level
 
 log = logging.getLogger("dawn.display")
+
+LOST_AFTER_S = 5.0  # a sensor without a reading this long is let go (a loose wire): the brightness follows the sun
+PROBE_EVERY_S = 60.0  # a missing sensor is looked for this often, so one wired up later is found without a restart
+ELEVATION_EVERY_S = 30.0
 
 
 class DisplayService(Service):
@@ -42,6 +46,13 @@ class DisplayService(Service):
         self.sleep = SleepPlanner()
         self._sleep_at = 0.0
         self._forced = False  # the last tick forced a level (sleep, tap, light-wake)
+        self._fail_since: float | None = None  # monotonic: the sensor's reads have failed since
+        self._probe_at = time.monotonic()  # the last look for a missing sensor
+        self._probe_task: asyncio.Task[None] | None = None
+        self._reprobe = not ctx.sim  # the simulator's sensor is always there
+        self._elev: float | None = None
+        self._elev_at: datetime | None = None  # wall time of the last elevation (a clock step recomputes it)
+        self.sensor_note: str | None = None
 
     # ---- lifecycle -------------------------------------------------------
     async def start(self) -> None:
@@ -58,6 +69,7 @@ class DisplayService(Service):
         st.sensor = self.sensor.name if self.sensor else None
         st.sensor_found = self.sensor is not None
         st.backlight_driver = self.backlight.name
+        self._note_missing(cfg)
         self.controller.jump(self.manual_percent)
         self._task = spawn(self._loop(), name="display-loop")
         self.ctx.liveness.register("display-loop", max_age_s=15, gates_watchdog=True, restart=self.restart_loop)
@@ -85,6 +97,8 @@ class DisplayService(Service):
             st.sensor = self.sensor.name if self.sensor else None
             st.sensor_found = self.sensor is not None
             st.backlight_driver = self.backlight.name
+            self._fail_since, self.lux = None, None
+            self._note_missing(new)
         self._sun_day = None
         self._last_applied = None
 
@@ -97,6 +111,105 @@ class DisplayService(Service):
         self.controller.hi = cfg.display.backlight.max_percent
         self.night_hys.low = b.night_lux_threshold
         self.night_hys.high = b.night_lux_threshold + b.night_hysteresis_lux
+
+    # ---- the light sensor: lost and found -----------------------------------
+    def _note_missing(self, cfg: DawnConfig) -> None:
+        if self.sensor is None and cfg.display.lux_sensor.driver != "none" and self._reprobe:
+            self.sensor_note = self.sensor_note or "not found; looked for every minute"
+        elif self.sensor is not None:
+            self.sensor_note = None
+
+    async def _read_lux(self, mono: float) -> None:
+        """One reading, smoothed. Reads failing for LOST_AFTER_S let the sensor go (the last reading is not kept
+        for ever); a missing one is looked for every PROBE_EVERY_S, in the background."""
+        cfg = self.ctx.config
+        if self.sensor is None:
+            if self._reprobe and cfg.display.lux_sensor.driver != "none" and mono - self._probe_at >= PROBE_EVERY_S \
+                    and (self._probe_task is None or self._probe_task.done()):
+                self._probe_at = mono
+                self._probe_task = spawn(self._probe(), name="lux-probe", owner="display")
+            return
+        try:
+            raw = await self.sensor.read()
+        except Exception as e:  # noqa: BLE001
+            log.debug("lux read failed: %s", e)
+            raw = None
+        if raw is not None:
+            self._fail_since = None
+            a = cfg.display.lux_sensor.smoothing
+            self.lux = raw if self.lux is None else (self.lux + a * (raw - self.lux))
+            return
+        if isinstance(self.sensor, SimLuxSensor):
+            return  # the simulator's hub not answering: its last reading stands
+        self._fail_since = mono if self._fail_since is None else self._fail_since
+        if mono - self._fail_since >= LOST_AFTER_S:
+            await self._lose_sensor(mono - self._fail_since)
+
+    async def _lose_sensor(self, silent_s: float) -> None:
+        s, self.sensor = self.sensor, None
+        self.lux, self._fail_since = None, None
+        self._probe_at = time.monotonic()
+        when = self.ctx.store.now().strftime("%H:%M")
+        self.sensor_note = f"lost at {when} (no reading for {silent_s:.0f} s); looked for every minute"
+        log.warning("light sensor %s lost: no reading for %.0f s; the brightness follows the sun until it is back", s.name if s else "?", silent_s)
+        self.ctx.db.log_event("lux_sensor", found=False, sensor=s.name if s else None)
+        st = self.ctx.store.state.display
+        st.sensor, st.sensor_found = None, False
+        self.ctx.store.touch()
+        if s is not None:
+            try:
+                await s.stop()
+            except Exception:  # noqa: BLE001
+                log.debug("stopping the lost sensor failed", exc_info=True)
+
+    async def _probe(self) -> None:
+        cfg = self.ctx.config
+        try:
+            found = await make_sensor(cfg.display.lux_sensor, self.ctx.sim, cfg.sim.hub_url)
+        except Exception:  # noqa: BLE001
+            log.debug("lux sensor probe failed", exc_info=True)
+            return
+        if found is None:
+            return
+        if self.sensor is not None:  # a config change found one meanwhile
+            await found.stop()
+            return
+        self.sensor, self.lux, self._fail_since, self.sensor_note = found, None, None, None
+        log.info("light sensor %s found", found.name)
+        self.ctx.db.log_event("lux_sensor", found=True, sensor=found.name)
+        st = self.ctx.store.state.display
+        st.sensor, st.sensor_found = found.name, True
+        self.ctx.store.touch()
+
+    # ---- brightness without a sensor ---------------------------------------
+    def _sun_elevation(self, now: datetime) -> float:
+        if self._elev is None or self._elev_at is None or abs((now - self._elev_at).total_seconds()) >= ELEVATION_EVERY_S:
+            lat, lon, _ = self.ctx.position()
+            self._elev = round(solar_elevation(lat, lon, now, self.ctx.config.location.elevation_m), 1)
+            self._elev_at = now
+        return self._elev
+
+    def _cloud_now(self, now: datetime) -> float | None:
+        """This hour's cloud cover (%) from the forecast, or None (no weather, or it is stale)."""
+        w = self.ctx.store.state.weather
+        if not w.available or w.stale:
+            return None
+        key = now.strftime("%Y-%m-%dT%H:00")
+        return next((h.cloud_cover for h in w.hours if h.time == key), None)
+
+    def _fallback_level(self, now: datetime, schedule_night: bool) -> int:
+        """manual_percent by day (a little dimmer under full cloud), the curve's minimum at night; in between, the
+        sun's height decides (sun_fallback), so the screen is dimmest from sunset."""
+        b = self.ctx.config.display.brightness
+        night = min(b.manual_percent, max(1, int(self.controller.curve[0][1])) if self.controller.curve else 10)
+        day = float(b.manual_percent)
+        cloud = self._cloud_now(now)
+        if cloud is not None and cloud > 50:
+            day *= 1 - b.overcast_dim_percent / 100 * min(1.0, (cloud - 50) / 50)
+        day = max(day, night)
+        if not b.sun_fallback:
+            return round(night if schedule_night else day)
+        return round(twilight_level(self._sun_elevation(now), day, night))
 
     # ---- sun -------------------------------------------------------------
     def _update_sun(self, now: datetime) -> None:
@@ -152,11 +265,7 @@ class DisplayService(Service):
         self._update_sun(now)
 
         # 1. lux
-        if self.sensor:
-            raw = await self.sensor.read()
-            if raw is not None:
-                a = cfg.display.lux_sensor.smoothing
-                self.lux = raw if self.lux is None else (self.lux + a * (raw - self.lux))
+        await self._read_lux(time.monotonic())
 
         # 2. night: `dim` is night for the eyes (a dark room, or after sunset without a sensor) and sets the tap and
         # ring levels; the night palette (`night`) also waits for night_palette_from, so the evening keeps its colours
@@ -181,7 +290,8 @@ class DisplayService(Service):
         # 5. target
         sl = cfg.display.sleep
         sleeping = st.face.mode == "sleep"
-        dark = sl.screen_off and not (st.face.peek_until and datetime.fromisoformat(st.face.peek_until) > now)
+        screen_off = sl.screen_off or st.power.heat  # heat protection darkens the screen as screen-off sleep does
+        dark = screen_off and not (st.face.peek_until and datetime.fromisoformat(st.face.peek_until) > now)
         floor = sl.backlight_percent if sl.backlight_percent is not None else cfg.display.backlight.min_percent
         self.controller.lo = 0 if sleeping and (dark or floor == 0) else cfg.display.backlight.min_percent
         forced: float | None = None
@@ -215,9 +325,8 @@ class DisplayService(Service):
                 self.controller.target_from_lux(self.lux, mono)
             self._apply_sunset_cap(now, mono)
         else:
-            # schedule fallback: config manual level by day, curve minimum at night
-            fallback = b.manual_percent if not schedule_night else min(b.manual_percent, max(1, int(self.controller.curve[0][1])) if self.controller.curve else 10)
-            self.controller.set_target(fallback, mono)
+            # no sensor: the sun's height (dimmest from sunset), or the old step at sunset
+            self.controller.set_target(self._fallback_level(now, schedule_night), mono)
             self._apply_sunset_cap(now, mono)
 
         applied = round(self.controller.step(mono))
@@ -227,10 +336,14 @@ class DisplayService(Service):
 
         # 6. publish (throttled to 2 Hz unless something notable changed)
         d = st.display
-        changed = d.night != night or d.brightness != applied or d.mode != self.mode or d.schedule_night != schedule_night
+        changed = d.night != night or d.brightness != applied or d.mode != self.mode or d.schedule_night != schedule_night \
+            or d.sleep_screen_off != screen_off
         if changed or time.monotonic() - self._last_publish > 0.5:
+            d.sleep_screen_off = screen_off
             self._last_publish = time.monotonic()
             d.lux = round(self.lux, 1) if self.lux is not None else None
+            d.sun_elevation = self._elev if self.sensor is None else None
+            d.sensor_note = self.sensor_note
             d.night = night
             d.schedule_night = schedule_night
             d.palette = "night" if night else cfg.display.theme

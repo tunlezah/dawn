@@ -6,11 +6,14 @@ import { EMPTY_STATE } from '../src/shared/types';
 const T = Date.parse('2026-10-07T06:30:00+11:00');
 const next = { id: 1, label: 'Work', at: '2026-10-07T06:30:00+11:00' };
 
-test('an alarm passing while core is down is owed 45 s later, for 30 minutes', () => {
+test('an alarm passing while core is down is owed 45 s later, until an hour after its time', () => {
   const heard: Heard = { next, ring: null, at: T - 3_600_000 };
+  expect(LOCAL_MAX_MS).toBe(60 * 60_000);
   expect(owedRing(heard, T + LOCAL_AFTER_MS - 1, [])).toBeNull(); // core may still be coming back
   expect(owedRing(heard, T + LOCAL_AFTER_MS, [])?.key).toBe(`alarm:1:${next.at}`);
-  expect(owedRing(heard, T + LOCAL_AFTER_MS + LOCAL_MAX_MS + 1, [])).toBeNull(); // too long ago
+  expect(owedRing(heard, T + LOCAL_AFTER_MS, [])?.until).toBe(T + LOCAL_MAX_MS);
+  expect(owedRing(heard, T + LOCAL_MAX_MS - 1, [])).not.toBeNull();
+  expect(owedRing(heard, T + LOCAL_MAX_MS, [])).toBeNull(); // an hour after the alarm: it would have stopped
   expect(owedRing(heard, T + LOCAL_AFTER_MS, [`alarm:1:${next.at}`])).toBeNull(); // stopped on the face already
   expect(owedRing(null, T, [])).toBeNull();
 });
@@ -42,4 +45,16 @@ test('a core that cannot read its alarms does not overwrite what the face heard 
   expect(hear(lost, T, null).next).toBeNull();
   const empty = { ...EMPTY_STATE, alarms: { ...EMPTY_STATE.alarms, next: null } };
   expect(hear(empty, T, prev).next).toBeNull(); // core is fine and really has no alarm
+});
+
+test('a ring stops at the end core gave it, snoozed or not', () => {
+  const ends = '2026-10-07T07:30:00+11:00';
+  const until = '2026-10-07T07:25:00+11:00'; // snoozed at 07:16 for 9 minutes; the hour ends at 07:30
+  const heard: Heard = { next: null, ring: { label: 'Work', started: next.at, snoozedUntil: until, ends }, at: T + 46 * 60_000 };
+  expect(owedRing(heard, Date.parse(until) + LOCAL_AFTER_MS, [])?.until).toBe(Date.parse(ends));
+  expect(owedRing(heard, Date.parse(ends), [])).toBeNull();
+  const late: Heard = { ...heard, ring: { ...heard.ring!, snoozedUntil: '2026-10-07T07:34:00+11:00' } };
+  expect(owedRing(late, Date.parse('2026-10-07T07:34:00+11:00') + LOCAL_AFTER_MS, [])).toBeNull(); // the snooze outlasts the hour
+  const old: Heard = { next: null, ring: { label: 'Work', started: next.at, snoozedUntil: null }, at: T + 60_000 }; // from an older core
+  expect(owedRing(old, T + LOCAL_MAX_MS, [])).toBeNull();
 });

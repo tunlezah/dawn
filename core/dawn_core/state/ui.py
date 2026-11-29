@@ -61,6 +61,8 @@ class DisplayState(BaseModel):
     sunrise: str | None = None
     sunset: str | None = None
     schedule_night: bool = False
+    sun_elevation: float | None = None  # degrees, for brightness without a light sensor
+    sensor_note: str | None = None  # the light sensor is missing or was lost, and is looked for
     show_seconds: bool = False
     ambient_after_s: int = 20  # playing face -> ambient clock after this many idle seconds (0 = never)
     scene: bool = True  # scenic ambient background
@@ -276,7 +278,7 @@ class DabState(BaseModel):
     scan: ScanProgress = ScanProgress()
     last_scan_at: str | None = None
     service_state: str = "unknown"  # systemd state of dawn-dab
-    paused: str | None = None  # the decoder was stopped on purpose (cool mode): why
+    paused: str | None = None  # the decoder was stopped on purpose (radio standby or cool mode): why
 
 
 class Preset(BaseModel):
@@ -472,6 +474,12 @@ class PowerState(BaseModel):
     cool: bool = False
     reason: str = "starting"
     hot: bool = False  # the SoC has been above power.enter_temp_c long enough
+    standby: bool = False  # radio standby (power.dab_standby): nothing uses the radio, so the decoder may stop
+    heat: bool = False  # heat protection (power.heat_protect): the screen dark, the CPU capped, idle services stopped
+    heat_since: str | None = None
+    heat_stopped: list[str] = []  # services heat protection stopped (started again when it ends)
+    poweroff_in_s: int | None = None  # at the power-off temperature: seconds left before the next step
+    poweroff_step: str | None = None  # "waiting", "restarting", "restarted dawn-dab": where the last resort is
     dab_paused: bool = False
     dab_reason: str = ""
     cpu_cap_mhz: int | None = None

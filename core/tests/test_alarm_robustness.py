@@ -850,7 +850,7 @@ async def test_a_stop_still_finishing_does_not_land_on_the_next_ring(svc) -> Non
     assert audio.muted  # and B's own stop puts the bedtime mute back
 
 
-async def test_a_resumed_ring_keeps_its_ring_time(tmp_config) -> None:
+async def test_a_resumed_ring_keeps_its_end(tmp_config) -> None:
     app, life = await _restart(tmp_config)
     async with life:
         ctx = app.state.ctx
@@ -862,7 +862,9 @@ async def test_a_resumed_ring_keeps_its_ring_time(tmp_config) -> None:
     app2, life2 = await _restart(tmp_config)
     async with life2:
         a2: AlarmService = app2.state.ctx.svc(AlarmService)
-        assert a2.ring is not None and 24 * 60 < a2.ring.ring_elapsed < 26 * 60  # 15 min rung + 10 min down: 5 min left
+        assert a2.ring is not None  # 25 min since the first sound, of 30: 5 min left, counted from then
+        left = (a2.ring.ends_at() - app2.state.ctx.store.now()).total_seconds()
+        assert 4 * 60 < left < 6 * 60
         await a2.stop_ringing()
         app2.state.ctx.db.set("alarms.ring", {"req": {"kind": "alarm", "label": "Done", "source": "chime:birds", "volume": 50, "max_ring_minutes": 30},
                                               "started_at": (now - timedelta(minutes=40)).isoformat(), "saved_at": ten, "ring_elapsed": 25 * 60.0,

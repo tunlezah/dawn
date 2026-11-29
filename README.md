@@ -60,7 +60,7 @@ auto-detected at boot and the fallbacks stay supported:
 | DAB+ | RTL-SDR Blog V4 (librtlsdr from the rtl-sdr-blog fork, pinned release), on a short USB extension, outside the case | any RTL2832U/R820T2 stick (named from its USB strings) |
 | GPS (optional) | u-blox 7 USB (VK-172 / VK-162), `/dev/ttyACM0`, NMEA 9600, no PPS; picked up whenever it is plugged in | none: DAB and NTP time, the location from *Settings*; shown as "not fitted" (a hollow yellow ring), never as a fault |
 | Display | Waveshare 4.3" DSI 43H-800480-IPS-CT, 800×480, Goodix touch over the ribbon, sysfs backlight 0–255 (`dtoverlay=vc4-kms-dsi-7inch`) | Pimoroni HyperPixel 4.0 Touch (DPI, PWM backlight); any HDMI panel (software dimmer) |
-| Light sensor | PiicoDev VEML6030, I2C bus 1, 0x10, behind a window facing the room | VEML7700, BH1750; none (sunrise/sunset schedule) |
+| Light sensor | PiicoDev VEML6030, I2C bus 1, 0x10, behind a window facing the room | VEML7700, BH1750; none (brightness follows the sun) |
 | Audio | Pimoroni Audio Amp SHIM (MAX98357A, I2S, mono ~2.5 W into 4 Ω; the installer default) → Dayton PC68-4 2.5" 4 Ω full-range in a ~0.5 L sealed box | USB DAC; HiFiBerry DAC/MiniAmp; 3.5 mm jack; HDMI |
 | Inputs | touch (everything is on the screen) + Adafruit 377 bare rotary encoder with push switch (internal pull-ups) | optional big arcade button (off by default; GPIO, `gpiozero` + `lgpio`) |
 | Backup buzzer | none: the backup tone plays through the speaker and the face | optional active 3.3 V piezo buzzer on a free GPIO (`alarm_defaults.buzzer.gpio_pin`), sounding even when the speaker path cannot |
@@ -247,6 +247,8 @@ ringing:
   silence; the next-alarm card and *Diagnostics → Audio* say what was found.
 - **The radio is the alarm's while it rings or is snoozed**: retunes, decoder restarts and gain changes from the
   web wait, and the alarm has mpv players of its own, so nothing that was playing can pause it.
+- **An hour, then it stops**: every alarm and nap stops an hour after it first sounds, snoozes included (an alarm
+  can be set to stop sooner, never later). The face's own backup alarm keeps to the same hour.
 - **Restarts don't drop it**: a ring or a snooze in progress is saved, and dawn-core carries on with it after a
   crash, a watchdog restart or an update; a nap timer too. A nap stays saved until its ring has started, and a ring
   that will not start is retried and then falls back to the backup tone.
@@ -305,6 +307,25 @@ on DAB (and whenever you play a station, scan or open the DAB diagnostics), the 
 preparation starts, and any use of the clock ends cool mode at once. Diagnostics shows a paused decoder as *off*, not
 as a fault. *On* cools whenever idle; *Off* never. Measure it on the device before tuning the defaults (see the
 work-package notes): log `sys.temp` for 45 minutes with cool mode off and then on, at the same room temperature.
+
+**Radio standby** (all year, *Display → Cool mode → Radio standby*, `power.dab_standby`): whatever the weather, the DAB
+decoder stops after five minutes in which nothing uses the radio (no touch, controls or open control UI, and no
+station playing, scan or DAB diagnostics page; AirPlay or Bluetooth playing does not keep it). It is running again
+15 minutes before any alarm on DAB or its light wake (`dab_standby_lead_minutes`), for the bedtime readiness check
+(woken for up to three minutes to check the alarm's station is on air), and every few hours for DAB time when there is
+no NTP or GPS. Pressing *Radio on* from standby takes a few seconds while the decoder starts.
+
+**Heat protection** (always, whatever cool mode says; `power.heat_protect`): when the SoC has been at 80 °C for 30 s,
+the screen goes black and its backlight off (as screen-off sleep: a tap shows the sleep clock, a second tap the face,
+and the face's backup alarm stays armed), the CPU is capped at 600 MHz, the radio stops unless a station is playing,
+and AirPlay (shairport-sync) and Bluetooth are stopped unless they are streaming. Alarms ring as usual, with the
+screen lit and the cap lifted for their preparation and ring. It ends after 10 minutes below 70 °C, and the stopped
+services start again. As a last resort, at 90 °C (the firmware throttles at 80-85 °C, so 90 means something is badly
+wrong) the face warns at once, and after a full minute Dawn looks at what is using the CPU: a stuck process can be the
+heat, so the busy services it may restart (the radio decoder, the face kiosk, dawn-timed, dawn-core itself, AirPlay,
+Bluetooth, GPS, chrony, PipeWire) are restarted. If it is still 90 °C 30 s later, or nothing restartable was busy
+(the heat comes from outside), or a restart failed, Dawn powers off, even during an alarm. One restart per half hour:
+a second spell powers off after its minute. After the next boot the face says when, how hot and why. *Diagnostics → System → Heat protection* shows the state and the last seven days.
 
 ### Sleep mode and burn-in
 
@@ -428,8 +449,8 @@ set the tuner gain, poll the time sources, play a test tone):
 | Time not synced | *Diagnostics → Time sync* (the first failing step in each chain); `chronyc sources -v`; `gpsd` on `/dev/gps0`; `ipcs -m` shows SHM 0 and 2 |
 | No GPS fix | *Diagnostics → GPS*: satellites heard and their signal (four or more above 30 dBHz for a reliable fix), the sky plot shows what the window or walls block |
 | GPS shows "Not fitted" (hollow yellow ring) | no GPS module is plugged in, which is fine: GPS is optional. Plug a u-blox USB receiver in and it is picked up within 30 s. "Missing" (amber) means one was there and has gone: plug it back in, or *Forget the GPS module* if it was removed on purpose |
-| The radio takes a few seconds to start, or *Diagnostics → DAB radio* says "Paused by cool mode" | cool mode stopped the decoder while nothing used it (*Display → Cool mode*); it comes back by itself for alarms, playback, scans and the diagnostics page. Set it to *Off* to keep the decoder running |
-| Brightness does not react | *Status → Hardware → Light sensor*; `i2cdetect -y 1` (0x10/0x48); without a sensor the schedule is used |
+| The radio takes a few seconds to start, or *Diagnostics → DAB radio* says "Radio standby" or "Paused (cool mode)" | radio standby or cool mode stopped the decoder while nothing used it (*Display → Cool mode*); it comes back by itself for alarms, the bedtime check, playback, scans and the diagnostics page. Switch *Radio standby* off and set cool mode to *Off* to keep the decoder running |
+| Brightness does not react | *Display → Brightness* says whether the sensor was found or lost; `i2cdetect -y 1` should show 0x10 (or 0x48). An empty grid means the sensor is not answering: check its four wires (3V3 to pin 1, SDA to pin 3, SCL to pin 5, GND to pin 9; pin 1 is on the inner row at the end away from the USB ports) and that push-on connectors grip. Dawn looks for a missing sensor every minute, so it is found without a restart once wired. A sensor with no reading for 5 s is let go (logged as `lux_sensor` lost). Without one, the brightness follows the sun: the day level (`manual_percent`) with the sun 6° up, easing to the dimmest at sunset, a quarter dimmer under full cloud |
 | AirPlay missing on the phone | `systemctl status shairport-sync nqptp`; same subnet; name in *Audio → AirPlay* |
 | Bluetooth will not pair | *Audio → Bluetooth → Pair new device* (discoverable 3 min); `bluetoothctl show`; user dawn in group `bluetooth` |
 | Wi-Fi lost | with a saved network the clock waits 15 minutes (`network.hotspot.configured_wait_s`), then starts the setup hotspot behind the clock: the face keeps its clock and shows a small "No Wi-Fi · setup: Dawn-XXXX" chip (tap it for the Setup screen). Every 3 minutes (`retry_every_s`) it looks for the saved network and rejoins it when it is back, never while a phone is on the hotspot (`hotspot_retry` events under *Diagnostics → System*). A box never set up shows the Setup screen after 45 s. *Settings → Wi-Fi* picks another network |

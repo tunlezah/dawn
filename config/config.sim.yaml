@@ -1,4 +1,4 @@
-version: 1
+version: 2
 general:
   name: Dawn (sim)
   timezone: Australia/Sydney
@@ -190,7 +190,7 @@ alarm_defaults:
   fallback_after_s: 15
   buzzer_after_s: 8
   prepare_minutes: 5
-  max_ring_minutes: 30
+  max_ring_minutes: 60
   missed_grace_minutes: 10
   light_wake_minutes: 10
   chime: gentle_bell
@@ -268,3 +268,4 @@ sim:
   hub_url: http://127.0.0.1:8099
 power:
   cool_mode: "off"  # the e2e tests turn it on themselves (auto depends on the month)
+  dab_standby: false  # likewise: the simulated radio stays up through the browser tests

@@ -2,7 +2,7 @@
 # Generated from dawn_core.config.schema; every value shown is the default.
 # The file is validated on load and hot-reloaded when it changes.
 
-version: 1
+version: 2
 
 general:
   # Device name, used for AirPlay, Bluetooth and mDNS.
@@ -185,6 +185,10 @@ display:
     # Manual slider override lasts until the next sunrise, or forever.
     manual_override_until: sunrise
     standby_wake_percent: 100
+    # Without a light sensor, follow the sun's height: manual_percent with the sun 6° or more up, easing down to the curve's minimum at sunset (and up again after sunrise). Off: manual_percent by day, a step down at sunset.
+    sun_fallback: true
+    # ...and this much dimmer by day under full cloud (from the weather; none below half cover).
+    overcast_dim_percent: 25
   # URL the dawn-face kiosk opens.
   kiosk_url: http://127.0.0.1:8080/face
 
@@ -329,7 +333,8 @@ alarm_defaults:
   buzzer_after_s: 8
   # Get each alarm's sound ready this many minutes ahead: the players are started, the DAB radio is tuned and in sync, and scans wait until it has rung (0 = off).
   prepare_minutes: 5
-  max_ring_minutes: 30
+  # Every alarm and nap stops this long after it first sounds, snoozes included (an hour at most; an alarm's own limit can be shorter).
+  max_ring_minutes: 60
   # An alarm found this many whole minutes late (after a boot or a clock step) still rings; later than that it is logged as missed. 0 = only within the alarm's own minute.
   missed_grace_minutes: 10
   light_wake_minutes: 10
@@ -477,6 +482,10 @@ power:
   idle_after_s: 300
   # Stop the DAB decoder while cool (the stick and its decoding are the largest load); it is back before any alarm on DAB.
   pause_dab: true
+  # Radio standby, all year: stop the DAB decoder whenever nothing uses the radio (no touch, controls or web UI for idle_after_s); it starts again for a station, a scan or the DAB diagnostics page (a few seconds), and dab_standby_lead_minutes before an alarm on DAB.
+  dab_standby: true
+  # In standby, the decoder is running again this long before an alarm on DAB (or its light wake).
+  dab_standby_lead_minutes: 15
   # The decoder is running again this long before an alarm's preparation (alarm_defaults.prepare_minutes) starts.
   dab_wake_lead_minutes: 3
   # With no live NTP or GPS time, run the decoder this often for DAB time.
@@ -491,6 +500,22 @@ power:
   lux_sample_hz: 2.0
   # Cap the backlight while cool (null = no cap).
   max_backlight_percent: null
+  # Heat protection, whatever cool_mode says: at heat_enter_c for heat_hold_s the screen goes dark (a tap shows it), the CPU is capped at heat_cpu_mhz, the radio stops unless it is playing, and AirPlay and Bluetooth stop unless they are streaming; alarms still ring normally. It ends after heat_exit_hold_s below heat_exit_c.
+  heat_protect: true
+  heat_enter_c: 80.0
+  heat_hold_s: 30
+  heat_exit_c: 70.0
+  heat_exit_hold_s: 600
+  # CPU frequency cap while heat protection is on (0 = leave it alone).
+  heat_cpu_mhz: 600
+  # Stop shairport-sync (AirPlay) and Bluetooth while heat protection is on, unless they are streaming.
+  heat_stop_streaming: true
+  # Last resort: at this SoC temperature for poweroff_hold_s, Dawn powers off (even while an alarm rings), after a warning on the face and, with poweroff_restart, a try at restarting what is using the CPU; the next boot says why. null = never.
+  poweroff_c: 90.0
+  poweroff_hold_s: 60
+  # Before powering off, restart the services using the CPU (a stuck process can be the heat) and power off only if the SoC is still at poweroff_c poweroff_restart_wait_s later, or if nothing Dawn may restart is busy, or a restart fails. Once per 30 minutes.
+  poweroff_restart: true
+  poweroff_restart_wait_s: 30
 
 sim:
   # Sim hub base URL (used when DAWN_SIM=1).

@@ -39,6 +39,12 @@ DAB_RESTART_AFTER_S = 3.0
 DAB_NOSYNC_RESTART_S = 20.0  # a decoder that answers but has had no sync this long, on a channel scanned good, is restarted
 BUZZER_RETRY_S = 5.0
 SAVE_EVERY_S = 30.0  # a ringing session is saved this often, so a restart knows it was still going
+MAX_RING_MINUTES = 60  # no ring goes on longer than this from its first sound, snoozes included
+
+
+def ring_limit_s(max_ring_minutes: int) -> float:
+    """How long a ring may go on from its first sound: its own limit, never more than MAX_RING_MINUTES."""
+    return 60.0 * max(1, min(int(max_ring_minutes), MAX_RING_MINUTES))
 
 
 @dataclass
@@ -52,7 +58,7 @@ class RingRequest:
     snooze_minutes: int = 9
     fallback_after_s: int = 15
     buzzer_after_s: int = 8
-    max_ring_minutes: int = 30
+    max_ring_minutes: int = MAX_RING_MINUTES  # from the first sound, snoozes included
     chime: str = "gentle_bell"
     alarm_id: int | None = None
     occurrence: str | None = None
@@ -90,7 +96,8 @@ class RingSession:
         self.snooze_count = 0
         self.snoozed_until: datetime | None = None
         self._snooze_deadline: float | None = None  # monotonic; snoozed_until is derived from it when shown or saved
-        self.ring_elapsed = 0.0
+        self.ring_elapsed = 0.0  # time spent sounding (not snoozed); for the log
+        self._end_deadline: float | None = None  # monotonic: the ring stops here, snoozed or not (set by start())
         self.active = False
         self.epoch = 0
         self._persist_cb = persist
@@ -133,6 +140,9 @@ class RingSession:
         """Show the ring now and start its sound in the background. `snoozed_until` resumes a snoozed ring
         (after a restart of dawn-core): it stays quiet until then."""
         self.active = True
+        # the hour counts from the first sound: a ring carried on after a restart has used up the time since then
+        used = max(0.0, (self.ctx.store.now() - self.started_at).total_seconds())
+        self._end_deadline = time.monotonic() + max(0.0, ring_limit_s(self.req.max_ring_minutes) - used)
         self.ctx.db.log_event("ring_start", ring_kind=self.req.kind, label=self.req.label, source=self.req.source, alarm_id=self.req.alarm_id, tier=self.tier)
         self._max_task = asyncio.create_task(self._max_ring(), name="ring-max")
         if self.tier != "source":
@@ -372,19 +382,26 @@ class RingSession:
             self._publish()
 
     async def _max_ring(self) -> None:
-        """Counts ringing time (not snoozes) up to max_ring_minutes, and saves the ring every SAVE_EVERY_S so a
-        restart knows it was still going and for how long it had rung."""
-        limit = self.req.max_ring_minutes * 60
+        """Stops the ring at its limit from the first sound (an hour at most), snoozed or not: a snooze never carries
+        it past the end. On the monotonic clock, so a clock step cannot stretch or cut it. Also saves the ring every
+        SAVE_EVERY_S, so a restart knows it was still going."""
         saved = time.monotonic()
-        while self.ring_elapsed < limit:
-            await asyncio.sleep(1.0)
+        while self._end_deadline is None or time.monotonic() < self._end_deadline:
+            await asyncio.sleep(max(0.05, min(1.0, (self._end_deadline or 0.0) - time.monotonic())))
             if self.snoozed_until is None:
                 self.ring_elapsed += 1.0
             if time.monotonic() - saved >= SAVE_EVERY_S:
                 saved = time.monotonic()
                 self._persist()
-        log.warning("%s rang for %d min without response; stopping", self.req.label, self.req.max_ring_minutes)
+        mins = round(ring_limit_s(self.req.max_ring_minutes) / 60)
+        log.warning("%s: %d min since it first rang (%d snoozes, %.0f min sounding); stopping", self.req.label, mins, self.snooze_count, self.ring_elapsed / 60)
         await self.stop("max_ring")
+
+    def ends_at(self) -> datetime:
+        """When the ring stops, as a wall-clock time (derived from the monotonic deadline)."""
+        if self._end_deadline is None:
+            return self.started_at + timedelta(seconds=ring_limit_s(self.req.max_ring_minutes))
+        return self.ctx.store.now() + timedelta(seconds=max(0.0, self._end_deadline - time.monotonic()))
 
     # ---- snooze ----------------------------------------------------------
     async def snooze(self) -> bool:
@@ -514,7 +531,7 @@ class RingSession:
         if self._stopping:
             return  # a stopped ring never comes back on the face
         self._derive_snooze()
-        ends = self.started_at + timedelta(minutes=self.req.max_ring_minutes)
+        ends = self.ends_at()
         self.ctx.store.state.alarms.ringing = RingingInfo(
             kind="nap" if self.req.kind == "nap" else "alarm",
             alarm_id=self.req.alarm_id,

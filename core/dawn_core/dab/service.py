@@ -183,6 +183,7 @@ class DabService(Service):
         # and power): the stick leaving the bus, or sync lost for DROP_AFTER_S after it had been there
         # cool mode: the decoder stopped on purpose (why), and a wake under way
         self.paused: str | None = None
+        self._sim_misses = 0  # the simulator: polls in a row its fake welle did not answer
         self._waking: asyncio.Task[bool] | None = None
         self._waking_from_pause = False
         self._run_lock = asyncio.Lock()
@@ -268,11 +269,15 @@ class DabService(Service):
         m = await self.client.mux()
         st.available = m is not None
         if self.ctx.sim and not self.paused:
-            # the fake welle answers 503 when the sim hub says the SDR is unplugged (or when it is stopped on purpose)
-            st.sdr_present = m is not None
-            st.tuner = "Rafael Micro R828D (sim)" if m is not None else None
-            self.ctx.store.state.system.sdr_present = st.sdr_present
-            self.ctx.store.state.system.sdr_tuner = st.tuner
+            # the fake welle answers 503 when the sim hub says the SDR is unplugged (or when it is stopped on purpose).
+            # Two misses in a row, not one: a poll that lands while it restarts, just before a pause freezes this
+            # (paused, nothing answers), would otherwise show the stick missing for the whole pause
+            self._sim_misses = 0 if m is not None else self._sim_misses + 1
+            if m is not None or self._sim_misses >= 2:
+                st.sdr_present = m is not None
+                st.tuner = "Rafael Micro R828D (sim)" if m is not None else None
+                self.ctx.store.state.system.sdr_present = st.sdr_present
+                self.ctx.store.state.system.sdr_tuner = st.tuner
         if m is None:
             self.live_sync = False
             self.snr = None

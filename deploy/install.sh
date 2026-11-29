@@ -449,6 +449,7 @@ done
 install -D -m 0644 "$D/journald/dawn.conf" /etc/systemd/journald.conf.d/dawn.conf
 mkdir -p /var/log/journal && systemd-tmpfiles --create --prefix /var/log/journal 2>/dev/null || true
 systemctl restart systemd-journald 2>/dev/null || true
+journalctl --flush 2>/dev/null || true  # into /var/log/journal now, not at the next boot
 # cool mode: dawn-core may write the CPU frequency cap (group dawn)
 install -D -m 0644 "$D/tmpfiles.d/dawn-cpufreq.conf" /etc/tmpfiles.d/dawn-cpufreq.conf
 install -D -m 0644 "$D/tmpfiles.d/dawn-rtc.conf" /etc/tmpfiles.d/dawn-rtc.conf
