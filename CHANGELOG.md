@@ -5,6 +5,8 @@ All notable changes to Dawn are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-11-29
+
 ### Changed
 - **AirPlay: no control bar; the player fills the space.** The ◀◀ ❚❚ ▶▶ buttons never reached the phone:
   shairport-sync in AirPlay 2 mode has no remote control and drops the commands silently. The bar is gone for
