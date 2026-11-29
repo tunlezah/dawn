@@ -23,16 +23,16 @@ export function VolumeCell({ readOnly = false }: { readOnly?: boolean }) {
   );
 }
 
-/** Persistent bottom control bar while playing. Transport for phones, preset/star for radio.
+/** Persistent bottom control bar while playing. Transport for Bluetooth, preset/star for radio.
+ *  Not shown for AirPlay: shairport-sync has no remote control in AirPlay 2 mode, so the phone would ignore it.
  *  Volume is not here on purpose: it pops up with the menu sheet (a tap anywhere) instead of being always on. */
 export function ControlBar() {
   const s = useState();
   const np = s.now_playing;
   let transport: ReactNode;
-  if (np.source === 'airplay' || np.source === 'bluetooth') {
-    const bt = np.source === 'bluetooth';
-    const playing = bt ? s.bluetooth.playing : s.airplay.playing;
-    const send = (c: 'Previous' | 'Next' | 'PlayPause') => run(bt ? actions.bluetoothPlayer(c === 'PlayPause' ? (playing ? 'Pause' : 'Play') : c) : actions.airplayRemote(c));
+  if (np.source === 'bluetooth') {
+    const playing = s.bluetooth.playing;
+    const send = (c: 'Previous' | 'Next' | 'PlayPause') => run(actions.bluetoothPlayer(c === 'PlayPause' ? (playing ? 'Pause' : 'Play') : c));
     transport = (
       <>
         <button aria-label="Previous track" onPointerDown={stop} onClick={() => send('Previous')}><IconPrev /></button>

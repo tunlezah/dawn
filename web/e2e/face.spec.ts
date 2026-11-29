@@ -210,7 +210,7 @@ test('playing: the control bar stars the station as a preset and cycles presets'
   await expect(page.getByRole('button', { name: 'Volume up' })).toHaveCount(0);
 });
 
-test('AirPlay: artwork, device, progress and transport; idle switches to the ambient clock', async ({ page }) => {
+test('AirPlay: artwork, device and progress, no control bar; idle switches to the ambient clock', async ({ page }) => {
   await fetch(`${BASE}/api/config`, { method: 'PATCH', headers: { 'content-type': 'application/json', 'x-dawn-client': '1' }, body: JSON.stringify({ display: { ambient_after_s: 2 } }) });
   try {
     await page.goto('/face');
@@ -221,7 +221,9 @@ test('AirPlay: artwork, device, progress and transport; idle switches to the amb
     await expect(page.locator('.f-device')).toContainText("Sam's iPhone");
     await expect(page.locator('.f-progress')).toBeVisible();
     await expect(page.locator('.f-times')).toContainText('3:44');
-    await expect(page.getByRole('button', { name: 'Pause' })).toBeVisible();
+    // shairport-sync cannot remote-control the phone in AirPlay 2 mode: no transport, and the body takes the space
+    await expect(page.locator('.face-screen .f-bar')).toHaveCount(0);
+    await expect(page.locator('.f-body.roomy')).toBeVisible();
     // no touch for ambient_after_s -> ambient clock with the now-playing strip; a tap brings the player back
     await expect(page.locator('.f-ambient')).toBeVisible({ timeout: 6000 });
     await expect(page.locator('.f-ambient .f-bar')).toContainText('Sunrise');
