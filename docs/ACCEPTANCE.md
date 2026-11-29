@@ -105,7 +105,8 @@ http://localhost:8099/.
     AirPlay resumes; AirPlay stop → Bluetooth resumes. `test_arbiter.py` and `test_airplay_meta.py`.
   - device: pair the Android phone from *Audio → Bluetooth → Pair new device*; choose "Dawn" in the
     iPhone AirPlay menu.
-- [x] **The face control bar works by touch: ◀◀ ❚❚ ▶▶ control the phone, ◀ ☆ ▶ cycle and star
+- [x] **The face control bar works by touch: ◀◀ ❚❚ ▶▶ control a Bluetooth phone (AirPlay has no bar:
+  shairport-sync cannot remote-control the sender in AirPlay 2 mode), ◀ ☆ ▶ cycle and star
   presets; a tap opens the menu sheet with the volume slider and the Standby tile (hold 3 s to
   shut down); left alone for `display.ambient_after_s` the player gives way to the ambient
   clock and a tap brings it back.**

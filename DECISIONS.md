@@ -352,10 +352,17 @@ each section. Every entry says what was decided and why, so it can be revisited.
   `color-mix()` of the palette foreground over the background, so the night
   (amber-on-black) and light palettes get matching surfaces for free.
 - **The bottom of the screen is the control surface.** A persistent 72 px bar
-  with large targets: transport for phones (shairport `RemoteControl` / BlueZ
-  `MediaPlayer1`), preset prev / star / next for radio, − volume + for both.
+  with large targets: transport for Bluetooth (BlueZ `MediaPlayer1`), preset
+  prev / star / next for radio, − volume + for both.
   Buttons stop pointer propagation; a touch anywhere else still opens the menu
   via core, so the input semantics table is unchanged.
+- **No control bar for AirPlay.** shairport-sync in AirPlay 2 mode has no remote
+  control ("Remote control facilities are not implemented", its `AIRPLAY2.md`):
+  its D-Bus `RemoteControl` stays `Available = false` and quietly drops
+  Play/Pause/Next/Previous, so buttons there would do nothing. The bar is left
+  out and the player body is `roomy` instead (bigger artwork and type, the
+  title on up to two lines). The phone is the remote. An alarm over AirPlay
+  still works because the stream is muted; the phone just keeps playing silently.
 - **Idle while playing = ambient clock.** After `display.ambient_after_s`
   without a touch the face shows the standby clock with a now-playing strip.
   This is purely a face-side timer (a touch or a new track resets it); core's

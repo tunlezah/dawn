@@ -23,6 +23,9 @@ export function Playing() {
   const now = useNow();
   const np = s.now_playing;
   const isRadio = np.source === 'dab' || np.source === 'url' || np.source === 'playlist' || np.source === 'chime';
+  // AirPlay has no control bar (shairport-sync cannot remote-control the phone in AirPlay 2 mode); the
+  // artwork and track info grow into the space instead.
+  const noBar = np.source === 'airplay';
 
   let body;
   if (isRadio) {
@@ -49,10 +52,10 @@ export function Playing() {
     if (pos !== null && dur) pos = Math.min(pos, dur);
     const paused = np.source === 'airplay' ? !s.airplay.playing : np.source === 'bluetooth' ? !s.bluetooth.playing : false;
     body = (
-      <div className="f-body">
+      <div className={`f-body ${noBar ? 'roomy' : ''}`}>
         <Art src={np.artwork_url || np.logo_url} />
         <div className="f-info">
-          <div className="f-title truncate">{np.title || 'Playing'}</div>
+          <div className={`f-title ${noBar ? 'truncate-2' : 'truncate'}`}>{np.title || 'Playing'}</div>
           {np.artist && <div className="f-sub truncate">{np.artist}</div>}
           {np.station && <div className="f-device truncate"><SourceIcon source={np.source} /><span className="truncate">{np.station}</span></div>}
           {pos !== null && dur ? (
@@ -70,7 +73,7 @@ export function Playing() {
     <div className="face-screen fade-in">
       <FaceHeader left={<><SourceStatus />{s.timers.sleep && <span className="face-chip quiet ml-[2vmin]">sleep · {Math.ceil(s.timers.sleep.remaining_s / 60)} min</span>}</>} />
       {body}
-      <ControlBar />
+      {!noBar && <ControlBar />}
     </div>
   );
 }

@@ -56,7 +56,6 @@ export const actions = {
   addPreset: (label: string, source: string) => api.post('/api/presets', { label, source }),
   deletePreset: (id: number) => api.del(`/api/presets/${id}`),
   volumeStep: (direction: 1 | -1) => api.post('/api/audio/volume/step', { direction }),
-  airplayRemote: (command: 'Play' | 'Pause' | 'PlayPause' | 'Next' | 'Previous' | 'Stop') => api.post(`/api/airplay/remote/${command}`),
   bluetoothPlayer: (command: 'Play' | 'Pause' | 'Stop' | 'Next' | 'Previous') => api.post(`/api/bluetooth/player/${command}`),
   brightness: (value: number) => api.put('/api/display/brightness', { value }),
   brightnessMode: (mode: 'auto' | 'manual') => api.put('/api/display/mode', { mode }),

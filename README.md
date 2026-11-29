@@ -209,7 +209,7 @@ the encoder is fitted on the reference build, and the big button is optional (of
 | Hold the screen 2 s | **stop** | — | — |
 | Menu sheet | — | Presets · Nap · Sleep · Brightness · **Standby**, and a volume slider (mute on the speaker) | same, with **Radio on** (first preset) in place of Standby |
 | Standby tile, hold 3 s | — | safe shutdown with on-screen countdown (release to cancel) | same, on the Radio on tile |
-| Control bar | — | ◀◀ ❚❚ ▶▶ for AirPlay/Bluetooth, ◀ ☆ ▶ (preset prev / star / next) for radio | — |
+| Control bar | — | ◀◀ ❚❚ ▶▶ for Bluetooth, ◀ ☆ ▶ (preset prev / star / next) for radio; none for AirPlay (control it from the phone) | — |
 | Big button, short | **stop** | stop playback → standby | wake face to full for 20 s |
 | Big button, hold 3 s | **stop** (never a shutdown while ringing) | safe shutdown with on-screen countdown (release to cancel) | same |
 | Encoder rotate | volume (steps of 2, overlay 1.5 s) | volume | volume |
