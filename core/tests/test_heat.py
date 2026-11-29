@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -17,10 +18,13 @@ from dawn_core.config import ConfigManager
 from dawn_core.config.schema import PowerConfig
 from dawn_core.display.service import DisplayService
 from dawn_core.face.service import FaceService
+from dawn_core.power import service as power_service
 from dawn_core.power.cool import CoolInputs, CoolPlanner
-from dawn_core.power.service import POWEROFF_MARKER, PowerService
+from dawn_core.power.procs import Hog, cpu_hogs, unit_of
+from dawn_core.power.service import POWEROFF_MARKER, RESTART_MARKER, WARN_TITLE, PowerService
 
 SYD = ZoneInfo("Australia/Sydney")
+OTHER = os.getuid() + 1  # a user other than the one dawn-core runs as
 WALL = datetime(2027, 6, 10, 14, 0, tzinfo=SYD)
 
 
@@ -163,23 +167,152 @@ async def test_airplay_and_bluetooth_stop_unless_streaming_and_start_again(heat_
     assert "heat_protect" in events and "heat_service" in events
 
 
-async def test_a_minute_at_90_warns_then_powers_off_and_the_next_start_says_why(heat_app, tmp_config) -> None:
+async def _heat_minute(at, pw, temp: float = 92) -> None:
+    """At the power-off temperature for the minute, and the restart step (if any) finished."""
+    await at(temp, 0)
+    await at(temp, 60)
+    if pw._restart_task is not None:
+        await asyncio.wait([pw._restart_task], timeout=5)
+
+
+async def test_nothing_busy_means_power_off_after_the_minute_and_the_next_start_says_why(heat_app) -> None:
     ctx, pw, disp, calls, at = heat_app
     st = ctx.store.state
     plan = await at(91, 0)
-    assert plan.poweroff_in == 60 and st.face.message is not None and st.face.message.title == "Too hot: switching off"
-    assert st.power.poweroff_in_s == 60 and ("poweroff", None) not in calls
-    await at(89)  # cooled a little: not now
-    assert st.face.message is None
+    assert plan.poweroff_in == 60 and st.face.message is not None and st.face.message.title == WARN_TITLE
+    assert "restarts whatever is using the CPU" in st.face.message.body and st.power.poweroff_in_s == 60
+    await at(89)  # cooled a little: stood down
+    assert st.face.message is None and ("poweroff", None) not in calls
+    await _heat_minute(at, pw)  # the simulator: nothing busy, so a restart cannot help
     await at(92)
-    await at(92, 60)
     assert ("poweroff", None) in calls
     marker = ctx.data_dir / POWEROFF_MARKER
-    assert json.loads(marker.read_text())["temp_c"] == 92
-    assert [e for e in ctx.db.recent_events(50) if e["kind"] == "heat_poweroff"]
+    saved = json.loads(marker.read_text())
+    assert saved["temp_c"] == 92 and "nothing is using much CPU" in saved["why"]
     st.face.message = None
     await pw.start()  # as after the next boot
     pw._task.cancel()
     await asyncio.sleep(0)
     assert st.face.message is not None and st.face.message.title == "Switched off because it was too hot" and "92" in st.face.message.body
     assert not marker.exists()
+
+
+@pytest.fixture()
+def restarts(heat_app):
+    ctx, pw, disp, calls, at = heat_app
+    done: list[str] = []
+    result = {"ok": True}
+
+    async def restart(kind, unit):
+        done.append(unit)
+        return (True, f"restarted {unit}") if result["ok"] else (False, f"could not restart {unit}: exit 1")
+
+    pw._restart = restart
+    return done, result
+
+
+async def test_a_stuck_service_is_restarted_first_and_power_off_follows_if_still_hot(heat_app, restarts) -> None:
+    ctx, pw, disp, calls, at = heat_app
+    done, _ = restarts
+    pw.find_hogs = lambda: [Hog("system", "dawn-dab", None, 85.0, "welle-cli"), Hog("session", None, OTHER, 30.0, "bash")]
+    await _heat_minute(at, pw)
+    assert done == ["dawn-dab"] and ("poweroff", None) not in calls
+    st = ctx.store.state
+    await at(92)
+    assert st.power.poweroff_step == "restarted dawn-dab" and 20 <= st.power.poweroff_in_s <= 25
+    assert "Restarted dawn-dab" in st.face.message.body
+    await at(92, 20)
+    assert ("poweroff", None) not in calls  # 25 s after the restart
+    await at(92, 5)
+    assert ("poweroff", None) in calls  # still 92 °C 30 s on
+    assert "after restarting dawn-dab" in json.loads((ctx.data_dir / POWEROFF_MARKER).read_text())["why"]
+    assert [e for e in ctx.db.recent_events(50) if e["kind"] == "heat_restart"]
+
+
+async def test_a_restart_that_cools_it_stands_down_and_is_tried_once_per_half_hour(heat_app, restarts) -> None:
+    ctx, pw, disp, calls, at = heat_app
+    done, _ = restarts
+    pw.find_hogs = lambda: [Hog("system", "dawn-face", None, 120.0, "chromium")]
+    await _heat_minute(at, pw)
+    await at(85)  # cooled after the restart
+    assert done == ["dawn-face"] and ctx.store.state.face.message is None and ("poweroff", None) not in calls
+    assert [e for e in ctx.db.recent_events(50) if e["kind"] == "heat_recovered"]
+    await _heat_minute(at, pw)  # hot again ten minutes later: no second restart within half an hour
+    await at(92)
+    assert done == ["dawn-face"] and ("poweroff", None) in calls
+
+
+@pytest.mark.parametrize(("hogs", "ok", "why"), [
+    ([Hog("session", None, OTHER, 300.0, "pytest")], True, "pytest (300 % CPU) is not something Dawn can restart"),  # someone's shell
+    ([Hog("user", "pipewire", OTHER, 90.0, "pipewire")], True, "not something Dawn can restart"),  # someone else's session
+    ([Hog("system", "dawn-dab", None, 85.0, "welle-cli")], False, "could not restart dawn-dab"),
+])
+async def test_power_off_when_a_restart_cannot_help(heat_app, restarts, hogs, ok, why) -> None:
+    ctx, pw, disp, calls, at = heat_app
+    _, result = restarts
+    result["ok"] = ok
+    pw.find_hogs = lambda: hogs
+    await _heat_minute(at, pw)
+    await at(92)
+    assert ("poweroff", None) in calls and why in json.loads((ctx.data_dir / POWEROFF_MARKER).read_text())["why"]
+
+
+async def test_a_busy_face_kiosk_restarts_dawn_face(heat_app, restarts) -> None:
+    ctx, pw, disp, calls, at = heat_app
+    done, _ = restarts
+    me = os.getuid()  # dawn-core runs as the dawn user, whose only login is the kiosk
+    pw.find_hogs = lambda: [Hog("session", None, me, 150.0, "chromium"), Hog("session", None, me, 40.0, "cage")]
+    await _heat_minute(at, pw)
+    assert done == ["dawn-face"]  # once, for both
+
+
+async def test_dawn_core_itself_restarts_and_carries_on_waiting(heat_app, restarts, monkeypatch) -> None:
+    ctx, pw, disp, calls, at = heat_app
+    done, _ = restarts
+    killed = []
+    monkeypatch.setattr(power_service.os, "kill", lambda pid, sig: killed.append(sig))
+    pw.find_hogs = lambda: [Hog("system", "dawn-core", None, 99.0, "python3")]
+    await _heat_minute(at, pw)
+    await asyncio.sleep(1.2)
+    assert killed == [power_service.signal.SIGTERM] and done == []
+    assert (ctx.runtime_dir / RESTART_MARKER).exists()
+    pw._restart_task = None
+    pw._warned, pw._last_restart = False, None
+    pw._resume_restart()  # as the restarted dawn-core starts
+    pw.planner = type(pw.planner)(ctx.config.power, ctx.config.alarm_defaults.prepare_minutes)
+    await at(92)
+    assert pw._restarted == ["dawn-core"] and ("poweroff", None) not in calls  # the minute is not run again
+    await at(92, 30)
+    assert ("poweroff", None) in calls
+
+
+def test_which_unit_a_process_belongs_to() -> None:
+    assert unit_of("0::/system.slice/dawn-dab.service\n") == ("system", "dawn-dab", None)
+    assert unit_of("0::/user.slice/user-999.slice/user@999.service/session.slice/pipewire.service") == ("user", "pipewire", 999)
+    assert unit_of("0::/user.slice/user-1000.slice/session-3.scope") == ("session", None, 1000)
+    assert unit_of("0::/user.slice/user-999.slice/user@999.service/app.slice/app-org.chromium.Chromium-106770.scope") == ("session", None, 999)
+    assert unit_of("0::/") == ("kernel", None, None)
+    assert unit_of("12:pids:/system.slice/x.service\n0::/system.slice/chrony.service") == ("system", "chrony", None)
+
+
+def test_cpu_hogs_from_proc(tmp_path) -> None:
+    hz = os.sysconf("SC_CLK_TCK")
+
+    def proc(pid: int, comm: str, ticks: int, cgroup: str) -> None:
+        d = tmp_path / str(pid)
+        d.mkdir(exist_ok=True)
+        rest = ["S"] + ["0"] * 10 + [str(ticks), "0"] + ["0"] * 8
+        (d / "stat").write_text(f"{pid} ({comm}) {' '.join(rest)}\n")
+        (d / "cgroup").write_text(cgroup)
+
+    proc(10, "welle-cli", 0, "0::/system.slice/dawn-dab.service")
+    proc(11, "my prog", 0, "0::/user.slice/user-1000.slice/session-2.scope")
+    proc(12, "kworker/0:1", 0, "0::/")
+
+    def advance(_s: float) -> None:
+        proc(10, "welle-cli", int(1.6 * hz), "0::/system.slice/dawn-dab.service")  # 80 % of a core over 2 s
+        proc(11, "my prog", int(0.2 * hz), "0::/user.slice/user-1000.slice/session-2.scope")  # 10 %: not a hog
+        proc(12, "kworker/0:1", int(0.8 * hz), "0::/")  # 40 %
+
+    hogs = cpu_hogs(2.0, proc=tmp_path, sleep=advance)
+    assert [(h.scope, h.unit, h.comm, round(h.percent)) for h in hogs] == [("system", "dawn-dab", "welle-cli", 80), ("kernel", None, "kworker/0:1", 40)]

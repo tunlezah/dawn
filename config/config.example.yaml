@@ -510,9 +510,12 @@ power:
   heat_cpu_mhz: 600
   # Stop shairport-sync (AirPlay) and Bluetooth while heat protection is on, unless they are streaming.
   heat_stop_streaming: true
-  # Last resort: at this SoC temperature for poweroff_hold_s, Dawn powers off (even while an alarm rings), after a warning on the face; the next boot says why. null = never.
+  # Last resort: at this SoC temperature for poweroff_hold_s, Dawn powers off (even while an alarm rings), after a warning on the face and, with poweroff_restart, a try at restarting what is using the CPU; the next boot says why. null = never.
   poweroff_c: 90.0
   poweroff_hold_s: 60
+  # Before powering off, restart the services using the CPU (a stuck process can be the heat) and power off only if the SoC is still at poweroff_c poweroff_restart_wait_s later, or if nothing Dawn may restart is busy, or a restart fails. Once per 30 minutes.
+  poweroff_restart: true
+  poweroff_restart_wait_s: 30
 
 sim:
   # Sim hub base URL (used when DAWN_SIM=1).

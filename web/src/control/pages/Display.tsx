@@ -291,11 +291,14 @@ function CoolModeCard() {
       {(p.heat || p.poweroff_in_s !== null) && (
         <div className="text-sm text-warn mt-2" data-testid="heat-state">
           {p.poweroff_in_s !== null
-            ? `Too hot: Dawn switches itself off in ${p.poweroff_in_s} s unless it cools.`
+            ? (p.poweroff_step?.startsWith('restarted')
+              ? `Too hot: ${p.poweroff_step}; Dawn switches itself off in ${p.poweroff_in_s} s unless it cools.`
+              : p.poweroff_step === 'restarting' ? 'Too hot: restarting what uses the CPU…'
+              : `Too hot: in ${p.poweroff_in_s} s Dawn restarts what uses the CPU, and switches itself off if that does not cool it.`)
             : `Heat protection on${p.heat_since ? ` since ${fmtShort(p.heat_since, s.tz, s.settings.clock_24h)}` : ''}: the screen dark, the CPU capped${p.heat_stopped.length ? `, ${p.heat_stopped.join(' and ')} stopped` : ''}. Alarms ring as usual.`}
         </div>
       )}
-      <div className="text-xs text-faint mt-1">Heat protection (always on): from {cfg ? Math.round(cfg.heat_enter_c) : 80} °C the screen goes dark, the CPU is capped and idle AirPlay and Bluetooth stop; at {cfg?.poweroff_c ? Math.round(cfg.poweroff_c) : 90} °C for a minute Dawn switches itself off.</div>
+      <div className="text-xs text-faint mt-1">Heat protection (always on): from {cfg ? Math.round(cfg.heat_enter_c) : 80} °C the screen goes dark, the CPU is capped and idle AirPlay and Bluetooth stop; at {cfg?.poweroff_c ? Math.round(cfg.poweroff_c) : 90} °C for a minute it restarts whatever is using the CPU, and switches itself off if it is still that hot 30 s later.</div>
     </Card>
   );
 }

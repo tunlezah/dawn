@@ -478,7 +478,8 @@ class PowerState(BaseModel):
     heat: bool = False  # heat protection (power.heat_protect): the screen dark, the CPU capped, idle services stopped
     heat_since: str | None = None
     heat_stopped: list[str] = []  # services heat protection stopped (started again when it ends)
-    poweroff_in_s: int | None = None  # at the power-off temperature: seconds left before Dawn powers off
+    poweroff_in_s: int | None = None  # at the power-off temperature: seconds left before the next step
+    poweroff_step: str | None = None  # "waiting", "restarting", "restarted dawn-dab": where the last resort is
     dab_paused: bool = False
     dab_reason: str = ""
     cpu_cap_mhz: int | None = None

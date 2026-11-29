@@ -19,8 +19,12 @@ All notable changes to Dawn are recorded here. The format follows
   with the backlight off (a tap shows the sleep clock, a second tap the face; the backup alarm stays armed), the
   CPU is capped at 600 MHz, the radio stops unless a station is playing, and AirPlay and Bluetooth are stopped
   unless they stream. Alarms ring as usual, lit and uncapped. It ends after 10 minutes below 70 °C and the
-  services start again. **At 90 °C for a minute Dawn powers off, even during an alarm**, after a warning on the
-  face; the next start says when and how hot. Shown under Diagnostics → System → Heat protection (with the last
+  services start again. **The last resort, at 90 °C**: a warning on the face at once; after a minute, the busy
+  services Dawn may restart are restarted (a stuck process can be the heat: the radio decoder, the face kiosk,
+  dawn-timed, dawn-core itself, AirPlay, Bluetooth, GPS, chrony, PipeWire; found from `/proc`, by cgroup). **Dawn
+  powers off, even during an alarm,** if it is still 90 °C 30 s later, if nothing restartable was busy, or if a
+  restart failed (`poweroff_restart`, `poweroff_restart_wait_s`; one restart per half hour). The next start says
+  when, how hot and why. Shown under Diagnostics → System → Heat protection (with the last
   seven days) and Display → Cool mode. New sudo rules let dawn-core stop and start shairport-sync and bluetooth.
 - Without a light sensor the brightness follows the sun's height (`display.brightness.sun_fallback`): the day level
   with the sun 6° up, easing to the dimmest exactly at sunset (no step), up to a quarter dimmer by day under full

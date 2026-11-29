@@ -320,9 +320,12 @@ the screen goes black and its backlight off (as screen-off sleep: a tap shows th
 and the face's backup alarm stays armed), the CPU is capped at 600 MHz, the radio stops unless a station is playing,
 and AirPlay (shairport-sync) and Bluetooth are stopped unless they are streaming. Alarms ring as usual, with the
 screen lit and the cap lifted for their preparation and ring. It ends after 10 minutes below 70 °C, and the stopped
-services start again. As a last resort, at 90 °C for a full minute Dawn powers off, even during an alarm (the
-firmware throttles at 80-85 °C, so 90 means something is badly wrong); the face warns first, and after the next boot
-it says when and how hot. *Diagnostics → System → Heat protection* shows the state and the last seven days.
+services start again. As a last resort, at 90 °C (the firmware throttles at 80-85 °C, so 90 means something is badly
+wrong) the face warns at once, and after a full minute Dawn looks at what is using the CPU: a stuck process can be the
+heat, so the busy services it may restart (the radio decoder, the face kiosk, dawn-timed, dawn-core itself, AirPlay,
+Bluetooth, GPS, chrony, PipeWire) are restarted. If it is still 90 °C 30 s later, or nothing restartable was busy
+(the heat comes from outside), or a restart failed, Dawn powers off, even during an alarm. One restart per half hour:
+a second spell powers off after its minute. After the next boot the face says when, how hot and why. *Diagnostics → System → Heat protection* shows the state and the last seven days.
 
 ### Sleep mode and burn-in
 

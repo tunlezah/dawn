@@ -67,7 +67,7 @@ export interface DabService {
 }
 export interface ScanProgress { running: boolean; channel: string | null; index: number; total: number; found_services: number; found_ensembles: number; started_at: string | null }
 export interface PowerState {
-  mode: 'off' | 'auto' | 'on'; cool: boolean; reason: string; hot: boolean; standby: boolean; heat: boolean; heat_since: string | null; heat_stopped: string[]; poweroff_in_s: number | null; dab_paused: boolean; dab_reason: string; cpu_cap_mhz: number | null; cool_today_s: number;
+  mode: 'off' | 'auto' | 'on'; cool: boolean; reason: string; hot: boolean; standby: boolean; heat: boolean; heat_since: string | null; heat_stopped: string[]; poweroff_in_s: number | null; poweroff_step: string | null; dab_paused: boolean; dab_reason: string; cpu_cap_mhz: number | null; cool_today_s: number;
 }
 export interface DabState {
   enabled: boolean; available: boolean; sdr_present: boolean; tuner: string | null; channel: string | null; ensemble: string | null;
@@ -136,5 +136,5 @@ export const EMPTY_STATE: UIState = {
   airplay: { available: false, name: 'Dawn', active: false, client: null, playing: false },
   settings: { timezone: 'Australia/Sydney', holiday_region: 'NSW', holiday_scope: 'statewide', latitude: 0, longitude: 0, location_source: 'config', name: 'Dawn', clock_24h: true, theme: 'dark', auth_required: false },
   diagnostics: { updated_at: null, fail: 0, warn: 0, problems: [] },
-  power: { mode: 'auto', cool: false, reason: 'starting', hot: false, standby: false, heat: false, heat_since: null, heat_stopped: [], poweroff_in_s: null, dab_paused: false, dab_reason: '', cpu_cap_mhz: null, cool_today_s: 0 },
+  power: { mode: 'auto', cool: false, reason: 'starting', hot: false, standby: false, heat: false, heat_since: null, heat_stopped: [], poweroff_in_s: null, poweroff_step: null, dab_paused: false, dab_reason: '', cpu_cap_mhz: null, cool_today_s: 0 },
 };

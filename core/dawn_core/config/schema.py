@@ -610,10 +610,16 @@ class PowerConfig(StrictModel):
     heat_stop_streaming: bool = Field(True, description="Stop shairport-sync (AirPlay) and Bluetooth while heat protection is on, unless they are streaming.")
     poweroff_c: float | None = Field(
         90.0, ge=80, le=110,
-        description="Last resort: at this SoC temperature for poweroff_hold_s, Dawn powers off (even while an alarm rings), after a warning on the face; "
-        "the next boot says why. null = never.",
+        description="Last resort: at this SoC temperature for poweroff_hold_s, Dawn powers off (even while an alarm rings), after a warning on the face "
+        "and, with poweroff_restart, a try at restarting what is using the CPU; the next boot says why. null = never.",
     )
     poweroff_hold_s: int = Field(60, ge=10, le=600)
+    poweroff_restart: bool = Field(
+        True,
+        description="Before powering off, restart the services using the CPU (a stuck process can be the heat) and power off only if the SoC is still "
+        "at poweroff_c poweroff_restart_wait_s later, or if nothing Dawn may restart is busy, or a restart fails. Once per 30 minutes.",
+    )
+    poweroff_restart_wait_s: int = Field(30, ge=10, le=300)
 
     @field_validator("summer")
     @classmethod

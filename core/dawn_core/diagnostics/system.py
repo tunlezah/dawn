@@ -118,7 +118,12 @@ def _heat(f: dict[str, Any], add: Any) -> None:
     ev = f.get("heat_events") or []
     hint = "Give it air: out of direct sun, the case vents clear, nothing stacked on it. Heat protection darkens the screen, caps the CPU and stops idle AirPlay and Bluetooth; alarms ring as usual."
     if pw.get("poweroff_in_s") is not None:
-        add("system", "heat", "Heat protection", "fail", f"The SoC is at the power-off temperature: Dawn switches itself off in {pw['poweroff_in_s']} s unless it cools.", hint)
+        step, left = pw.get("poweroff_step") or "waiting", pw["poweroff_in_s"]
+        now = (f"{step[0].upper()}{step[1:]}; Dawn switches itself off in {left} s unless it cools" if step.startswith("restarted")
+               else "Restarting what uses the CPU" if step == "restarting"
+               else "Powering off" if step == "powering off"
+               else f"In {left} s Dawn restarts what uses the CPU, and switches itself off if that does not cool it")
+        add("system", "heat", "Heat protection", "fail", f"The SoC is at the power-off temperature. {now}.", hint)
         return
     if pw.get("heat"):
         stopped = pw.get("heat_stopped") or []
