@@ -42,6 +42,9 @@ All notable changes to Dawn are recorded here. The format follows
   found without a restart.
 - install.sh flushes the journal into `/var/log/journal` at once, so the persistent journal works before the
   next reboot.
+- Simulator: one unanswered poll of the fake decoder no longer counts as the stick unplugged (two in a row do).
+  A single slow poll could leave the stick "missing" for a whole cool-mode pause, or keep resetting the stuck-decoder
+  timer, and fail the browser tests now and then.
 - Tests: the supervisor tests no longer hang on a Raspberry Pi (a `sudo systemctl start` still starting when the
   test's event loop closed).
 
