@@ -76,6 +76,17 @@ class _Actions(Actions):
     async def touch(self) -> None:
         self._face().touch()
 
+    async def face_nav(self, action: str, steps: int = 0) -> bool:
+        st = self.ctx.store.state
+        if not st.face.alarms_open or st.alarms.ringing is not None:
+            return False
+        hub = self.ctx.ws_hub
+        # no face to drive (the kiosk is restarting): the knob keeps its own jobs rather than turning into nothing
+        if hub is None or not hub.face_seen():
+            return False
+        self._face().alarms_activity()
+        return await hub.send_face({"type": "nav", "action": action, "steps": steps}) > 0
+
     async def shutdown_countdown(self, seconds_left: int | None) -> None:
         self._face().set_shutdown_countdown(seconds_left)
 
@@ -153,16 +164,23 @@ class InputService(Service):
         self.ctx.note_activity()
         await self.controller.handle(event)
 
+    def _navigating(self) -> bool:
+        """Alarm management is open on the face and nothing rings: turns move through it."""
+        st = self.ctx.store.state
+        return st.face.alarms_open and st.alarms.ringing is None
+
     async def _pump(self) -> None:
         """Events in the order they came, each given HANDLE_BUDGET_S. Encoder turns are not handled here: consecutive
         ones are added up and handed to the volume worker as one change, so twenty detents queued behind a hung
-        `wpctl` are one step, not twenty, and a push or a touch behind them (a snooze) is handled straight away."""
+        `wpctl` are one step, not twenty, and a push or a touch behind them (a snooze) is handled straight away.
+        While alarm management is open on the face the turns are handled here instead, in order with the pushes, so
+        a push never selects what was highlighted before the turn that came first."""
         while True:
             ev = await self._queue.get()
             if ev not in ENCODER_STEPS:
                 await self._handle(ev)
                 continue
-            self._vol_net += ENCODER_STEPS[ev]
+            net = ENCODER_STEPS[ev]
             nxt = None
             while True:
                 try:
@@ -172,10 +190,20 @@ class InputService(Service):
                     break
                 if nxt not in ENCODER_STEPS:
                     break
-                self._vol_net += ENCODER_STEPS[nxt]
-            self._vol_wake.set()
+                net += ENCODER_STEPS[nxt]
+            if net and self._navigating():
+                await self._turn(net)
+            else:
+                self._vol_net += net
+                self._vol_wake.set()
             if nxt is not None:
                 await self._handle(nxt)
+
+    async def _turn(self, steps: int) -> None:
+        try:
+            await asyncio.wait_for(self.controller.turn(steps), HANDLE_BUDGET_S)
+        except TimeoutError:
+            log.error("an encoder turn of %+d steps took more than %.0f s; dropped", steps, HANDLE_BUDGET_S)
 
     async def _handle(self, ev: str) -> None:
         try:

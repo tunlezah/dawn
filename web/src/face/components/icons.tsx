@@ -40,6 +40,16 @@ export const IconPlus = (p: P) => <S {...p}><path d="M12 5v14M5 12h14" /></S>;
 export const IconMinus = (p: P) => <S {...p}><path d="M5 12h14" /></S>;
 export const IconWifiOff = (p: P) => <S {...p}><path d="M2 8.5a15 15 0 0 1 20 0M5.5 12a10 10 0 0 1 13 0M9 15.5a5 5 0 0 1 6 0" /><circle cx="12" cy="19" r="1" fill="currentColor" /><path d="M3 3l18 18" /></S>;
 export const IconPower = (p: P) => <S {...p}><path d="M12 3v8" /><path d="M6.8 6.6a7.5 7.5 0 1 0 10.4 0" /></S>;
+export const IconTrash = (p: P) => <S {...p}><path d="M4.5 7h15M9.5 7V4.5h5V7M6.5 7l1 12.5h9l1-12.5M10.5 11v5M13.5 11v5" /></S>;
+export const IconCheck = (p: P) => <S {...p}><path d="M5 12.5l4.5 4.5L19 7.5" /></S>;
+export const IconChevronRight = (p: P) => <S {...p}><path d="M9.5 6l6 6-6 6" /></S>;
+export const IconChevronUp = (p: P) => <S {...p}><path d="M6 15l6-6 6 6" /></S>;
+export const IconChevronDown = (p: P) => <S {...p}><path d="M6 9l6 6 6-6" /></S>;
+export const IconTag = (p: P) => <S {...p}><path d="M3.5 12.2V4.5a1 1 0 0 1 1-1h7.7l8.3 8.3a1 1 0 0 1 0 1.4l-7.3 7.3a1 1 0 0 1-1.4 0z" /><circle cx="8" cy="8" r="1.4" fill="currentColor" stroke="none" /></S>;
+export const IconSliders = (p: P) => <S {...p}><path d="M4 7h10M18 7h2M4 17h4M12 17h8" /><circle cx="16" cy="7" r="2" /><circle cx="10" cy="17" r="2" /></S>;
+export const IconBell = (p: P) => <S {...p}><path d="M6 16.5V11a6 6 0 0 1 12 0v5.5l1.5 2h-15z" /><path d="M10 20.5a2 2 0 0 0 4 0" /></S>;
+export const IconBackspace = (p: P) => <S {...p}><path d="M8.5 5.5H20a1 1 0 0 1 1 1v11a1 1 0 0 1-1 1H8.5L3 12z" /><path d="M11.5 9.5l5 5M16.5 9.5l-5 5" /></S>;
+export const IconShift = (p: P) => <S {...p}><path d="M12 4l7.5 8H15v7H9v-7H4.5z" /></S>;
 export const IconLight = (p: P) => <S {...p}><path d="M9 18h6M10 21h4M12 3a6 6 0 0 0-3.5 10.9c.6.5 1 1.2 1 2.1h5c0-.9.4-1.6 1-2.1A6 6 0 0 0 12 3z" /></S>;
 
 // Four-bar signal meter; `percent` 0..100 lights 0..4 bars.

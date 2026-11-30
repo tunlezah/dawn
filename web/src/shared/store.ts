@@ -58,6 +58,8 @@ class DawnStore {
       try {
         const msg = JSON.parse(ev.data);
         if (msg.type === 'state') { this.state = msg.data as UIState; this.emit(); }
+        // the encoder, forwarded by core while alarm management is open on the face (face/alarms/nav.ts)
+        else if (msg.type === 'nav') window.dispatchEvent(new CustomEvent('dawn:nav', { detail: msg }));
       } catch { /* ignore */ }
     };
     this.ws.onclose = () => { this.stopHeartbeat(); this.connected = false; this.emit(); this.scheduleReconnect(); };
@@ -67,6 +69,13 @@ class DawnStore {
   private stopHeartbeat() {
     if (this.heartbeat !== null) clearInterval(this.heartbeat);
     this.heartbeat = null;
+  }
+
+  /** Try the connection again now (a Retry button), rather than after the backoff. */
+  reconnect() {
+    if (this.timer) { clearTimeout(this.timer); this.timer = null; }
+    this.retry = 500;
+    this.connect();
   }
 
   private scheduleReconnect() {

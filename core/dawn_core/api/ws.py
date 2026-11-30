@@ -35,6 +35,28 @@ class WsHub:
         now = time.monotonic()
         return any(v.get("role") == "face" and now - v.get("last_seen", 0.0) < max_age_s for v in self.info.values())
 
+    async def send_face(self, payload: dict) -> int:
+        """A one-shot message to the face pages only (the encoder moving through alarm management). In order: one
+        message is sent to every face before the next is. Returns how many faces it reached."""
+        faces = [ws for ws, v in self.info.items() if v.get("role") == "face" and ws in self.clients]
+        if not faces:
+            return 0
+        msg = json.dumps(payload, separators=(",", ":"))
+
+        async def send(ws: WebSocket) -> bool:
+            try:
+                await asyncio.wait_for(ws.send_text(msg), timeout=SEND_TIMEOUT_S)
+                return True
+            except Exception:  # noqa: BLE001
+                return False
+
+        results = await asyncio.gather(*(send(ws) for ws in faces))
+        for ws, ok in zip(faces, results, strict=True):
+            if not ok:
+                self.clients.discard(ws)
+                self.info.pop(ws, None)
+        return sum(results)
+
     async def broadcast(self, payload: dict) -> None:
         """Send to every client at once, each with its own 2 s budget: one slow phone used to hold the face's copy of a
         ring back by 2 s per broadcast, as the sends went one after another."""

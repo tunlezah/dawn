@@ -4,9 +4,9 @@ export class ApiError extends Error {
   constructor(public status: number, message: string, public detail?: unknown) { super(message); }
 }
 
-async function call<T = unknown>(method: string, path: string, body?: unknown): Promise<T> {
+async function call<T = unknown>(method: string, path: string, body?: unknown, extra?: Record<string, string>): Promise<T> {
   // X-Dawn-Client on every change: a page on another site cannot send it (core refuses changes without it: CSRF)
-  const headers: Record<string, string> = method === 'GET' ? {} : { 'x-dawn-client': '1' };
+  const headers: Record<string, string> = { ...(method === 'GET' ? {} : { 'x-dawn-client': '1' }), ...extra };
   if (body !== undefined) headers['content-type'] = 'application/json';
   const res = await fetch(path, {
     method,
@@ -31,10 +31,13 @@ async function call<T = unknown>(method: string, path: string, body?: unknown): 
 export const api = {
   get: <T = unknown>(p: string) => call<T>('GET', p),
   post: <T = unknown>(p: string, b?: unknown) => call<T>('POST', p, b ?? {}),
-  put: <T = unknown>(p: string, b?: unknown) => call<T>('PUT', p, b ?? {}),
+  put: <T = unknown>(p: string, b?: unknown, headers?: Record<string, string>) => call<T>('PUT', p, b ?? {}, headers),
   patch: <T = unknown>(p: string, b?: unknown) => call<T>('PATCH', p, b ?? {}),
-  del: <T = unknown>(p: string) => call<T>('DELETE', p),
+  del: <T = unknown>(p: string, headers?: Record<string, string>) => call<T>('DELETE', p, undefined, headers),
 };
+
+/** If-Match for an alarm's `version`: a change made elsewhere since it was read comes back as a 412, not overwritten. */
+export const ifMatch = (version: string | null | undefined): Record<string, string> | undefined => (version ? { 'if-match': `"${version}"` } : undefined);
 
 // Convenience wrappers used by both UIs.
 export const actions = {
@@ -63,4 +66,6 @@ export const actions = {
   menuActivity: () => api.post('/api/face/menu/activity'),
   dismissMessage: () => api.post('/api/face/dismiss'),
   faceSetup: (open: boolean) => api.post('/api/face/setup', { open }),
+  faceAlarms: (open: boolean) => api.post<{ ok: boolean; open: boolean }>('/api/face/alarms', { open }),
+  alarmsActivity: () => api.post('/api/face/alarms/activity'),
 };

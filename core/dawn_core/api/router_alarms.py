@@ -4,10 +4,10 @@ import logging
 from datetime import date
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, Header, HTTPException, Response
 
 from ..alarms.schemas import AlarmIn, LeaveIn, TestRingIn
-from ..alarms.service import AlarmService, RingBusy
+from ..alarms.service import AlarmConflict, AlarmService, RingBusy
 from ..context import DawnContext
 from .deps import get_ctx
 
@@ -17,6 +17,26 @@ log = logging.getLogger("dawn.api.alarms")
 
 def alarms(ctx: DawnContext = Depends(get_ctx)) -> AlarmService:
     return ctx.svc(AlarmService)
+
+
+def _version(if_match: str | None) -> str | None:
+    """The version an If-Match header names (an ETag: quoted, maybe weak), or None when there is none or it is "*"."""
+    if if_match is None:
+        return None
+    v = if_match.strip()
+    if v.startswith("W/"):
+        v = v[2:]
+    v = v.strip().strip('"')
+    return None if v in ("", "*") else v
+
+
+def _conflict(a: AlarmService, e: AlarmConflict) -> HTTPException:
+    """412: the alarm is no longer the version the client read. The current one comes back, so the client can show it."""
+    try:
+        current: Any = a.to_out(e.row).model_dump()
+    except Exception:  # noqa: BLE001
+        current = None
+    return HTTPException(412, {"message": "This alarm was changed somewhere else meanwhile", "alarm": current})
 
 
 @router.get("")
@@ -76,24 +96,35 @@ async def dismiss_light(a: AlarmService = Depends(alarms)) -> dict[str, Any]:
 
 
 @router.get("/{alarm_id}")
-async def get_alarm(alarm_id: int, a: AlarmService = Depends(alarms)) -> dict[str, Any]:
+async def get_alarm(alarm_id: int, response: Response, a: AlarmService = Depends(alarms)) -> dict[str, Any]:
     row = a.get(alarm_id)
     if not row:
         raise HTTPException(404)
-    return a.to_out(row).model_dump()
+    out = a.to_out(row).model_dump()
+    response.headers["ETag"] = f'"{out["version"]}"'
+    return out
 
 
 @router.put("/{alarm_id}")
-async def update_alarm(alarm_id: int, body: AlarmIn, a: AlarmService = Depends(alarms)) -> dict[str, Any]:
-    row = a.update(alarm_id, body)
+async def update_alarm(alarm_id: int, body: AlarmIn, a: AlarmService = Depends(alarms), if_match: str | None = Header(None)) -> dict[str, Any]:
+    """Replace an alarm's settings. With If-Match (the `version` read earlier) a change made meanwhile by someone else
+    is refused with 412 rather than overwritten; without it the last write wins, as it always has."""
+    try:
+        row = a.update(alarm_id, body, expect=_version(if_match))
+    except AlarmConflict as e:
+        raise _conflict(a, e) from e
     if not row:
         raise HTTPException(404)
     return a.to_out(row).model_dump()
 
 
 @router.delete("/{alarm_id}")
-async def delete_alarm(alarm_id: int, a: AlarmService = Depends(alarms)) -> dict[str, Any]:
-    if not a.delete(alarm_id):
+async def delete_alarm(alarm_id: int, a: AlarmService = Depends(alarms), if_match: str | None = Header(None)) -> dict[str, Any]:
+    try:
+        ok = a.delete(alarm_id, expect=_version(if_match))
+    except AlarmConflict as e:
+        raise _conflict(a, e) from e
+    if not ok:
         raise HTTPException(404)
     return {"ok": True}
 

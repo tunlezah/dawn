@@ -2,7 +2,7 @@ import { useEffect, useRef, useState as useReactState } from 'react';
 import type { ChangeEvent, PointerEvent } from 'react';
 import { useState } from '../../shared/store';
 import { actions } from '../../shared/api';
-import { IconBack, IconLight, IconMoon, IconMuted, IconNap, IconPlay, IconPower, IconRadio, IconSun, IconVolume } from '../components/icons';
+import { IconAlarm, IconBack, IconLight, IconMoon, IconMuted, IconNap, IconPlay, IconPower, IconRadio, IconSun, IconVolume } from '../components/icons';
 
 const TITLES: Record<string, string> = { presets: 'Presets', nap: 'Nap timer', sleep: 'Sleep timer', brightness: 'Brightness' };
 const stop = (e: PointerEvent) => e.stopPropagation();
@@ -106,6 +106,18 @@ function PowerTile({ close }: { close: () => void }) {
   );
 }
 
+/** Alarm management: every alarm, added, changed, switched on and off and deleted right here (face/alarms/). */
+function AlarmsTile() {
+  const s = useState();
+  const on = s.alarms.items.filter((a) => a.enabled).length;
+  return (
+    <button className="tile alarms" data-testid="menu-alarms" onClick={() => run(actions.faceAlarms(true))}>
+      <IconAlarm />Alarms
+      <span className="hint">{s.alarms.items.length === 0 ? 'none set' : `${on} on`}</span>
+    </button>
+  );
+}
+
 /** Menu sheet: slides up over the player, which stays visible above it. Five tiles and the volume rail;
  *  sub-pages open inside the same sheet. A tap on the player above (or the 15 s timer) closes it. */
 export function Menu() {
@@ -129,6 +141,7 @@ export function Menu() {
         {!page && (
           <>
             <div className="tiles">
+              <AlarmsTile />
               <button className="tile" onClick={() => go('presets')}><IconRadio />Presets</button>
               <button className="tile" onClick={() => go('nap')}><IconNap />Nap</button>
               <button className="tile" onClick={() => go('sleep')}><IconMoon />Sleep</button>

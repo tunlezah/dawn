@@ -155,6 +155,40 @@ http://localhost:8099/.
   - device: unplug the GPS and the SDR in turn; *Diagnostics* names them within a minute
     (*Check again* for at once); *Time sync* shows chrony moving to the next source.
 
+- [x] **Alarms are managed on the clock itself: listed (on, off, the next one), added, edited, switched on and
+  off, deleted after a confirmation; by touch, and with the encoder.**
+  - sim/tests: Playwright `web/e2e/alarms.face.spec.ts` (the Alarms tile and Back; the empty list; adding an alarm
+    by touch with its time, days, sound, volume, label and snooze, checked in core; editing keeps the alarm's id
+    and every setting not changed; on/off and the next alarm following; delete with Cancel and with Delete, from
+    the list and from the editor; Cancel asking before dropping changes; an alarm with no day refused; the encoder
+    adding an alarm, setting its time, putting a value back, saving, switching one off and deleting one through
+    the dialog; 12-hour am / pm), `web/e2e/alarms.unit.spec.ts` (days and repeat modes, time stepping, value
+    steps, validation, what goes back to core); `core/tests/test_face_alarms.py` (opening, closing, the
+    timeout, sleep and heat, the knob routed to the face and back to the volume when no face is there).
+  - device: tap the screen, *Alarms*; add an alarm two minutes ahead with the arrows, on today's day, a DAB station
+    at 30 %; it is listed and outlined as next, and rings. Then, with the knob only: turn to the alarm's switch,
+    push (off; the next alarm moves on), turn to its delete button, push, turn to *Delete*, push. A hold goes back
+    to the clock.
+
+- [x] **The clock and the web page edit the same alarms; neither overwrites the other unseen.**
+  - sim/tests: Playwright "the web page and the face edit the same alarms…" (made on the face, shown on the web
+    page; edited on the web page, followed by the face; switched off on the face, followed by the web page) and
+    "changed elsewhere while open on the face…" (shown at once; Save asks *Use theirs* / *Keep mine*, nothing
+    overwritten until asked; deleted meanwhile and saved as new); `test_face_alarms.py`
+    (`test_a_stale_edit_is_refused…`, `test_a_stale_delete_is_refused`, versions that follow settings only).
+  - device: open an alarm on the clock, change its time on the phone and save; the clock says it changed, and its
+    Save asks.
+
+- [x] **Alarm changes made on the clock persist, ring, and leave a ringing alarm alone; the ring keeps priority.**
+  - tests: `test_an_alarm_made_on_the_face_is_there_after_a_restart`, `test_editing_another_alarm_or_the_ringing_one_does_not_disturb_the_ring`,
+    `test_a_switched_off_alarm_does_not_ring_and_on_again_it_counts_from_then`, `test_the_next_alarm_follows_every_change`,
+    `test_the_face_gets_the_knob_over_its_websocket_and_a_ring_takes_it_back` (push snoozes, the button stops, the knob
+    returns to alarm management after); Playwright "a ring takes over alarm management…" (the Sound page's Test
+    rings; snooze and stop as ever; the unsaved edit is still there) and "core goes quiet…" (says so, nothing can
+    be changed, the list catches up after *Retry*).
+  - device: edit an alarm and, without saving, ring a test; snooze with the knob, stop with a 2 s hold: the edit is
+    still open. `sudo systemctl restart dawn-core`: the alarms are as saved.
+
 ## On-device checks: reference hardware
 
 For the final build (Pi 4, Waveshare 43H DSI, Audio Amp SHIM + PC68-4, VEML6030, Adafruit
@@ -175,6 +209,10 @@ these need the hardware.
   enough at 1 m.**
   - calibrate `audio.output_ceiling_percent` as in the README, then play bass-heavy music at
     100 and run a test ring at volume 100 with the case closed.
+- [ ] **Alarm management is comfortable on the panel and with the knob.**
+  - every control in *Alarms* (list rows, switches, the time arrows, day buttons, keyboard keys) is hit first time
+    with a finger at arm's length; text is readable from the pillow at night (night palette) and by day; with the
+    knob, one detent moves the highlight by one control and a press acts on the highlighted one.
 - [ ] **Encoder: exactly one step per detent in each direction; a press registers on GPIO22.**
   - turn one detent at a time and watch the volume overlay change by `volume_step` (2); a
     full turn is 24 steps. Wrong direction: set `inputs.encoder.invert`. Push = next preset.
@@ -228,4 +266,6 @@ these need the hardware.
 | Diagnostics: every check, the time chains, history, actions, API | `test_diagnostics.py` |
 | Time sources: chrony selectdata/ntpdata/sourcestats/activity, gpsd SKY/TOFF, NMEA GSV/GSA | `test_timesync.py` |
 | DAB: upstream mux.json (labels, fct0 sync, errors, TII), welle args, gain index | `test_dab.py` |
+| Alarm management on the face: alarm versions and If-Match, `face.alarms_open`, the encoder routed to the face, persistence, edits during a ring | `test_face_alarms.py` |
+| Alarm management on the face: the editor's logic; touch, encoder, sync with the web page, conflicts, a ring on top, core away | `web/e2e/alarms.unit.spec.ts`, `web/e2e/alarms.face.spec.ts` |
 | UI smoke (face + control) against the simulator | `web/e2e/*.spec.ts` |

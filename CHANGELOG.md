@@ -5,6 +5,39 @@ All notable changes to Dawn are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-11-30
+
+### Added
+- **Alarms are managed on the clock itself.** A new **Alarms** tile, first in the menu sheet (with how many are on),
+  opens alarm management over the face, from standby or while anything plays; Back returns to the clock exactly as
+  it was. The list shows every alarm with its time (12- or 24-hour, as the clock), label, days, sound and volume;
+  the next one is outlined and badged with when it rings; an alarm that is off stays listed, dimmed. Each row has a
+  big on/off switch and a delete button that asks first. An empty clock offers *Add alarm*. The editor sets the time
+  (arrows that run when held, am/pm), the days (*Every day*, *Weekdays*, *Weekends*, *Once* and each day), and,
+  behind **Sound**, **Label** and **More**: a chime, a DAB+ station (presets first), a stream or playlist from the
+  presets or the media folder, or *Last played*, with the volume, the fade-in and a **Test** ring; the label on an
+  on-screen keyboard; snooze, skip next, light wake, public holidays, and under *Advanced* when it stops and when
+  the chime takes over. Save says so only once dawn-core has written it; Cancel asks before dropping changes. A ring
+  takes over (snooze and stop as ever) and leaves the edit as it was. It closes by itself after
+  `inputs.alarms_timeout_s` (3 min) untouched.
+- **The encoder works throughout it**: turn to move a highlight, push to select; on a value (hour, minute, volume,
+  snooze...) push to set it by turning and push again to keep it and move on, hold to put it back; elsewhere a hold
+  is Back. dawn-core forwards the knob to the face while alarm management is open (a `nav` message on the
+  WebSocket) and takes it back for the volume, the next preset and the nap picker when it closes, when no face is
+  connected, and whenever an alarm rings (push and hold snooze, the big button stops).
+- **No edit overwrites another unseen.** Alarms carry a `version` (a fingerprint of their settings, in
+  `GET /api/alarms`, the state's `alarms.items` and an `ETag`); `PUT` and `DELETE /api/alarms/{id}` honour
+  `If-Match` and answer 412 with the alarm as it is now when someone else changed it meanwhile. The face shows a
+  change made elsewhere as it happens and asks *Use theirs* or *Keep mine* on Save; an alarm deleted elsewhere can
+  be saved as new. The control UI's alarm editor sends `If-Match` too and asks before replacing a change made on the
+  clock. Requests without `If-Match` behave as before.
+- `POST /api/face/alarms` (`{"open": bool}`) and `POST /api/face/alarms/activity`; `face.alarms_open` in the state.
+
+### Changed
+- The menu sheet has six tiles (Alarms first); on round panels they sit in two rows of three.
+- While alarm management is open the face stays out of sleep mode and heat protection's dark screen, cool mode
+  waits, and the screen is lit as after a tap.
+
 ## [0.4.1] - 2026-11-29
 
 ### Changed

@@ -69,6 +69,8 @@ inputs:
   standby_wake_s: 20
   # Face menu auto-close delay.
   touch_menu_timeout_s: 15
+  # Alarm management on the face closes after this long without a touch or the encoder (an alarm that rings holds it).
+  alarms_timeout_s: 180
 
 display:
   panel: auto

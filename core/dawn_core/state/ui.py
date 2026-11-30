@@ -28,6 +28,9 @@ class FaceState(BaseModel):
     hint: str | None = None
     menu_open: bool = False
     menu_page: str | None = None
+    # alarm management is open on the face (the Alarms tile): the encoder's turns, push and hold move through it instead
+    # of changing the volume, unless an alarm rings; it closes after inputs.alarms_timeout_s without a touch or the knob
+    alarms_open: bool = False
     wake_until: str | None = None  # standby wake-to-full timer
     peek_until: str | None = None  # screen-off sleep: a tap shows the sleep clock until then
     shutdown_countdown: int | None = None
@@ -156,6 +159,7 @@ class AlarmSummary(BaseModel):
     next_at: str | None = None
     light_wake: bool = False
     problem: str | None = None  # the row cannot be evaluated by the engine (a damaged row): it will not ring until edited
+    version: str = ""  # fingerprint of its settings (as AlarmOut.version): an editor open on it sees a change made elsewhere
 
 
 class NextAlarm(BaseModel):

@@ -91,6 +91,10 @@ class InputsConfig(StrictModel):
     big_button: BigButtonConfig = BigButtonConfig()
     standby_wake_s: int = Field(20, ge=3, le=120, description="Seconds the face stays bright after a wake tap.")
     touch_menu_timeout_s: int = Field(15, ge=3, le=60, description="Face menu auto-close delay.")
+    alarms_timeout_s: int = Field(
+        180, ge=30, le=1800,
+        description="Alarm management on the face closes after this long without a touch or the encoder (an alarm that rings holds it).",
+    )
 
 
 # --------------------------------------------------------------------------- #

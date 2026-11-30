@@ -18,6 +18,8 @@ The engine is written so that an alarm rings even when other things are broken:
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import logging
 import time
 from contextlib import suppress
@@ -54,6 +56,14 @@ class RingBusy(RuntimeError):
     """A test ring was asked for while an alarm rings."""
 
 
+class AlarmConflict(RuntimeError):
+    """A change was made against a version of the alarm that is no longer the stored one (someone else changed it)."""
+
+    def __init__(self, row: AlarmRow):
+        super().__init__(f"alarm {row.id} was changed meanwhile")
+        self.row = row
+
+
 def parse_days(days: str | None) -> list[int]:
     """The stored "0,1,2" form, ignoring anything that is not a weekday number."""
     out = []
@@ -76,6 +86,21 @@ def _later(a: str | None, b: str | None, tz: Any) -> str | None:
         return a if da >= parse_stamp(b, tz) else b
     except ValueError:
         return a
+
+
+def alarm_version(row: AlarmRow) -> str:
+    """A fingerprint of an alarm's settings (the AlarmIn fields as stored), for If-Match on PUT and DELETE. Only what a
+    person sets counts: the engine's bookkeeping (the occurrence it handled) does not make an edit stale, while a
+    one-off alarm switching itself off, or a skip being used, does."""
+    data: dict[str, Any] = {k: getattr(row, k, None) for k in AlarmIn.model_fields}
+    data["days"] = parse_days(row.days)
+    blob = json.dumps(data, sort_keys=True, default=str, separators=(",", ":"))
+    return hashlib.sha256(blob.encode()).hexdigest()[:16]
+
+
+def _check_version(row: AlarmRow, expect: str | None) -> None:
+    if expect is not None and alarm_version(row) != expect:
+        raise AlarmConflict(row)
 
 
 def source_family(ref: str) -> str | None:
@@ -283,12 +308,15 @@ class AlarmService(Service):
         self.publish_safe(force=True)
         return row
 
-    def update(self, alarm_id: int, data: AlarmIn, *, now: datetime | None = None) -> AlarmRow | None:
+    def update(self, alarm_id: int, data: AlarmIn, *, now: datetime | None = None, expect: str | None = None) -> AlarmRow | None:
+        """Replace an alarm's settings. With `expect` (the version the caller read) the change is refused with
+        AlarmConflict if the stored alarm is no longer that version; the check and the write are one step."""
         self._invalidate()
         with self.ctx.db.session() as s:
             row = s.get(AlarmRow, alarm_id)
             if not row:
                 return None
+            _check_version(row, expect)
             for k, v in data.model_dump(exclude={"days"}).items():
                 setattr(row, k, v)
             row.days = ",".join(map(str, data.days))
@@ -331,12 +359,13 @@ class AlarmService(Service):
         self.publish_safe(force=True)
         return row
 
-    def delete(self, alarm_id: int) -> bool:
+    def delete(self, alarm_id: int, *, expect: str | None = None) -> bool:
         self._invalidate()
         with self.ctx.db.session() as s:
             row = s.get(AlarmRow, alarm_id)
             if not row:
                 return False
+            _check_version(row, expect)
             s.delete(row)
             s.commit()
         self._forget(alarm_id)
@@ -424,7 +453,7 @@ class AlarmService(Service):
             ramp_seconds=row.ramp_seconds, snooze_minutes=row.snooze_minutes, fallback_after_s=row.fallback_after_s,
             max_ring_minutes=row.max_ring_minutes, skip_next=row.skip_next, light_wake=row.light_wake,
             light_wake_minutes=row.light_wake_minutes, next_at=nxt.isoformat(timespec="seconds") if nxt and not problem else None,
-            last_fired_occurrence=row.last_fired_occurrence, problem=problem,
+            last_fired_occurrence=row.last_fired_occurrence, problem=problem, version=alarm_version(row),
         )
         try:
             return AlarmOut(**fields)
@@ -896,11 +925,12 @@ class AlarmService(Service):
                     days=parse_days(row.days), source=row.source, volume=row.volume,
                     skip_next=row.skip_next, skip_public_holidays=row.skip_public_holidays,
                     next_at=n.isoformat(timespec="seconds") if n else None, light_wake=row.light_wake, problem=problem,
+                    version=alarm_version(row),
                 )
             )
             if n and (nxt is None or n < nxt[0]):
                 nxt = (n, row)
-        summary = ([(i.id, i.enabled, i.next_at, i.skip_next, i.label, i.time, i.problem) for i in items], nxt[0].isoformat() if nxt else None, (nxt[0] - now).total_seconds() // 60 if nxt else None)
+        summary = ([(i.id, i.enabled, i.next_at, i.skip_next, i.label, i.time, i.problem, i.version) for i in items], nxt[0].isoformat() if nxt else None, (nxt[0] - now).total_seconds() // 60 if nxt else None)
         if not force and summary == self._last_summary:
             return
         self._last_summary = summary

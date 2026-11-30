@@ -2,7 +2,9 @@
 
 A bedside DAB+ alarm clock radio for Raspberry Pi: a 4.3" touch face, DAB+ via an
 RTL-SDR, AirPlay 2 and Bluetooth, GPS/DAB/NTP-disciplined time, ambient-light
-brightness, and a mobile control UI at `http://dawn.local:8080/`.
+brightness, and a mobile control UI at `http://dawn.local:8080/`. Alarms are set,
+changed, switched on and off and deleted on the clock itself (touch or the knob), or
+from the control UI: the same alarms either way, with no network needed on the clock.
 
 ![face board: AirPlay, DAB, presets, ambient clock](docs/screenshots/face-board.png)
 
@@ -14,6 +16,7 @@ brightness, and a mobile control UI at `http://dawn.local:8080/`.
 | ![ringing](docs/screenshots/face-ringing.png) | ![display](docs/screenshots/control-display.png) |
 | ![night](docs/screenshots/face-night-standby.png) | ![audio](docs/screenshots/control-audio.png) |
 | ![sleep mode](docs/screenshots/face-sleep.png) | ![diagnostics](docs/screenshots/control-diagnostics.png) |
+| ![alarms on the clock](docs/screenshots/face-alarms.png) | ![editing an alarm on the clock](docs/screenshots/face-alarm-editor.png) |
 
 | Diagnostics: DAB radio | Diagnostics: time sync |
 |---|---|
@@ -42,7 +45,7 @@ readings, a week of history and one-tap fixes.
 
 - [Hardware](#hardware) · [Wiring](#wiring)
 - [First boot](#first-boot) · [Updating](#updating)
-- [Controls](#controls) · [Alarms that always ring](#alarms-that-always-ring) · [Keeping itself running](#keeping-itself-running) · [Cool mode](#cool-mode)
+- [Controls](#controls) · [Managing alarms on the clock](#managing-alarms-on-the-clock) · [Alarms that always ring](#alarms-that-always-ring) · [Keeping itself running](#keeping-itself-running) · [Cool mode](#cool-mode)
 - [Laptop simulator](#laptop-simulator)
 - [Architecture](#architecture) · [Configuration](#configuration)
 - [Troubleshooting](#troubleshooting)
@@ -207,7 +210,7 @@ the encoder is fitted on the reference build, and the big button is optional (of
 |---|---|---|---|
 | Tap the screen | **snooze** | menu sheet; from the ambient clock: back to the player | menu sheet |
 | Hold the screen 2 s | **stop** | — | — |
-| Menu sheet | — | Presets · Nap · Sleep · Brightness · **Standby**, and a volume slider (mute on the speaker) | same, with **Radio on** (first preset) in place of Standby |
+| Menu sheet | — | **Alarms** · Presets · Nap · Sleep · Brightness · **Standby**, and a volume slider (mute on the speaker) | same, with **Radio on** (first preset) in place of Standby |
 | Standby tile, hold 3 s | — | safe shutdown with on-screen countdown (release to cancel) | same, on the Radio on tile |
 | Control bar | — | ◀◀ ❚❚ ▶▶ for Bluetooth, ◀ ☆ ▶ (preset prev / star / next) for radio; none for AirPlay (control it from the phone) | — |
 | Big button, short | **stop** | stop playback → standby | wake face to full for 20 s |
@@ -215,6 +218,7 @@ the encoder is fitted on the reference build, and the big button is optional (of
 | Encoder rotate | volume (steps of 2, overlay 1.5 s) | volume | volume |
 | Encoder push | **snooze** | next preset | first preset |
 | Encoder hold | **snooze** | nap-timer picker | nap-timer picker |
+| Encoder, with alarm management open | **snooze** (push or hold), volume (rotate): the ring takes the knob back | rotate: move the highlight, or change the value being set · push: select, or keep the value and move on · hold: back | same |
 
 The menu is a sheet that slides up over the bottom of the screen; the clock and what is
 playing stay visible above it. It closes on a tap outside it or after
@@ -222,6 +226,45 @@ playing stay visible above it. It closes on a tap outside it or after
 it open. Volume only appears with the sheet rather than sitting in the control bar. The
 Standby tile *is* the big button: a tap is its short press and a hold is the same shutdown
 countdown, so a clock with the button fitted and one without behave the same.
+
+### Managing alarms on the clock
+
+Everything about an alarm can be done at the bedside, without a phone, the web page or a network: tap the screen,
+then **Alarms** (the first tile; it shows how many are on). Back returns to the clock exactly as it was, playing or
+not.
+
+| ![the list](docs/screenshots/face-alarms.png) | ![the editor](docs/screenshots/face-alarm-editor.png) |
+|---|---|
+| ![sound](docs/screenshots/face-alarm-sound.png) | ![more settings](docs/screenshots/face-alarm-more.png) |
+
+- **The list** shows every alarm: its time (in the clock's 12- or 24-hour format), its label, the days it rings
+  (lit letters, or *Once*), its sound and volume. The next one to ring is outlined and badged **Next**, with when;
+  the subtitle says how long until it. An alarm that is off stays in the list, dimmed and marked *Off*. Each row has
+  its own switch (on and off at once; the next alarm follows straight away) and a delete button that asks first.
+- **Add** (or a tap on an alarm) opens the editor: the time with up and down arrows (hold them to run; am / pm on a
+  12-hour clock), *Every day* · *Weekdays* · *Weekends* · *Once* and the seven days (Mon to Fri plus Sat is
+  "Mon Tue Wed Thu Fri Sat"; none is Once), then three buttons:
+  - **Sound**: a chime, a DAB+ station (presets first, then every station found by a scan), a stream or playlist
+    from the presets or the media folder, or *Last played*; the volume and the fade-in; **Test** rings it as set.
+  - **Label**: an on-screen keyboard and a few ready names.
+  - **More**: snooze length, skip the next one, light wake and how early, skip public holidays (state and regional
+    holidays), and under *Advanced* when it stops ringing and how soon the chime takes over. *Delete this alarm*.
+- **Save** stores it in dawn-core and says so only once core has written it ("Alarm saved · rings Tue 06:30");
+  **Cancel** asks before dropping changes. Nothing is saved twice by a double tap.
+- **Edits are safe from both sides.** The list is dawn-core's own and follows every change made on the web page as it
+  happens. An alarm changed elsewhere while it is open on the clock says so, and Save asks *Use theirs* or *Keep
+  mine* rather than overwriting it; one deleted meanwhile can be saved as new. The web page does the same in
+  reverse (it sends `If-Match`, and asks).
+- **An alarm that rings takes over** (tap = snooze, hold = stop, the knob's push = snooze); afterwards the editor is
+  back as it was, unsaved changes included. Alarm management closes itself after `inputs.alarms_timeout_s` (3 min)
+  untouched.
+- **If dawn-core does not answer**, the list says so and offers *Retry*; nothing can be changed until it answers, the
+  alarms still ring (and the face's own backup alarm still works), and the list catches up when it is back.
+
+With the encoder: turn to move the highlight, push to select. On a value (hour, minute, volume, snooze...) a push
+starts setting it, turning changes it, and a push keeps it and moves on; a hold puts it back as it was. Anywhere
+else a hold is Back. A stream URL is the one thing still typed on the web page (save it as a preset, and it can be
+chosen on the clock).
 
 ### Alarms that always ring
 
@@ -380,6 +423,8 @@ core/        dawn-core: FastAPI + uvicorn, SQLite (SQLModel), one systemd servic
              inputs, display/brightness, DAB (welle-cli client), time sources, weather,
              network/hotspot, AirPlay (shairport metadata), Bluetooth (BlueZ D-Bus)
 web/         Vite + React + TS + Tailwind; two targets: control UI (/) and face (/face)
+             (the face's alarm management uses the same /api/alarms as the control UI; while it is
+             open, core forwards the encoder to the face as `nav` messages on the WebSocket)
 dawn-timed/  DAB+ ensemble time (welle-cli utctime or FIG 0/10 from /fic) → chrony SHM 2
 sim/         GPS/NMEA + fake gpsd, fake welle-cli, lux, inputs, backlight, phones, weather
 deploy/      install.sh, systemd units, udev, chrony, gpsd, PipeWire/WirePlumber,
