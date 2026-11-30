@@ -217,6 +217,8 @@ class PowerService(Service):
             return "something is playing"
         if st.face.menu_open:
             return "the menu is open"
+        if st.face.alarms_open:
+            return "alarms are being edited on the face"
         if st.face.wake_until:
             try:
                 if datetime.fromisoformat(st.face.wake_until) > wall:

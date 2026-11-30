@@ -1,39 +1,11 @@
 import { useEffect, useState as useReactState } from 'react';
 import { useState } from '../../shared/store';
 import { Card, ClockInput, Empty, Row, Sheet, Switch } from '../../shared/components';
-import { api, actions } from '../../shared/api';
+import { api, actions, ApiError, ifMatch } from '../../shared/api';
 import { fmtDayTime } from '../../shared/time';
-import { ringNote } from '../../shared/alarms';
-import type { AlarmSummary, DabService } from '../../shared/types';
-
-const DAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
-const STATES = ['ACT', 'NSW', 'NT', 'QLD', 'SA', 'TAS', 'VIC', 'WA'];
-
-interface AlarmForm {
-  label: string; enabled: boolean; time: string; repeat: string; days: number[]; skip_public_holidays: boolean;
-  holiday_region: string | null; holiday_scope: string | null; source: string; volume: number; ramp_seconds: number;
-  snooze_minutes: number; fallback_after_s: number; max_ring_minutes: number; skip_next: boolean; light_wake: boolean; light_wake_minutes: number;
-}
-
-const EMPTY: AlarmForm = {
-  label: 'Alarm', enabled: true, time: '06:30', repeat: 'weekdays', days: [], skip_public_holidays: false, holiday_region: null, holiday_scope: null,
-  source: 'chime:gentle_bell', volume: 70, ramp_seconds: 60, snooze_minutes: 9, fallback_after_s: 15, max_ring_minutes: 60, skip_next: false, light_wake: false, light_wake_minutes: 10,
-};
-
-function repeatLabel(a: { repeat: string; days: number[] }): string {
-  if (a.repeat === 'custom') return a.days.length ? a.days.map((d) => DAYS[d]).join(' ') : 'Never';
-  return a.repeat[0].toUpperCase() + a.repeat.slice(1);
-}
-
-function sourceLabel(src: string, services: DabService[]): string {
-  const [kind, arg] = [src.split(':')[0], src.slice(src.indexOf(':') + 1)];
-  if (kind === 'dab') return services.find((s) => s.sid === arg)?.label ?? `DAB ${arg.toUpperCase()}`;
-  if (kind === 'chime') return `Chime · ${arg.replace('_', ' ')}`;
-  if (kind === 'url') return `Stream · ${arg.replace(/^https?:\/\//, '')}`;
-  if (kind === 'playlist') return `Playlist · ${arg}`;
-  if (src === 'last-played') return 'Last played';
-  return src;
-}
+import { DAYS, EMPTY_ALARM as EMPTY, STATES, repeatLabel, ringNote, sourceLabel } from '../../shared/alarms';
+import type { AlarmForm } from '../../shared/alarms';
+import type { AlarmSummary } from '../../shared/types';
 
 export function Alarms() {
   const s = useState();
@@ -48,9 +20,21 @@ export function Alarms() {
   };
   const save = async () => {
     if (!editing) return;
-    const { id, ...body } = editing as AlarmForm & { id?: number; next_at?: string; last_fired_occurrence?: string };
+    const { id, version, ...body } = editing as AlarmForm & { id?: number; version?: string; next_at?: string; last_fired_occurrence?: string };
     delete (body as Record<string, unknown>).next_at; delete (body as Record<string, unknown>).last_fired_occurrence;
-    if (id) await api.put(`/api/alarms/${id}`, body); else await api.post('/api/alarms', body);
+    try {
+      // If-Match: a change made meanwhile on the clock (or another phone) is not overwritten unseen
+      if (id) await api.put(`/api/alarms/${id}`, body, ifMatch(version)); else await api.post('/api/alarms', body);
+    } catch (e) {
+      if (!(e instanceof ApiError) || e.status !== 412 || !id) throw e;
+      const current = (e.detail as { alarm?: AlarmForm & { id: number; version: string } } | undefined)?.alarm;
+      if (!current) throw e;
+      if (!confirm('This alarm was changed somewhere else (on the clock, or another phone) while you were editing it.\n\nOK: save your version over it.\nCancel: show the new version.')) {
+        setEditing(current);
+        return;
+      }
+      await api.put(`/api/alarms/${id}`, body, ifMatch(current.version));
+    }
     setEditing(null);
   };
   const set = <K extends keyof AlarmForm>(k: K, v: AlarmForm[K]) => setEditing((e) => (e ? { ...e, [k]: v } : e));

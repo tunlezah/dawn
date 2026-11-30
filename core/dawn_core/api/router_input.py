@@ -62,6 +62,24 @@ async def face_setup(body: SetupBody, ctx: DawnContext = Depends(get_ctx)) -> di
     return {"ok": ok, "face": ctx.store.state.face.mode}
 
 
+class AlarmsBody(BaseModel):
+    open: bool = True
+
+
+@router.post("/face/alarms")
+async def face_alarms(body: AlarmsBody, ctx: DawnContext = Depends(get_ctx)) -> dict[str, Any]:
+    """The menu's Alarms tile (open) and alarm management's Back (closed): while it is open the encoder moves through
+    it. Refused (ok false) over a ringing alarm."""
+    ok = ctx.svc(FaceService).open_alarms(body.open)
+    return {"ok": ok, "open": ctx.store.state.face.alarms_open}
+
+
+@router.post("/face/alarms/activity")
+async def face_alarms_activity(ctx: DawnContext = Depends(get_ctx)) -> dict[str, Any]:
+    """A finger on alarm management: hold its auto-close timer (inputs.alarms_timeout_s)."""
+    return {"ok": True, "open": ctx.svc(FaceService).alarms_activity()}
+
+
 @router.post("/face/menu/activity")
 async def face_menu_activity(ctx: DawnContext = Depends(get_ctx)) -> dict[str, Any]:
     """A finger is on the open menu (slider drag, tile press): hold the auto-close timer."""

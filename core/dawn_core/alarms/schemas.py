@@ -53,6 +53,10 @@ class AlarmOut(AlarmIn):
     next_at: str | None = None
     last_fired_occurrence: str | None = None
     problem: str | None = None  # why the engine cannot evaluate this row (it will not ring until edited)
+    # a fingerprint of the alarm's settings (everything in AlarmIn): a client that read this version sends it back as
+    # If-Match on PUT or DELETE, and a change made meanwhile by someone else (the web page, the face, the engine
+    # switching a one-off alarm off) is refused with 412 instead of being overwritten unseen
+    version: str = ""
 
 
 class TestRingIn(BaseModel):

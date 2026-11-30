@@ -304,8 +304,9 @@ class DisplayService(Service):
             forced = sl.wake_percent if (dim or st.display.sleep) else b.standby_wake_percent
         elif sleeping:
             forced = 0 if dark else floor
-        elif st.face.wake_until and datetime.fromisoformat(st.face.wake_until) > now and st.face.mode == "standby":
-            # a tap at night (or out of sleep mode) must not be a torch in the face
+        elif st.face.mode == "standby" and (st.face.alarms_open or (st.face.wake_until and datetime.fromisoformat(st.face.wake_until) > now)):
+            # a tap at night (or out of sleep mode) must not be a torch in the face; alarm management stays as readable
+            # as a tap leaves the clock for as long as it is open
             forced = sl.wake_percent if (dim or st.display.sleep) else b.standby_wake_percent
         # cool mode's optional backlight cap; never on a ring or a light wake
         from ..power.service import cool_plan
@@ -400,7 +401,7 @@ class DisplayService(Service):
         self.sleep.manual(on)
         if on:
             f = self.ctx.store.state.face
-            f.wake_until, f.menu_open, f.menu_page = None, False, None
+            f.wake_until, f.menu_open, f.menu_page, f.alarms_open = None, False, None, False
         self._update_sleep(self.ctx.store.now())
         self.ctx.store.touch()
 

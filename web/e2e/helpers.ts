@@ -34,8 +34,31 @@ export async function reset() {
   await fetch(BASE + '/api/timers/nap', { method: 'DELETE', headers: { 'x-dawn-client': '1' } });
   await fetch(BASE + '/api/timers/sleep', { method: 'DELETE', headers: { 'x-dawn-client': '1' } });
   await post('/api/face/menu', { open: false });
+  await post('/api/face/alarms', { open: false });
   await post('/api/face/demo', { mode: null });
   const s = await state();
   if (s.display.sleep) await post('/api/display/sleep', { on: false });
   if (s.display.sleep_enabled || s.display.sleep_jump_s !== 120 || s.display.sleep_screen_off) await config({ display: { sleep: SLEEP_DEFAULTS } });
+}
+
+// alarms, for the tests that need a known set: put aside, and put back afterwards (with new ids)
+const ALARM_OUT = ['id', 'next_at', 'last_fired_occurrence', 'problem', 'version'];
+export async function alarms(): Promise<any[]> {
+  return (await fetch(BASE + '/api/alarms')).json();
+}
+export async function setAside(): Promise<any[]> {
+  const all = await alarms();
+  for (const a of all) await fetch(`${BASE}/api/alarms/${a.id}`, { method: 'DELETE', headers: { 'x-dawn-client': '1' } });
+  return all;
+}
+export async function putBack(saved: any[]) {
+  for (const a of await alarms()) await fetch(`${BASE}/api/alarms/${a.id}`, { method: 'DELETE', headers: { 'x-dawn-client': '1' } });
+  for (const a of saved) await post('/api/alarms', Object.fromEntries(Object.entries(a).filter(([k]) => !ALARM_OUT.includes(k))));
+}
+export async function addAlarm(body: Record<string, unknown>): Promise<any> {
+  return (await post('/api/alarms', { label: 'E2E', time: '06:30', repeat: 'weekdays', source: 'chime:gentle_bell', volume: 50, ramp_seconds: 0, ...body })).json();
+}
+/** HH:MM `minutes` from now on Sydney's clock (the simulator's zone). */
+export function hhmmIn(minutes: number): string {
+  return new Intl.DateTimeFormat('en-GB', { timeZone: 'Australia/Sydney', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(new Date(Date.now() + minutes * 60_000));
 }

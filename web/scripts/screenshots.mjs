@@ -93,6 +93,28 @@ await face('presets');
 await post(`${base}/api/face/menu`, { open: false });
 await post(`${base}/api/audio/standby`);
 
+// alarm management on the face (the menu's Alarms tile): the list, the editor, its sound page; a demo set if there are none
+const demoAlarms = [];
+if (!(await (await fetch(`${base}/api/alarms`)).json().catch(() => [])).length) {
+  for (const b of [{ label: 'Work', time: '06:30', repeat: 'weekdays', source: 'dab:1002', volume: 60 },
+    { label: 'Weekend', time: '08:15', repeat: 'weekends', source: 'chime:birds', volume: 45 },
+    { label: 'Gym', time: '05:45', repeat: 'custom', days: [1, 3], source: 'chime:rising_synth', enabled: false }]) {
+    demoAlarms.push(await (await json('POST', `${base}/api/alarms`, b))?.json());
+  }
+}
+const editFirst = async (page) => {
+  const rows = page.getByTestId('am-row');
+  const work = rows.filter({ hasText: 'Work' });
+  await ((await work.count()) ? work.first() : rows.first()).getByRole('button', { name: /^Edit/ }).click();
+};
+await post(`${base}/api/face/alarms`, { open: true });
+await face('alarms');
+await face('alarm-editor', editFirst, 900);
+await face('alarm-sound', async (page) => { await editFirst(page); await page.getByRole('button', { name: /Sound/ }).click(); }, 1200);
+await face('alarm-more', async (page) => { await editFirst(page); await page.getByRole('button', { name: /More/ }).click(); }, 900);
+await post(`${base}/api/face/alarms`, { open: false });
+for (const a of demoAlarms) if (a?.id) await del(`${base}/api/alarms/${a.id}`);
+
 await post(`${base}/api/alarms/test`, { source: 'chime:gentle_bell', label: 'Weekday' });
 await sleep(1500);
 await face('ringing');

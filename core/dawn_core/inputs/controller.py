@@ -6,6 +6,8 @@ Big button  short: ringing -> stop; playing -> standby; standby -> wake face 20 
             slightly long press do nothing)
 Encoder     rotate: volume; push while ringing: snooze; push otherwise: next preset
             hold: nap-timer picker on the face; while ringing: snooze, like a push
+            alarm management open on the face (and nothing ringing): rotate moves through it (or changes the
+            value being set), push selects, hold goes back; a ring takes the knob back at once
 Touch       ringing: snooze (whole screen); otherwise: face menu
 Snooze and stop are never on the same control.
 
@@ -36,6 +38,11 @@ class Actions:
     async def next_preset(self) -> None: ...
     async def open_nap_picker(self) -> None: ...
     async def touch(self) -> None: ...
+    async def face_nav(self, action: str, steps: int = 0) -> bool:
+        """Hand an encoder action to alarm management on the face ("turn" with steps, "press", "back"). False when it
+        is not open or no face is there to take it: the knob then does its usual job."""
+        return False
+
     async def shutdown_countdown(self, seconds_left: int | None) -> None: ...
     async def shutdown(self) -> None: ...
 
@@ -62,20 +69,34 @@ class InputController:
         except Exception:  # noqa: BLE001
             log.exception("volume change of %+d steps failed", steps)
 
+    async def turn(self, steps: int) -> None:
+        """Encoder detents: they move through alarm management when it is open on the face, else the volume. While
+        an alarm rings the knob is the volume, whatever was open."""
+        try:
+            if not await self.a.is_ringing() and await self.a.face_nav("turn", steps):
+                return
+            await self.a.volume_step(steps)
+        except Exception:  # noqa: BLE001
+            log.exception("encoder turn of %+d steps failed", steps)
+
+    async def _nav(self, action: str) -> bool:
+        """Push or hold for alarm management, never while ringing (snooze comes first)."""
+        return not await self.a.is_ringing() and await self.a.face_nav(action)
+
     async def _handle(self, event: str) -> None:
         if event == "encoder_cw":
-            await self.a.volume_step(+1)
+            await self.turn(+1)
         elif event == "encoder_ccw":
-            await self.a.volume_step(-1)
+            await self.turn(-1)
         elif event == "encoder_push":
             if await self.a.is_ringing():
                 await self.a.snooze()
-            else:
+            elif not await self._nav("press"):
                 await self.a.next_preset()
         elif event == "encoder_long":
             if await self.a.is_ringing():
                 await self.a.snooze()
-            else:
+            elif not await self._nav("back"):
                 await self.a.open_nap_picker()
         elif event == "button_down":
             self._held_fired = False

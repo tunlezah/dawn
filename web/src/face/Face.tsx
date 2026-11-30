@@ -13,6 +13,7 @@ import { Ambient } from './components/Ambient';
 import { VolumeOverlay } from './overlays/VolumeOverlay';
 import { Menu } from './overlays/Menu';
 import { ShutdownOverlay } from './overlays/ShutdownOverlay';
+import { AlarmManager } from './alarms/AlarmManager';
 import { useNow } from '../shared/time';
 import { orbitAt, secondsOfDay } from './burnin';
 import { useBackup } from './backup';
@@ -48,11 +49,19 @@ export function Face() {
     return () => clearInterval(id);
   }, [s.face.mode, after, s.face.menu_open]);
 
+  // Alarm management (the menu's Alarms tile): shown as soon as Back is tapped as closed, without waiting for core,
+  // so the clock comes back even when core does not answer; core is told again once it does.
+  const [alarmsClosing, setAlarmsClosing] = useReactState(false);
+  useEffect(() => { if (!s.face.alarms_open) setAlarmsClosing(false); }, [s.face.alarms_open]);
+  useEffect(() => { if (connected && alarmsClosing && s.face.alarms_open) actions.faceAlarms(false).catch(() => {}); }, [connected, alarmsClosing, s.face.alarms_open]);
+  const closeAlarms = () => { setAlarmsClosing(true); actions.faceAlarms(false).catch(() => {}); };
+  const alarms = s.face.alarms_open && !alarmsClosing;
+
   // Whole-screen touch: ringing handles its own tap/hold, leave ambient, close the open sheet,
   // otherwise tell core (it opens the menu / wakes the face).
   const onPointerDown = () => {
     lastTouch.current = Date.now();
-    if (s.face.mode === 'ringing' || backup.local) return;
+    if (s.face.mode === 'ringing' || backup.local || alarms) return;
     if (ambient) setAmbient(false);
     else if (s.face.mode === 'message' || s.face.mode === 'lightwake') actions.dismissMessage().catch(() => {});
     else if (s.face.menu_open) actions.faceMenu(false).catch(() => {});
@@ -76,7 +85,9 @@ export function Face() {
     <div className={`face-root ${s.display.layout === 'round' ? 'round' : ''}`} onPointerDown={onPointerDown} data-beep={backup.beeping ? '1' : undefined}>
       <div className="face-canvas" style={{ ['--ox' as string]: `${orbit.x}px`, ['--oy' as string]: `${orbit.y}px` }}>
         {screen}
-        {s.face.menu_open && s.face.mode !== 'ringing' && !backup.local && <Menu />}
+        {s.face.menu_open && s.face.mode !== 'ringing' && !backup.local && !alarms && <Menu />}
+        {/* kept mounted under a ring (hidden), so an edit interrupted by an alarm or a test ring is still there after it */}
+        {alarms && <AlarmManager hidden={s.face.mode === 'ringing' || !!backup.local} onClose={closeAlarms} />}
         <VolumeOverlay />
         {s.face.shutdown_countdown !== null && <ShutdownOverlay seconds={s.face.shutdown_countdown} />}
         {!connected && <div className="absolute top-[2vmin] right-[3vmin] face-dots z-40"><span className="dot dot-err" />offline</div>}

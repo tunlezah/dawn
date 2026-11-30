@@ -9,6 +9,8 @@ export interface FaceMessage { title: string; body: string; level: 'info' | 'war
 export interface SetupInfo { ssid: string; password: string | null; url: string; qr_payload: string }
 export interface FaceState {
   mode: FaceMode; message: FaceMessage | null; hint: string | null; menu_open: boolean; menu_page: string | null;
+  /** alarm management is open on the face: the encoder moves through it (unless an alarm rings) */
+  alarms_open: boolean;
   wake_until: string | null; peek_until: string | null; shutdown_countdown: number | null; setup: SetupInfo | null; setup_open: boolean;
 }
 export interface DisplayState {
@@ -38,6 +40,8 @@ export interface AlarmSummary {
   skip_next: boolean; skip_public_holidays: boolean; next_at: string | null; light_wake: boolean;
   /** the engine cannot evaluate this row (a damaged row): it will not ring until it is edited */
   problem: string | null;
+  /** fingerprint of its settings: sent back as If-Match, it turns a stale overwrite into a 412 */
+  version: string;
 }
 export interface NextAlarm { id: number; label: string; at: string; in_seconds: number; light_wake_at: string | null }
 export interface RingingInfo {
@@ -119,7 +123,7 @@ export interface UIState {
 
 export const EMPTY_STATE: UIState = {
   version: 0, now: '', tz: 'Australia/Sydney',
-  face: { mode: 'standby', message: null, hint: null, menu_open: false, menu_page: null, wake_until: null, peek_until: null, shutdown_countdown: null, setup: null, setup_open: false },
+  face: { mode: 'standby', message: null, hint: null, menu_open: false, menu_page: null, alarms_open: false, wake_until: null, peek_until: null, shutdown_countdown: null, setup: null, setup_open: false },
   display: { brightness: 60, target: 60, mode: 'auto', manual_until: null, night: false, palette: 'dark', lux: null, sensor: null, sensor_found: false, layout: 'rect', low_cpu: false, overlay_dim: 0, backlight_driver: 'none', sunrise: null, sunset: null, schedule_night: false, sun_elevation: null, sensor_note: null, show_seconds: false, ambient_after_s: 20, scene: true,
     sleep: false, sleep_reason: null, sleep_enabled: true, sleep_next_start: null, sleep_next_end: null, sleep_screen_off: false, sleep_jump_s: 120, sleep_level: 72, room: null,
     orbit: true, strip_autohide_s: 120, scene_daily: true, cool: false },

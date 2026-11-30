@@ -402,6 +402,51 @@ each section. Every entry says what was decided and why, so it can be revisited.
 - **Docs screenshots are taken at 100 % brightness.** The sim's HDMI overlay
   dimmer is part of the product, but a greyed render misrepresents the design.
 
+## Alarm management on the face
+
+- **One alarm system, two windows on it.** The face's alarm management (`web/src/face/alarms/`) uses the
+  same endpoints as the control UI (`/api/alarms`, `/{id}`, `/{id}/enabled`, `/test`); no new storage,
+  scheduling or rules. The list is core's own published state (`alarms.items`, `alarms.next`), so it is
+  never a copy that can drift: a change on the web page shows on the clock in the same WebSocket push,
+  and after a reconnect the full state replaces whatever the face had. When an alarm next rings is
+  always core's `next_at`, never worked out in JavaScript (holidays, leave and skips live in core).
+- **Optimistic concurrency by content, not a counter.** Each alarm carries `version`, a hash of its
+  settings (the AlarmIn fields as stored). PUT and DELETE honour `If-Match`: a stale edit gets 412 with
+  the alarm as it is now, and the check and the write are one synchronous step on the event loop. A
+  hash needs no schema migration, counts every change whoever made it (the web page, the face, the
+  engine switching a one-off alarm off or using up a skip), ignores the engine's bookkeeping
+  (`last_fired_occurrence`), and also catches SQLite handing a deleted alarm's id to a new one. Without
+  `If-Match` the last write wins as before, so other clients keep working; the control UI now sends it
+  too and asks before overwriting. On/off is a single-field POST and needs no precondition: it cannot
+  overwrite anything else.
+- **The face asks; it never silently merges.** A conflict shows what changed ("switched off", "time now
+  06:15") and offers *Use theirs* or *Keep mine* (a save against the version it now knows). An alarm
+  deleted elsewhere can be saved as new. "Saved" is only said after core's answer; with the database in
+  its in-memory fallback the face says the alarm will be forgotten on a restart instead.
+- **Alarm management is face state in core (`face.alarms_open`), not only a React screen**, because the
+  encoder is read by core: core has to know where the knob's turns belong. It is opened from the menu
+  (which it closes), closed by Back or after `inputs.alarms_timeout_s` untouched, keeps sleep mode, heat
+  protection and cool mode away while open, and lights the screen as a tap does. The face's mode
+  underneath never changes, so closing it restores whatever was there.
+- **The encoder is forwarded, not interpreted, by core.** While it is open and nothing rings, the
+  controller sends `{"type": "nav", "action": "turn" | "press" | "back"}` to the face pages over the
+  WebSocket; the face moves a highlight through controls marked `data-nav`, and a value marked
+  `data-nav-adjust` is set by turning (push to start, push to keep and move on, hold to put it back).
+  Ringing is checked first, every time: a ring takes the knob back (push and hold snooze, rotate is the
+  volume) and the big button still stops. With no face connected (the kiosk restarting) the knob keeps
+  its own jobs instead of turning into nothing. While navigating, GPIO turns are handled in the input
+  pump in order with pushes, instead of being summed for the volume worker, so a push never selects
+  what was highlighted before the turn that came first.
+- **A ring hides alarm management but does not close it.** The manager stays mounted (hidden) under the
+  ring and its timeout is held, so an edit interrupted by an alarm, or by the Sound page's Test, is still
+  there afterwards. It cannot be opened over a ring (touch is snooze then anyway).
+- **Touch first, and nothing a finger needs under 12vmin** (about 7 mm on the 4.3" panel). The editor
+  answers "when" on its first page (time with hold-to-run arrows, day shortcuts, seven days) and puts
+  "what" behind three summary buttons (Sound, Label, More, with *Advanced* folded inside More). Values
+  step along lists (snooze 1–10 then 12, 15, 20...); a value saved elsewhere that is not on a list is
+  kept as it is until it is changed. The kiosk has no on-screen keyboard, so the label page has one.
+  A new stream URL is the one thing left to the web page: presets and playlists are offered instead.
+
 ## Display and brightness
 
 - **The brightness maths is pure** (`display/curve.py`): piecewise-linear
