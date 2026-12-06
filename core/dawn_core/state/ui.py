@@ -307,6 +307,20 @@ class TimeSource(BaseModel):
 GpsPresence = Literal["present", "missing", "absent", "off"]
 
 
+class GpsLedInfo(BaseModel):
+    """The receiver's LED: its time pulse (UBX-CFG-TP5), switched by time_sources.gps.timepulse_led (timesync/timepulse.py)."""
+
+    setting: Literal["off", "on", "leave"] = "off"
+    # applied: the receiver has the setting (read back) · nak: it refused it (ACK-NAK, both version bytes) · unsupported:
+    # not a u-blox that answers CFG-TP5 · absent: no receiver · failed: no answer, gpsd read-only... (retried) ·
+    # no_original: "on" with no saved original · pending: waiting for gpsd to set the receiver up · leave · off: GPS off
+    result: Literal["pending", "applied", "nak", "unsupported", "absent", "failed", "no_original", "leave", "off"] = "pending"
+    detail: str = ""
+    led: Literal["dark", "blinking", "unknown"] = "unknown"  # as the receiver's setting has it ("blinking" once it has a fix)
+    receiver: str | None = None  # "u-blox 7", "u-blox 8"
+    at: str | None = None
+
+
 class GpsInfo(BaseModel):
     # present: a receiver is fitted and seen; missing: one was seen within time_sources.gps.forget_after_days and is
     # gone now (a warning); absent: none fitted (or forgotten), which is fine: GPS is optional; off: disabled
@@ -323,6 +337,7 @@ class GpsInfo(BaseModel):
     source: str = "none"  # gpsd | serial | none
     hdop: float | None = None
     snr_avg: float | None = None  # mean C/N0 (dBHz) of the satellites in use
+    led: GpsLedInfo = GpsLedInfo()
 
 
 class TimeSourcesState(BaseModel):

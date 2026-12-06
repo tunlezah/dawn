@@ -381,6 +381,8 @@ time_sources:
     required: false
     # A receiver seen within this many days and now gone is 'missing' (a warning); after that it is 'not fitted'.
     forget_after_days: 14
+    # The u-blox USB receiver's LED, which blinks every second once it has a fix. It shows the receiver's time pulse, which Dawn does not use (time comes from NMEA). off: switch the time pulse off whenever the receiver appears; on: put back the receiver's own setting; leave: never send the receiver anything.
+    timepulse_led: 'off'
 
 weather:
   enabled: true

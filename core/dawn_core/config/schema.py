@@ -432,6 +432,22 @@ class GpsConfig(StrictModel):
         14, ge=1, le=3650,
         description="A receiver seen within this many days and now gone is 'missing' (a warning); after that it is 'not fitted'.",
     )
+    timepulse_led: Literal["off", "on", "leave"] = Field(
+        "off",
+        description="The u-blox USB receiver's LED, which blinks every second once it has a fix. It shows the receiver's time pulse, which "
+        "Dawn does not use (time comes from NMEA). off: switch the time pulse off whenever the receiver appears; on: put back the "
+        "receiver's own setting; leave: never send the receiver anything.",
+    )
+
+    @field_validator("timepulse_led", mode="before")
+    @classmethod
+    def _yaml_on_off(cls, v: object) -> object:
+        # YAML 1.1 (PyYAML) reads a bare off / on as false / true
+        if v is False:
+            return "off"
+        if v is True:
+            return "on"
+        return v
 
 
 class TimeSourcesConfig(StrictModel):

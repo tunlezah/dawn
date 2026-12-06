@@ -8,6 +8,9 @@ export async function post(path: string, body: unknown = {}, base = BASE) {
 export async function hub(body: Record<string, unknown>) {
   await fetch(HUB + '/set', { method: 'POST', headers: { 'content-type': 'application/json', 'x-dawn-client': '1' }, body: JSON.stringify(body) });
 }
+export async function hubState(): Promise<any> {
+  return (await fetch(HUB + '/state')).json();
+}
 export async function state(): Promise<any> {
   return (await fetch(BASE + '/api/state')).json();
 }
@@ -28,7 +31,7 @@ export async function config(patch: Record<string, unknown>) {
 export const SLEEP_DEFAULTS = { enabled: false, jump_every_s: 120, screen_off: false };
 export async function reset() {
   await hub({ lux: 150, gps_fix: true, dab_sync: true, sdr_present: true, network_online: true, audio_flowing: true,
-    gps_present: true, dab_snr: 14.5, gps_signal: 38.0, wifi_dbm: -58.0, units_down: [], wifi_configured: true, hotspot_client: false, dab_zombie: false });
+    gps_present: true, gps_model: 'u-blox 7', gps_tp5_nak: false, gpsd_readonly: false, dab_snr: 14.5, gps_signal: 38.0, wifi_dbm: -58.0, units_down: [], wifi_configured: true, hotspot_client: false, dab_zombie: false });
   await post('/api/alarms/stop');
   await post('/api/audio/standby');
   await fetch(BASE + '/api/timers/nap', { method: 'DELETE', headers: { 'x-dawn-client': '1' } });

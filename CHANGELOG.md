@@ -5,6 +5,32 @@ All notable changes to Dawn are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-06
+
+### Added
+- **The GPS dongle's LED is dark.** The u-blox 7 / 8 USB receivers (VK-162, VK-172) blink their LED once a second
+  once they have a fix: it is the receiver's time pulse, which Dawn does not use. New option
+  `time_sources.gps.timepulse_led`: `off` (the default) switches the time pulse off with UBX-CFG-TP5 whenever the
+  receiver appears (at startup, after a replug, a USB reset or a gpsd restart, and on a config change, without a
+  restart); `on` puts back the receiver's own setting, saved under `/var/lib/dawn/gps-timepulse.json` before Dawn
+  first changed it (with nothing saved, unplugging the dongle restores its default); `leave` sends the receiver
+  nothing. It goes through gpsd (`?DEVICE` hexdata) or the serial port Dawn already has open, waits for gpsd to
+  finish its own set-up, picks the version byte from the receiver's answer (0x00 u-blox 7, 0x01 u-blox 8, the
+  other once on ACK-NAK), reads the setting back, retries with a backoff and is never fatal. Time sync is
+  untouched: NMEA, the message set, the rate, chrony and SHM 0 stay as they were.
+- *Status → GPS → Receiver LED* and a `gps.led` check under *Diagnostics → GPS* (applied, refused (NAK), not
+  supported, GPS absent, waiting); `time_sources.gps.led` in the state; a `gps_led` event when the result changes.
+- The generation of the receiver (u-blox 7 or 8, from the USB id, gpsd's MON-VER subtype or a MON-VER poll) is logged.
+- A small UBX helper in core (`timesync/ubx.py`: framing, Fletcher checksum, a NMEA/UBX stream splitter, CFG-TP5,
+  MON-VER), with no new dependency.
+- Simulator: the fake gpsd takes `?DEVICE` hexdata like gpsd 3.25 and passes the receiver's UBX answers to
+  `"raw":1` watchers; a u-blox 7 / 8 receiver model answers CFG-TP5 and MON-VER and powers up from its factory
+  setting on every replug; the hub shows the *GPS LED* and has *GPS receiver* (u-blox 7 / 8), *GPS refuses CFG-TP5 (NAK)* and
+  *gpsd read-only (-b)* controls.
+
+### Changed
+- A change to `time_sources.gps.timepulse_led` alone no longer restarts the GPS client.
+
 ## [0.5.0] - 2026-11-30
 
 ### Added

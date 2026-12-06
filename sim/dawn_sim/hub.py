@@ -13,6 +13,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, Response
 
 from .simstate import STATE
+from .ublox import MODELS
 
 ROOT = Path(__file__).resolve().parents[2]
 NTP_SHM_KEY = 0x4E545030
@@ -82,7 +83,11 @@ button.alt{background:#444}.row{display:flex;flex-wrap:wrap;gap:4px}pre{backgrou
 <button class=alt onclick="tog('gps_present')">GPS plugged: <span id=gps_present></span></button>
 <button class=alt onclick="tog('wifi_configured')">Wi-Fi saved: <span id=wifi_configured></span></button>
 <button class=alt onclick="tog('hotspot_client')">Phone on hotspot: <span id=hotspot_client></span></button>
+<button class=alt onclick="tog('gps_tp5_nak')">GPS refuses CFG-TP5 (NAK): <span id=gps_tp5_nak></span></button>
+<button class=alt onclick="tog('gpsd_readonly')">gpsd read-only (-b): <span id=gpsd_readonly></span></button>
 </div>
+<div>GPS LED: <b id=gps_led></b> <span id=gps_tp5></span></div>
+<label>GPS receiver (changing it is a replug): <select id=gps_model onchange="set({gps_model:this.value})"><option>u-blox 7</option><option>u-blox 8</option></select></label>
 <label>DAB SNR <span id=snrv></span> dB: <input id=snr type=range min=0 max=25 step=0.5 oninput="set({dab_snr:+this.value})"></label>
 <label>GPS signal (strongest) <span id=gpsv></span> dBHz: <input id=gpss type=range min=0 max=50 step=1 oninput="set({gps_signal:+this.value})"></label>
 <label>Wi-Fi <span id=wifiv></span> dBm: <input id=wifi type=range min=-95 max=-35 step=1 oninput="set({wifi_dbm:+this.value})"></label>
@@ -100,10 +105,12 @@ let S={};async function tog(k){await set({[k]:!S[k]})}
 async function refresh(){S=await (await fetch('/state')).json();
 document.getElementById('luxv').textContent=S.lux+' lx';document.getElementById('lux').value=log2(S.lux);
 document.getElementById('bl').textContent=S.backlight+' %';
-for(const k of ['gps_fix','dab_sync','sdr_present','network_online','audio_flowing','gps_present','wifi_configured','hotspot_client','dab_zombie']){const e=document.getElementById(k);e.textContent=S[k]?'on':'off';e.className=S[k]?'on':'off'}
+for(const k of ['gps_fix','dab_sync','sdr_present','network_online','audio_flowing','gps_present','wifi_configured','hotspot_client','dab_zombie','gps_tp5_nak','gpsd_readonly']){const e=document.getElementById(k);e.textContent=S[k]?'on':'off';e.className=S[k]?'on':'off'}
 for(const [i,v,k] of [['snr','snrv','dab_snr'],['gpss','gpsv','gps_signal'],['wifi','wifiv','wifi_dbm']]){document.getElementById(v).textContent=S[k];if(document.activeElement.id!==i)document.getElementById(i).value=S[k]}
 if(document.activeElement.id!=='down')document.getElementById('down').value=(S.units_down||[]).join(',');
 document.getElementById('chrony').value=S.chrony_active;
+document.getElementById('gps_led').textContent=S.gps_led;document.getElementById('gps_tp5').textContent=` (${S.gps_tp5.model}: time pulse ${S.gps_tp5.active?'active':'off'}, ${S.gps_tp5.sets} set, ${S.gps_tp5.naks} refused)`;
+if(document.activeElement.id!=='gps_model')document.getElementById('gps_model').value=S.gps_model;
 document.getElementById('log').textContent=(await (await fetch('/log')).json()).join('\\n')}
 refresh();setInterval(refresh,1500);
 </script></body></html>"""
@@ -127,7 +134,7 @@ def create_app() -> FastAPI:
     @app.post("/set")
     async def set_state(patch: dict[str, Any]) -> dict[str, Any]:
         for k, v in patch.items():
-            if hasattr(STATE, k) and k not in ("input_queue", "log"):
+            if hasattr(STATE, k) and k not in ("input_queue", "airplay_queue", "log", "receiver"):
                 setattr(STATE, k, v)
                 STATE.note(f"set {k}={v}")
         return STATE.as_dict()
@@ -261,7 +268,8 @@ def create_app() -> FastAPI:
         if STATE.sdr_present:
             out.append({"vid": "0bda", "pid": "2838", "product": "Blog V4", "manufacturer": "RTLSDRBlog", "path": "1-1.3", "power": "500mA"})
         if STATE.gps_present:
-            out.append({"vid": "1546", "pid": "01a7", "product": "u-blox 7 - GPS/GNSS Receiver", "manufacturer": "u-blox AG", "path": "1-1.4", "power": "100mA"})
+            m = MODELS.get(STATE.gps_model, MODELS["u-blox 7"])
+            out.append({"vid": "1546", "pid": m.pid, "product": m.product, "manufacturer": "u-blox AG", "path": "1-1.4", "power": "100mA"})
         return out
 
     @app.get("/chrony/tracking")

@@ -46,7 +46,27 @@ async def collect(ctx: DawnContext, host: Host) -> dict[str, Any]:
         "unit": unit, "last_msg_age_s": round(time.time() - d["last_msg_at"], 1) if d.get("last_msg_at") else None,
         "toff_age_s": round(time.time() - d["toff_at"], 1) if d.get("toff_at") else None,
         "location_source": ctx.position()[2], "prefer_gps": loc.prefer_gps, "configured_distance_km": distance,
+        "led": gi.led.model_dump(),
     }
+
+
+LED_STATUS = {"applied": "ok", "nak": "warn", "failed": "warn", "unsupported": "info", "no_original": "info", "pending": "info", "leave": "info"}
+LED_HINT = {
+    "nak": "The receiver refused the change, so its LED still blinks. Time sync is not affected. Black tape over the LED works on any dongle.",
+    "failed": "Dawn tries again by itself. Time sync is not affected either way.",
+    "unsupported": "Black tape or a dab of paint over the LED works on any dongle.",
+    "no_original": "Unplug the dongle and plug it back in to get its own blinking LED back.",
+}
+
+
+def led_check(led: dict[str, Any] | None) -> Check | None:
+    """The receiver's LED (time_sources.gps.timepulse_led): a side issue, never part of the time chain."""
+    if not led or led.get("result") not in LED_STATUS:
+        return None  # absent / GPS off: the receiver check already says so
+    detail = led.get("detail") or ""
+    if led.get("receiver") and led["receiver"] not in detail:
+        detail += f" Receiver: {led['receiver']}."
+    return Check("gps.led", "gps", "Receiver LED", LED_STATUS[led["result"]], detail.strip(), LED_HINT.get(led["result"]), [])  # type: ignore[arg-type]
 
 
 def checks(f: dict[str, Any]) -> list[Check]:
@@ -101,6 +121,9 @@ def checks(f: dict[str, Any]) -> list[Check]:
         else:
             add("serial", "Serial reader", "fail", f"Cannot open {d.get('device')}: {d.get('connect_error') or 'not connected'}.",
                 "The dawn user needs the dialout group; check the device path in time_sources.gps.serial_device.")
+    led = led_check(f.get("led"))
+    if led is not None:
+        c.append(led)
     age = f["last_msg_age_s"]
     talking = age is not None and age < 5
     if d["connected"] or d["source"] == "serial":

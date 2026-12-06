@@ -22,6 +22,7 @@ from ..tasks import spawn
 from .chrony import active_kind, parse_sources, parse_tracking, to_time_sources
 from .gps import GpsdClient, GpsFix, SerialNmeaClient
 from .presence import PresenceInputs, gps_presence
+from .timepulse import TimepulseLed
 
 log = logging.getLogger("dawn.timesync")
 
@@ -49,11 +50,14 @@ class TimeSourceService(Service):
         self._host = None
         self.chronyc_timeouts = 0  # polls in a row where chronyc did not answer in time (a hung chronyd)
         self._timed_out = False
+        self.led = TimepulseLed(ctx, self)  # the receiver's LED (time_sources.gps.timepulse_led)
 
     async def start(self) -> None:
         await self._start_gps()
         with suppress(Exception):
             await self.check_presence()
+        if self.led._task is None or self.led._task.done():
+            self.led.start()  # its own task: never holds up startup, the alarms or the face
         self._task = spawn(self._loop(), name="chrony-poll")
         self.ctx.liveness.register("chrony-poll", max_age_s=4 * self.ctx.config.time_sources.chrony_poll_s + 120, restart=self.restart_loop)
         self.ctx.liveness.task("chrony-poll", self._task)
@@ -67,15 +71,19 @@ class TimeSourceService(Service):
     async def stop(self) -> None:
         if self._task:
             self._task.cancel()
+        await self.led.stop()
         if self.gps:
             await self.gps.stop()
         await self._hub.aclose()
 
     async def on_config(self, old: DawnConfig, new: DawnConfig) -> None:
-        if old.time_sources.gps != new.time_sources.gps:
+        og, ng = old.time_sources.gps, new.time_sources.gps
+        if og.model_dump(exclude={"timepulse_led"}) != ng.model_dump(exclude={"timepulse_led"}):
             if self.gps:
                 await self.gps.stop()
             await self._start_gps()
+        if og != ng:
+            self.led.kick()  # a new setting (or a new client) is applied at once; the LED alone needs no new client
 
     # ---- GPS -------------------------------------------------------------
     async def _start_gps(self) -> None:
@@ -94,7 +102,9 @@ class TimeSourceService(Service):
             client.on_device = self._device_changed  # a receiver plugged in or pulled out: look again at once
             self.gps = client
         else:
-            self.gps = SerialNmeaClient(g.serial_device, g.serial_baud, self._on_fix)
+            serial = SerialNmeaClient(g.serial_device, g.serial_baud, self._on_fix)
+            serial.on_device = self._device_changed  # the port (re)opened: the receiver is back
+            self.gps = serial
         await self.gps.start()
         log.info("gps source: %s", source)
 
@@ -117,6 +127,7 @@ class TimeSourceService(Service):
     def _device_changed(self) -> None:
         if self._presence_task is None or self._presence_task.done():
             self._presence_task = spawn(self.check_presence(), name="gps-presence")
+        self.led.kick()
 
     def _host_for_presence(self):  # noqa: ANN202
         if self._host is None:
@@ -201,6 +212,7 @@ class TimeSourceService(Service):
             available=bool(self.gps and getattr(self.gps, "connected", False)), fix=fix.mode if fix.has_fix else (1 if fix.mode else 0),
             lat=fix.lat if fix.has_fix else None, lon=fix.lon if fix.has_fix else None, sats_used=fix.sats_used, sats_seen=fix.sats_seen,
             time=fix.time, device=fix.device, source=self.gps.kind if self.gps else "none", hdop=fix.hdop, snr_avg=fix.snr_summary()[0],
+            led=st.gps.led,
         )
         self.ctx.store.touch()
 
