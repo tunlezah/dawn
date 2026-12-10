@@ -5,6 +5,109 @@ All notable changes to Dawn are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-10
+
+A security release, after a review of Dawn at 0.5.0 (the findings are numbered DAWN-01 to DAWN-22). Nothing here needs
+a change to `config.yaml`; what behaves differently is listed under *Changed*, and what the release does not cover
+under *Known limits* and *Not in this release*.
+
+### Security
+- **No file outside the web UI is served** (DAWN-02). The fallback route that serves `index.html` for the app's own
+  addresses joined the request path to the web root as it came: `GET //etc/passwd`, or `/..%2f..%2f...`, returned any
+  file the `dawn` user can read, the database and the configuration (with the PIN) included. The path is now resolved
+  and must lie inside the web root.
+- **Names are data** (DAWN-01). `general.name`, `airplay.name` and `bluetooth.name` are 1 to 63 characters without
+  `"`, `\` or control characters. A name used to reach `sed` and `shairport-sync.conf` as written, in a script root
+  runs: a name with a line break and `e` ran a command as root. `dawn-airplay-name` now rewrites the line without
+  handing the name to `sed`, and `install.sh` passes it as an argument.
+- **Settings that belong to the install can only be changed on the clock** (DAWN-03): programs, their arguments, unit
+  names, directories, the address and port, GPS and kiosk addresses (27 settings, `core/dawn_core/config/policy.py`).
+  Over the network they could be pointed anywhere: `audio.mpv_binary: /tmp/x` ran `/tmp/x` at the next sound.
+  `PATCH /api/config` answers 403 for them, `PUT` and a restored backup keep the clock's values. Decoder arguments
+  (`dab.welle_args`) must be plain words, the DAB channel written for the decoder's unit is a channel name, and
+  `system.update_branch` is a branch name.
+- **The updater reads its branch file as text** (DAWN-04). `dawn-update.service` (root) loaded
+  `/var/lib/dawn/update.env`, a file the `dawn` user writes, as its environment: `BASH_ENV=` or `LD_PRELOAD=` there
+  ran that user's code as root. The unit loads no file; the script reads at most one branch name from the first 512
+  bytes of it.
+- **The setup hotspot has a password of this clock's own** (DAWN-05), made at first use and kept in its database,
+  never in a backup. The published default `dawnsetup` is no longer used (a `config.yaml` that still says so gets the
+  generated one). From the hotspot only Wi-Fi can be set up: a device there may read, sign in and call
+  `/api/wifi/connect`; other changes answer 403. Wrong PINs from the hotspot share one allowance of five a minute.
+- **The WebSocket is for the pages this clock served** (DAWN-06). Browsers apply neither CORS nor the same-origin
+  rule to a WebSocket, so any web page open on a device in the house could read the clock's state. `/ws` now checks
+  `Origin`: it must be the host and port the socket itself is opened to, or be listed in `web.cors_origins`. (Not
+  "any name of the clock": `localhost` and `10.42.0.1` are among those, and in a visitor's browser they are the
+  visitor's own machine.) Clients that are not browsers send no `Origin` and are unaffected. A refused page is logged
+  once. Only the kiosk on the box counts as *the face* for the supervisor; a face page open elsewhere is
+  `face-remote`.
+- **The PIN is never sent back** (DAWN-07, DAWN-11). A PIN that is set reads `********` in `GET /api/config`, the YAML
+  view, the answers to `PATCH` and `PUT`, and in backups; `********` coming in means "as it is", and is not accepted
+  as a PIN itself. The reason a hand edit or a restore was refused no longer quotes the values it refused (the PIN
+  could be among them). A new PIN signs every session out, and going back to an earlier PIN does not bring that PIN's
+  sessions back. A wrong PIN or session cookie that is not ASCII is a wrong one (401), not an error (500).
+- **A mistake in the file does not open the clock.** A section of `config.yaml` that fails validation at start-up
+  runs on its defaults; for `web` that included the PIN, so one slip under `web:` (or a PIN written without quotes,
+  which YAML reads as a number) started the clock with no PIN. The sign-in settings are now kept when the rest of the
+  section is not, an unquoted PIN is read as its digits, and a PIN that cannot be read at all closes the control page
+  until the file is corrected. Restoring a backup, or a `PUT` that does not mention the PIN, never removes it.
+  `config.yaml` keeps the permissions it has when dawn-core rewrites it.
+- **A reverse proxy on the box is not the kiosk** (DAWN-08). The kiosk needs no PIN because it connects from
+  127.0.0.1; so does everything `tailscale serve`, Caddy or nginx on the clock passes on, for anyone. A request from
+  127.0.0.1 that carries a proxy's headers (`X-Forwarded-*`, `Forwarded`, `X-Real-IP`, `Via`, `Tailscale-*`,
+  `CF-Connecting-IP` and the like) now needs the PIN. See *Known limits*.
+- **Streams are network streams, playlists stay in the media directory** (DAWN-13). A `url:` source must be
+  `http`, `https`, `rtsp`, `rtmp(s)` or `mms`: mpv was handed anything, `file:///...` and plain paths included. A
+  playlist name that is absolute or holds `..` finds nothing. An alarm with a refused source rings its backup chime,
+  and Diagnostics says so beforehand (*Next alarm*).
+- **The decoder's own web page is for the clock** (DAWN-09): `dawn-dab.service` allows only loopback traffic
+  (`IPAddressDeny=any`, `IPAddressAllow=localhost`). welle-cli listens on every interface and has no login.
+- **No framing** (DAWN-12): every answer, a 500 included, carries `X-Frame-Options: DENY`,
+  `Content-Security-Policy: frame-ancestors 'none'`, `X-Content-Type-Options: nosniff` and
+  `Referrer-Policy: same-origin`. Origins listed in `web.cors_origins` may frame (`frame-ancestors 'self' <origins>`).
+- The station logo cache names its files after service ids only (DAWN-14); `GET /api/events` returns at most 1000
+  rows (DAWN-21); `sudoers` no longer lists `systemctl is-active *`, which nothing used (DAWN-20).
+
+### Changed
+- *All options* shows the installer-only settings greyed out, with where to change them
+  (`/etc/dawn/config.yaml` on the clock; dawn-core picks the change up by itself). Restoring a backup says which of
+  them it left alone.
+- The hotspot's password is on the clock's face and in its QR code, as before, but is no longer `dawnsetup`. To choose
+  one, set `network.hotspot.password`.
+- Everyone signed in with the PIN signs in once more after this update. A backup carries no PIN and restoring one
+  never changes the PIN of the clock it is restored to (a backup made before 0.6.0 still brings the PIN it holds).
+- A `config.yaml` or backup with a name, decoder arguments or an update branch the new rules refuse is still read: the
+  name is cleaned, the other two go back to their defaults, and the log says so.
+- A web page on another origin that opens the WebSocket or shows the clock in a frame (a dashboard of your own) must
+  be listed in `web.cors_origins`, as it already had to be to call the API. So must the clock's own address behind a
+  proxy that changes the `Host` header (nginx, unless told `proxy_set_header Host $host;`).
+- A new alarm or preset with a `url:` that is not a network stream is refused when it is saved (422, with the
+  reason). One that is already stored can still be edited; to play a local file, put it in `audio.media_dir` and
+  choose it as a playlist.
+- Next and previous preset pass over a preset that cannot be played (a refused address, a playlist that is gone)
+  instead of failing on it at every press. The sleep timer answers 400 with the reason, not 500, when what played
+  last cannot be played.
+- An SDR reached over the network (`rtl_tcp` in `dab.welle_args`) needs `IPAddressAllow=<its address>` added to
+  `dawn-dab.service` (a drop-in under `/etc/systemd/system/dawn-dab.service.d/`).
+
+### Known limits
+- A forwarder on the clock that adds no header of its own (nginx with a bare `proxy_pass`, `socat`, `ssh -L`,
+  `tailscale serve --tcp`) is still taken for the kiosk, and its visitors are not asked for the PIN. For nginx add
+  `proxy_set_header X-Forwarded-For $remote_addr;`. Telling such a forwarder from the kiosk needs the kiosk to prove
+  itself, which is a change to how the kiosk starts and is not in this release.
+- Whoever has the hotspot's password can still move the clock to a Wi-Fi network of their own (that is what the
+  hotspot is for); the password does not change by itself.
+- The firewall on welle-cli's page relies on systemd's cgroup filter. On a kernel without it systemd only warns:
+  `systemctl show dawn-dab -p IPAddressDeny` and a request to port 7979 from another machine tell.
+- `config.yaml` and the database are still created readable by every account on the clock.
+
+### Not in this release
+Reported, and left for later because they need the hardware or a design decision: who owns `/opt/dawn` and the
+updater's files while root installs from them (DAWN-04b), Bluetooth pairing without a window (DAWN-10), the Wi-Fi
+password on `nmcli`'s command line (DAWN-15), pinned build downloads (DAWN-16), chrony's SHM segment (DAWN-17), the
+AirPlay metadata pipe (DAWN-18), systemd sandboxing for dawn-core (DAWN-19), the polkit rule (DAWN-20), a PIN asked
+for at install time (DAWN-21), the vite advisory (DAWN-22).
+
 ## [0.5.0] - 2026-11-30
 
 ### Added
