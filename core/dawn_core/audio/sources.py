@@ -141,9 +141,20 @@ def check_stream_url(url: str) -> str:
     """`url` if it is a network stream (STREAM_SCHEMES), else ValueError. Local files are played as playlists and
     chimes, from their own directories."""
     scheme, sep, rest = url.partition("://")
-    if not sep or scheme.lower() not in STREAM_SCHEMES or not rest.strip() or any(ord(c) < 32 or ord(c) == 127 for c in url):
+    if not sep or scheme.lower() not in STREAM_SCHEMES or not rest.strip() or any(ord(c) < 32 or ord(c) == 127 or c in "\x85\u2028\u2029" for c in url):
         raise ValueError(f"not a stream address (http, https, rtsp, rtmp or mms): {url[:80]!r}")
     return url
+
+
+def source_problem(ref: str) -> str | None:
+    """Why a source reference will not be played as it is written, or None. Only what can be told from the text: a
+    `url:` that is not a network stream."""
+    if ref.startswith("url:"):
+        try:
+            check_stream_url(ref[4:])
+        except ValueError as e:
+            return str(e)
+    return None
 
 
 class UrlSource(PlayerSource):
@@ -190,7 +201,8 @@ def playlist_name_ok(name: str) -> bool:
     the API, so it may not be absolute (a join would drop the media directory) or step out with `..`; it is not
     resolved, because a link the owner put in the media directory (music on a USB drive) is theirs to follow."""
     p = Path(name)
-    return "\x00" not in name and not p.is_absolute() and ".." not in p.parts
+    # 255: longer than a file name can be, which the file system answers with an error and not with "no such file"
+    return "\x00" not in name and not p.is_absolute() and ".." not in p.parts and all(len(part.encode()) <= 255 for part in p.parts)
 
 
 def playlist_files(name: str, media_dir: str) -> list[Path]:

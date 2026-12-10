@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import secrets
+import stat
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
@@ -37,6 +39,7 @@ def _read_yaml(path: Path) -> dict[str, Any]:
         raise ValueError(f"{path}: top level must be a mapping")
     migrate(data)
     tidy_names(data, str(path))
+    tidy_pin(data, str(path))
     return data
 
 
@@ -53,6 +56,65 @@ def tidy_names(data: dict[str, Any], where: str) -> None:
         if name != sec["name"].strip():
             log.warning("%s: %s.name holds characters a name cannot (or is too long); using %r", where, section, name)
         sec["name"] = name
+
+
+def _auth_of(data: dict[str, Any]) -> dict[str, Any] | None:
+    web = data.get("web")
+    auth = web.get("auth") if isinstance(web, dict) else None
+    return auth if isinstance(auth, dict) else None
+
+
+def tidy_pin(data: dict[str, Any], where: str) -> None:
+    """A PIN written in the file without quotes is a number to YAML, and a number is not a valid PIN: validation
+    refused it, and at start-up that put the whole `web` section back to its defaults, PIN included, so the clock
+    came up with none. The digits are the PIN (in place). `pin: no` (false to YAML) is no PIN.
+
+    The value is never logged."""
+    auth = _auth_of(data)
+    if auth is None:
+        return
+    pin = auth.get("pin")
+    if pin is False:
+        auth["pin"] = None
+    elif isinstance(pin, int) and not isinstance(pin, bool):
+        auth["pin"] = str(pin)
+        log.warning("%s: web.auth.pin is written as a number; its digits are the PIN. Put it in quotes: a number loses its leading zeros.", where)
+
+
+def keep_pin(web: Any) -> tuple[dict[str, Any] | None, str]:
+    """For a `web` section that did not validate: what of its sign-in settings can be kept, and a few words on it.
+
+    The rest of the section goes back to its defaults; the PIN must not go with it, or a slip anywhere under `web:`
+    would open a clock its owner had closed. When the PIN itself cannot be read (it is set, and is not text), a PIN
+    nobody knows stands in for it: the control page stays closed until the file is corrected."""
+    auth = web.get("auth") if isinstance(web, dict) else None
+    if not isinstance(auth, dict) or auth.get("pin") in (None, ""):
+        return None, ""
+
+    def valid(section: dict[str, Any]) -> bool:
+        try:
+            DawnConfig.model_validate({"web": section})
+            return True
+        except ValidationError:
+            return False
+
+    for part in (auth, {"pin": auth["pin"]}):
+        if valid({"auth": part}):
+            return {"auth": part}, "web (web.auth is kept)"
+    stand_in = {"pin": secrets.token_urlsafe(18)}
+    whole = {**web, "auth": {**auth, **stand_in}}
+    if valid(whole):  # the PIN was all that was wrong with the section
+        return whole, "web.auth.pin (it cannot be read, so no PIN is accepted until it is corrected)"
+    return {"auth": stand_in}, "web (web.auth.pin cannot be read, so no PIN is accepted until it is corrected)"
+
+
+def explain(e: Exception) -> str:
+    """What is wrong with a configuration, without the values in it: pydantic quotes the input it refused, and a PIN
+    or a password can be that input. The text goes to the journal, Diagnostics and every open page."""
+    if isinstance(e, ValidationError):
+        errors = e.errors(include_url=False, include_context=False, include_input=False)
+        return "; ".join(f"{'.'.join(str(x) for x in err['loc']) or 'config'}: {err['msg']}" for err in errors)
+    return str(e)
 
 
 def tidy_plain(data: dict[str, Any], where: str) -> list[str]:
@@ -137,6 +199,8 @@ def load_config_lenient(path: Path | None = None) -> tuple[DawnConfig, str | Non
     good: dict[str, Any] = {}
     # two values that had to become plain are put back alone, not with their whole section
     dropped: list[str] = tidy_plain(data, str(p))
+    pin: dict[str, Any] | None = None  # the sign-in settings, when they are all that is kept of `web`
+    note = ""
     for key, value in data.items():
         if key not in DawnConfig.model_fields:
             dropped.append(key)
@@ -146,27 +210,52 @@ def load_config_lenient(path: Path | None = None) -> tuple[DawnConfig, str | Non
             good[key] = value
         except ValidationError:
             dropped.append(key)
+            if key == "web":
+                pin, note = keep_pin(value)
+                if pin is not None:
+                    good[key] = pin
     try:
         cfg = DawnConfig.model_validate(good)
     except ValidationError:  # a rule across sections (GPIO pins unique...): the defaults, then
-        cfg = DawnConfig()
+        if pin is None and "web" in good:
+            pin, note = keep_pin(good["web"])
+        cfg = DawnConfig.model_validate({"web": pin}) if pin is not None else DawnConfig()  # ...but never without the PIN
         dropped = sorted(set(dropped) | set(good))
+    if pin is not None:
+        dropped[dropped.index("web")] = note
     what = ", ".join(dropped) or "nothing"
     log.error("%s is invalid (%s); running with the defaults for: %s", p, error, what)
     return cfg, f"{error}; the defaults are used for: {what}"
 
 
-def dump_config(cfg: DawnConfig) -> str:
+def dump_doc(doc: dict[str, Any]) -> str:
     # width: no value is folded onto a second line. install.sh reads general.name with grep, one line at a time,
     # and a name full of quotes is longer in YAML than its 63 characters.
-    return yaml.safe_dump(cfg.model_dump(mode="json"), sort_keys=False, allow_unicode=True, width=4096)
+    return yaml.safe_dump(doc, sort_keys=False, allow_unicode=True, width=4096)
+
+
+def dump_config(cfg: DawnConfig) -> str:
+    return dump_doc(cfg.model_dump(mode="json"))
 
 
 def write_config(cfg: DawnConfig, path: Path | None = None) -> Path:
     p = path or config_path()
     p.parent.mkdir(parents=True, exist_ok=True)
     tmp = p.with_suffix(p.suffix + ".tmp")
-    tmp.write_text(dump_config(cfg), encoding="utf-8")
+    text = dump_config(cfg)
+    try:
+        mode: int | None = stat.S_IMODE(p.stat().st_mode)
+    except OSError:
+        mode = None  # a new file: the usual permissions
+    if mode is None:
+        tmp.write_text(text, encoding="utf-8")
+    else:
+        # the file keeps the permissions it has (it holds the PIN: an owner who closed it to other accounts on the box
+        # keeps it closed), and the copy being written is never more open than that
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            os.fchmod(fd, mode)
+            f.write(text)
     os.replace(tmp, p)
     return p
 
@@ -254,8 +343,8 @@ class ConfigManager:
         try:
             new = load_config(self.path)
         except (ValidationError, ValueError, yaml.YAMLError) as e:
-            self.last_error = str(e)
-            log.error("config reload failed, keeping previous config: %s", e)
+            self.last_error = explain(e)
+            log.error("config reload failed, keeping previous config: %s", self.last_error)
             self._report(self.last_error)
             return False
         self.last_error = None

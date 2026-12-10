@@ -8,6 +8,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Response
 
 from ..alarms.schemas import AlarmIn, LeaveIn, TestRingIn
 from ..alarms.service import AlarmConflict, AlarmService, RingBusy
+from ..audio.sources import source_problem
 from ..context import DawnContext
 from .deps import get_ctx
 
@@ -50,8 +51,16 @@ async def list_alarms(a: AlarmService = Depends(alarms)) -> list[dict[str, Any]]
     return out
 
 
+def _playable(source: str) -> None:
+    """Refuse (422) a new sound that would not be played: the alarm would ring its backup chime instead, unannounced."""
+    problem = source_problem(source)
+    if problem:
+        raise HTTPException(422, f"This sound cannot be played: {problem}")
+
+
 @router.post("", status_code=201)
 async def create_alarm(body: AlarmIn, a: AlarmService = Depends(alarms)) -> dict[str, Any]:
+    _playable(body.source)
     return a.to_out(a.create(body)).model_dump()
 
 
@@ -109,6 +118,9 @@ async def get_alarm(alarm_id: int, response: Response, a: AlarmService = Depends
 async def update_alarm(alarm_id: int, body: AlarmIn, a: AlarmService = Depends(alarms), if_match: str | None = Header(None)) -> dict[str, Any]:
     """Replace an alarm's settings. With If-Match (the `version` read earlier) a change made meanwhile by someone else
     is refused with 412 rather than overwritten; without it the last write wins, as it always has."""
+    before = a.get(alarm_id)
+    if before is None or before.source != body.source:  # an alarm keeps the sound it has while its time is changed
+        _playable(body.source)
     try:
         row = a.update(alarm_id, body, expect=_version(if_match))
     except AlarmConflict as e:

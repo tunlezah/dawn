@@ -564,12 +564,24 @@ class NetworkConfig(StrictModel):
     online_check_interval_s: int = Field(30, ge=5, le=600)
 
 
+PIN_MASK = "********"  # what a set PIN reads as outside the clock (config/policy.py)
+
+
 class AuthConfig(StrictModel):
     pin: str | None = Field(
         None,
-        description="Optional PIN for the control UI (null = open on the LAN). The web UI and backups never show it: a PIN that is set reads ********. Setting another signs everyone out.",
+        description="Optional PIN for the control UI (null = open on the LAN); in this file, write it in quotes. The web UI and backups never show it: a PIN that is set reads ********. Setting another signs everyone out.",
     )
     session_hours: int = Field(24 * 30, ge=1)
+
+    @field_validator("pin")
+    @classmethod
+    def _not_the_mask(cls, v: str | None) -> str | None:
+        # the YAML view shows a set PIN as the mask; pasted into the file from there it would be the PIN, and one
+        # anybody can guess
+        if v == PIN_MASK:
+            raise ValueError("this is what a PIN that is set is shown as, not a PIN: write the PIN itself")
+        return v
 
 
 class WebConfig(StrictModel):
@@ -578,7 +590,7 @@ class WebConfig(StrictModel):
     static_dir: str | None = Field(None, description="Built web assets (null = bundled web/dist).")
     cors_origins: list[str] = Field(
         default_factory=list,
-        description="Other web origins allowed to call the API and open the live connection from a browser (e.g. http://laptop.local:5173 for UI development). '*' is ignored: it would let any page on the network change the clock.",
+        description="Other web origins allowed to call the API, open the live connection and show the clock's pages in a frame, from a browser (e.g. http://laptop.local:5173 for UI development, or a dashboard of your own). '*' is ignored: it would let any page on the network change the clock.",
     )
     allowed_hosts: list[str] = Field(
         default_factory=list,

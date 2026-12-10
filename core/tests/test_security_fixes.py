@@ -769,20 +769,35 @@ def on_a_real_clock(app, monkeypatch) -> None:
 async def test_the_websocket_is_for_the_clocks_own_pages(app, monkeypatch) -> None:
     ctx = app.state.ctx
     on_a_real_clock(app, monkeypatch)
-    # no Origin: not a browser (the kiosk's wait script, curl, a home-automation client)
-    own = (None, "http://dawn.local:8080", "http://DAWN.local:8080/", "https://dawn.local", "http://192.168.1.42:8080", "http://localhost:5173",
-           "http://127.0.0.1:8080", "http://[::1]:8080", "http://10.42.0.1:8080")
-    for origin in own:
-        async with Socket(app, origin=origin) as s:
+    # a page this server handed out: its origin is the host and port the socket is opened to, under any of the
+    # clock's names. (host the request is addressed to, origin of the page, where the request comes from)
+    own = (("dawn.local:8080", None, LAN),  # no Origin: not a browser (the kiosk's wait script, curl, a home-automation client)
+           ("dawn.local:8080", "http://dawn.local:8080", LAN), ("dawn.local:8080", "http://DAWN.local:8080/", LAN),
+           ("Dawn.local:8080", "http://dawn.local:8080", LAN), ("192.168.1.42:8080", "http://192.168.1.42:8080", LAN),
+           ("localhost:8080", "http://localhost:8080", KIOSK), ("127.0.0.1:8080", "http://127.0.0.1:8080", KIOSK),
+           ("[::1]:8080", "http://[::1]:8080", ("::1", 40000)), ("10.42.0.1:8080", "http://10.42.0.1:8080", HOTSPOT_CLIENT),
+           ("localhost:5173", "http://localhost:5173", KIOSK),  # the UI's development server, passing /ws on
+           ("dawn.local", "http://dawn.local", LAN), ("dawn.local", "https://dawn.local", LAN), ("dawn.local:443", "https://dawn.local", LAN))
+    for host, origin, addr in own:
+        async with Socket(app, addr, host=host, origin=origin) as s:
             await s.settle()
-            assert s.code is None and s.got[0]["type"] == "state", origin
+            assert s.code is None and s.got[0]["type"] == "state", (host, origin)
     # a page of any other site, opened in the browser of someone on the same network
     others = ("http://evil.example", "https://dawn.local.evil.example", "http://evil.example:8080", "null", "http://192.168.1.43:8080", "file://",
               "http://", "garbage", "http://dawn.local@evil.example", "http://evil.example/dawn.local", "http://evil.example#@dawn.local",
-              "http://[::1", "chrome-extension://abcdefghijklmnop", "*")
+              "http://[::1", "chrome-extension://abcdefghijklmnop", "*",
+              # names the clock answers to, which in the visitor's browser are the visitor's own machine, or the hotspot
+              # of whatever it has joined: any page served there would otherwise get in
+              "http://localhost:3000", "http://localhost:8080", "http://127.0.0.1:8080", "http://[::1]:8080", "http://10.42.0.1", "http://10.42.0.1:8080",
+              # another program on the clock's own name, and the clock under another of its names
+              "http://dawn.local:8000", "http://dawn.local", "https://dawn.local", "https://dawn.local:8443", "http://192.168.1.42:8080",
+              "http://dawn.local:8080@evil.example", "http://dawn.local:8080/x", "http://dawn.local:8080?x", "http://dawn.local:8080#x", "ftp://dawn.local:8080",
+              "http://dawn.local:08080x", "http://dawn.local:99999999")
     for origin in others:
         async with Socket(app, origin=origin) as s:
             assert s.code == 4403 and not s.got, origin
+    async with Socket(app, host="dawn.local", origin="http://dawn.local:8080") as s:
+        assert s.code == 4403
     assert not app.state.ws_hub.clients
     # a panel on another origin is let in by naming it, as for the API; `*` there never meant "any page"
     await ctx.cfg_mgr.update({"web": {"cors_origins": ["https://panel.example", "*"]}})
@@ -791,6 +806,14 @@ async def test_the_websocket_is_for_the_clocks_own_pages(app, monkeypatch) -> No
             assert s.code is None, origin
     for origin in ("http://evil.example", "http://panel.example", "https://panel.example.evil.example"):
         async with Socket(app, origin=origin) as s:
+            assert s.code == 4403, origin
+    # behind a proxy that passes the name on (Caddy, tailscale serve): the name is one of the clock's once it is in
+    # web.allowed_hosts, and the page and its socket are on the same one
+    await ctx.cfg_mgr.update({"web": {"allowed_hosts": ["clock.example"]}})
+    async with Socket(app, host="clock.example", origin="https://clock.example") as s:
+        assert s.code is None
+    for origin in ("https://clock.example:8443", "https://other.example", "http://localhost"):
+        async with Socket(app, host="clock.example", origin=origin) as s:
             assert s.code == 4403, origin
     # a name that is not the clock's is refused before the origin is looked at (DNS rebinding)
     async with Socket(app, host="rebind.attacker.example:8080", origin="http://rebind.attacker.example:8080") as s:
@@ -802,19 +825,21 @@ async def test_the_websocket_is_for_the_clocks_own_pages(app, monkeypatch) -> No
 
 
 def test_origins_are_compared_as_names_not_as_text() -> None:
+    from dawn_core.api.guard import host_port
     from dawn_core.api.ws import origin_ok
 
-    class Hosts:
-        def ok(self, header: str | None) -> bool:
-            return header in ("dawn.local", "[fe80::1]")
-
-    assert origin_ok(None, Hosts(), []) and origin_ok("", Hosts(), [])
-    assert origin_ok("http://dawn.local", Hosts(), []) and origin_ok("https://Dawn.Local:8443", Hosts(), [])
-    assert origin_ok("http://[fe80::1]:8080", Hosts(), [])
+    assert origin_ok(None, "dawn.local:8080", []) and origin_ok("", "dawn.local:8080", [])
+    assert origin_ok("http://dawn.local", "dawn.local", []) and origin_ok("https://Dawn.Local:8443", "dawn.local:8443", [])
+    assert origin_ok("http://dawn.local", "dawn.local:80", []) and origin_ok("https://dawn.local:443", "dawn.local", [])
+    assert origin_ok("http://[fe80::1]:8080", "[fe80::1]:8080", []) and origin_ok("http://[fe80::1]", "[fe80::1]", [])
     for bad in ("http://dawn.local.evil.example", "http://evil.example/?dawn.local", "http://dawn.local:pw@evil.example", "null", "//", "http:///",
-                "http://[fe80::1", "dawn.local", "*"):
-        assert not origin_ok(bad, Hosts(), ["*"]), bad
-    assert origin_ok("https://panel.example", Hosts(), [" https://panel.example/ "])
+                "http://[fe80::1", "dawn.local", "dawn.local:8080", "*", "http://dawn.local:8081", "https://dawn.local", "http://dawn.local"):
+        assert not origin_ok(bad, "dawn.local:8080", ["*"]), bad
+    assert not origin_ok("http://dawn.local:8080", None, []) and not origin_ok("http://dawn.local:8080", "", [])  # nothing to be the same as
+    assert not origin_ok("http://[fe80::1]:8080", "[fe80::2]:8080", []) and not origin_ok("http://[fe80::1]:8080", "[fe80::1]", [])
+    assert origin_ok("https://panel.example", "dawn.local:8080", [" https://panel.example/ "])
+    assert [host_port(h) for h in ("dawn.local:8080", "dawn.local", "[fe80::1]:8080", "[fe80::1]", "fe80::1", "x:", "x:abc", "x:999999", " x:80 ", "[::1", "")] == [
+        8080, None, 8080, None, None, None, None, None, 80, None, None]
 
 
 async def test_only_the_clocks_own_kiosk_counts_as_the_face(app, monkeypatch) -> None:
@@ -1020,8 +1045,6 @@ async def test_a_pin_guess_or_cookie_that_is_not_ascii_is_just_wrong(app) -> Non
 async def test_a_proxy_on_the_box_is_not_the_kiosk(app) -> None:
     """DAWN-08. The kiosk (Chromium on the clock) is let in without the PIN because it comes from the loopback address. So does
     everything `tailscale serve` or another reverse proxy on the box passes on; those say so in a header."""
-    from dawn_core.api.auth import PROXY_HEADERS
-
     await set_pin(app, PIN)
     async with client(app, KIOSK) as c:  # the kiosk itself, and the box's own scripts: as before
         assert (await c.get("/api/config")).status_code == 200
@@ -1030,8 +1053,7 @@ async def test_a_proxy_on_the_box_is_not_the_kiosk(app) -> None:
         assert (await c.get("/api/config")).status_code == 200
     async with Socket(app, KIOSK, host="localhost:8080") as s:
         assert s.code is None
-    assert set(PROXY_HEADERS) >= {"x-forwarded-for", "forwarded", "x-real-ip", "tailscale-user-login"}
-    for header in PROXY_HEADERS:
+    for header in ("x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "forwarded", "x-real-ip", "via", "tailscale-user-login"):
         async with client(app, KIOSK, **{header: "100.64.0.9"}) as c:
             assert (await c.get("/api/config")).status_code == 401, header
             assert (await c.post("/api/face/wake")).status_code == 401, header
@@ -1458,3 +1480,516 @@ def test_dawn_core_writes_the_branch_file_the_way_the_updater_reads_it(tmp_path:
         assert text == f"DAWN_UPDATE_BRANCH={branch}\n"
         run, _ = run_updater(tmp_path, text)
         assert branch_used(run) == branch, run.stdout[-300:]
+
+
+# ---- after the reviews of DAWN-06..14 --------------------------------------------------------------------------------
+def write_web(p: Path, web: str, rest: str = "general:\n  name: Bedside\n") -> None:
+    p.write_text(f"version: 2\n{rest}web:\n{web}")
+
+
+def test_a_pin_written_as_a_number_is_still_a_pin(tmp_path: Path, caplog) -> None:
+    """`pin: 4821` in the file is a number to YAML. It failed validation, and at start-up the whole `web` section
+    then ran on its defaults: the clock came up with no PIN at all."""
+    from dawn_core.config.loader import load_config, load_config_lenient
+
+    p = tmp_path / "config.yaml"
+    write_web(p, "  port: 8090\n  auth:\n    pin: 4821\n    session_hours: 12\n")
+    cfg, error = load_config_lenient(p)
+    assert error is None and cfg.web.auth.pin == "4821" and cfg.web.port == 8090 and cfg.web.auth.session_hours == 12
+    assert load_config(p).web.auth.pin == "4821"  # and a hand edit while dawn-core runs is taken the same way
+    assert "web.auth.pin is written as a number" in caplog.text and "4821" not in caplog.text
+    # what YAML makes of other spellings: the PIN is some digits (the owner is asked for one, and reads why in the log)
+    for text, pin in (("0123", "83"), ("1_000", "1000"), ("'0123'", "0123"), ('"4821"', "4821"), ("0999", "0999"), ("abc", "abc")):
+        write_web(p, f"  auth:\n    pin: {text}\n")
+        cfg, error = load_config_lenient(p)
+        assert error is None and cfg.web.auth.pin == pin, text
+    # no PIN, however it is said
+    for text in ("null", "~", "", "no", "false", "off", "''"):
+        write_web(p, f"  auth:\n    pin: {text}\n")
+        cfg, error = load_config_lenient(p)
+        assert error is None and not cfg.web.auth.pin, text
+
+
+def test_a_mistake_under_web_does_not_take_the_pin_away(tmp_path: Path, caplog) -> None:
+    """A section that fails validation at start-up runs on its defaults. For `web` that included the PIN: one slip
+    anywhere under `web:` opened a clock its owner had closed."""
+    from dawn_core.config.loader import load_config_lenient
+
+    p = tmp_path / "config.yaml"
+    for slip in ("  port: eighty\n", "  prot: 8080\n", "  cors_origins: http://x\n", "  allowed_hosts:\n    a: b\n"):
+        write_web(p, f"{slip}  auth:\n    pin: '{PIN}'\n    session_hours: 12\n")
+        cfg, error = load_config_lenient(p)
+        assert cfg.web.auth.pin == PIN and cfg.web.auth.session_hours == 12, slip
+        assert cfg.web.port == 8080 and cfg.general.name == "Bedside"  # the rest of `web` on its defaults, as before
+        assert error and "web (web.auth is kept)" in error and PIN not in error, error
+    # a slip in the sign-in settings themselves: the PIN alone is kept
+    for slip in ("    session_hours: forever\n", "    session_hours: 0\n", "    pinn: 1\n"):
+        write_web(p, f"  auth:\n    pin: '{PIN}'\n{slip}")
+        cfg, error = load_config_lenient(p)
+        assert cfg.web.auth.pin == PIN and cfg.web.auth.session_hours == 24 * 30 and error and PIN not in error, slip
+    # a PIN that is set and cannot be read: nobody gets in from elsewhere until the file is corrected, and nothing says
+    # what the stand-in is
+    for text in ("[4, 8, 2, 1]", "{a: 1}", "yes", "12.5"):
+        write_web(p, f"  port: 8090\n  auth:\n    pin: {text}\n")
+        cfg, error = load_config_lenient(p)
+        assert cfg.web.auth.pin and len(cfg.web.auth.pin) >= 20, text
+        assert error and "no PIN is accepted until it is corrected" in error and cfg.web.auth.pin not in error + caplog.text, error
+    a = load_config_lenient(p)[0].web.auth.pin
+    assert a != load_config_lenient(p)[0].web.auth.pin  # a new one each start
+    # a rule across sections puts every section on its defaults; the PIN stays there too
+    clash = "inputs:\n  encoder:\n    clk_pin: 5\nalarm_defaults:\n  buzzer:\n    gpio_pin: 5\n"  # each section is fine alone
+    write_web(p, f"  port: 8090\n  auth:\n    pin: '{PIN}'\n", rest=clash)
+    cfg, error = load_config_lenient(p)
+    assert cfg.web.auth.pin == PIN and cfg.web.port == 8080 and cfg.inputs.encoder.clk_pin != 5
+    assert error and "web (web.auth is kept)" in error and "inputs" in error and PIN not in error
+    write_web(p, f"  port: eighty\n  auth:\n    pin: '{PIN}'\n", rest=clash)
+    cfg, error = load_config_lenient(p)
+    assert cfg.web.auth.pin == PIN and error and error.count("web") == 2, error
+    # nothing kept where there was nothing to keep: no PIN, as before
+    for web in ("  port: eighty\n", "  port: eighty\n  auth:\n    pin: null\n", "  port: eighty\n  auth: 7\n", "  - a\n"):
+        write_web(p, web)
+        cfg, error = load_config_lenient(p)
+        assert cfg.web.auth.pin is None and error and error.endswith("the defaults are used for: web"), (web, error)
+
+
+async def test_a_refused_file_is_explained_without_its_values(app, tmp_config: Path, caplog) -> None:
+    """The reason a hand edit was refused goes to the journal, to Diagnostics and to every open page. pydantic's own
+    text quotes the value it refused, and that value can be the PIN or the hotspot password."""
+    ctx = app.state.ctx
+    base = tmp_config.read_text()
+    secret = "hunter2-918273645"
+    for section, where in ((f"web:\n  auth:\n    pin: ['{secret}']\n", "web.auth.pin"),
+                           (f"web:\n  auth: '{secret}'\n", "web.auth"),
+                           (f"network:\n  hotspot:\n    password: ['{secret}']\n", "network.hotspot.password"),
+                           (f"web:\n  auth:\n    pin: '{secret}'\n    session_hours: {{'{secret}': 1}}\n", "web.auth.session_hours")):
+        tmp_config.write_text(base.split("web:")[0] + section)
+        assert not await ctx.cfg_mgr.reload()
+        error = ctx.cfg_mgr.last_error
+        assert error and where in error and "hunter2" not in error and "input_value" not in error, error
+        assert ctx.store.state.system.config_error == error
+        async with client(app, KIOSK) as c:
+            r = await c.post("/api/config/reload")
+            assert r.json()["ok"] is False and where in r.json()["error"] and "hunter2" not in r.text
+            assert "hunter2" not in (await c.get("/api/state")).text + (await c.get("/api/diag")).text
+    assert "hunter2" not in caplog.text and "config reload failed" in caplog.text
+    assert ctx.config.web.auth.pin is None  # the last good configuration is still the one in use
+
+
+async def test_an_earlier_pin_does_not_bring_its_sessions_back(app, tmp_config: Path) -> None:
+    """A session is signed with the PIN it was made under, so another PIN ends it. Setting the first PIN again made
+    the same key again: a session someone took before the owner changed the PIN came back to life."""
+    ctx = app.state.ctx
+    await set_pin(app, PIN)
+    async with client(app) as c, client(app, KIOSK) as kiosk:
+        assert (await c.post("/api/auth/login", json={"pin": PIN})).status_code == 200
+        taken = c.cookies.get("dawn_session")
+        secret = ctx.db.get("auth.secret")
+        assert (await kiosk.patch("/api/config", json={"web": {"auth": {"pin": "13579"}}})).status_code == 200
+        assert (await kiosk.patch("/api/config", json={"web": {"auth": {"pin": PIN}}})).status_code == 200
+        async with client(app, cookie=f"dawn_session={taken}") as thief:
+            assert (await thief.get("/api/config")).status_code == 401
+        assert ctx.db.get("auth.secret") != secret
+        async with Socket(app, cookie=f"dawn_session={taken}") as s:
+            assert s.code == 4401
+        assert (await c.get("/api/config")).status_code == 401
+        assert (await c.post("/api/auth/login", json={"pin": PIN})).status_code == 200
+        assert (await c.get("/api/config")).status_code == 200
+        # the same through the file (a hand edit that dawn-core picks up), and by taking the PIN away and setting it again
+        for pin in ("24680", PIN):
+            tmp_config.write_text(dump_config(ctx.config.model_copy(update={"web": ctx.config.web.model_copy(update={"auth": ctx.config.web.auth.model_copy(update={"pin": pin})})})))
+            assert await ctx.cfg_mgr.reload(), ctx.cfg_mgr.last_error
+        assert ctx.config.web.auth.pin == PIN and (await c.get("/api/config")).status_code == 401
+        assert (await c.post("/api/auth/login", json={"pin": PIN})).status_code == 200
+        await set_pin(app, None)
+        await set_pin(app, PIN)
+        assert (await c.get("/api/config")).status_code == 401
+        # a change that is not to the PIN keeps everyone signed in
+        assert (await c.post("/api/auth/login", json={"pin": PIN})).status_code == 200
+        secret = ctx.db.get("auth.secret")
+        await ctx.cfg_mgr.update({"general": {"name": "Still signed in"}, "web": {"auth": {"pin": PIN, "session_hours": 48}}})
+        assert ctx.db.get("auth.secret") == secret and (await c.get("/api/config")).status_code == 200
+
+
+async def test_restoring_a_backup_never_removes_the_pin(app, tmp_config: Path) -> None:
+    """A backup carries no PIN. One made on a clock that had none said `pin: null`, and restoring it on a clock with a
+    PIN removed that PIN: the clock was open after a restore."""
+    ctx = app.state.ctx
+    async with client(app) as c:
+        without = (await c.get("/api/system/backup")).json()
+        assert without["config"]["web"]["auth"]["pin"] is None
+        await set_pin(app, PIN)
+        assert (await c.post("/api/auth/login", json={"pin": PIN})).status_code == 200
+        no_web = dict(without, config={k: v for k, v in without["config"].items() if k != "web"})
+        no_auth = dict(without, config=dict(without["config"], web={k: v for k, v in without["config"]["web"].items() if k != "auth"}))
+        empty = dict(without, config=dict(without["config"], web=dict(without["config"]["web"], auth={"pin": "", "session_hours": 12})))
+        for doc in (without, no_web, no_auth, empty, dict(without, config={})):
+            r = await c.post("/api/system/restore", json=doc)
+            assert r.status_code == 200, r.text
+            assert ctx.config.web.auth.pin == PIN == yaml.safe_load(tmp_config.read_text())["web"]["auth"]["pin"]
+            assert (await c.get("/api/config")).status_code == 200  # and whoever restored is still signed in
+            async with client(app) as other:
+                assert (await other.get("/api/config")).status_code == 401
+        # what cannot be a configuration is refused as before, and changes nothing
+        for web in (None, [], {"auth": None}, {"auth": {"pin": 1234}}):
+            r = await c.post("/api/system/restore", json=dict(without, config=dict(without["config"], web=web)))
+            assert r.status_code in (400, 422), (web, r.status_code, r.text)
+            assert ctx.config.web.auth.pin == PIN
+        # the owner takes the PIN away where they set it
+        r = await c.patch("/api/config", json={"web": {"auth": {"pin": None}}})
+        assert r.status_code == 200 and ctx.config.web.auth.pin is None
+
+
+def test_the_helper_that_keeps_the_pin_on_restore() -> None:
+    from dawn_core.config import policy
+
+    cfg = DawnConfig.model_validate({"web": {"auth": {"pin": PIN}}})
+    for doc in ({}, {"web": {}}, {"web": {"auth": {}}}, {"web": {"auth": {"pin": None}}}, {"web": {"auth": {"pin": ""}}}, {"web": {"auth": {"pin": MASK}}},
+                {"general": {"name": "x"}}):
+        before = json.dumps(doc)
+        assert policy.own_pin(cfg, doc)["web"]["auth"]["pin"] == PIN and json.dumps(doc) == before  # a copy
+    for doc in ({"web": None}, {"web": []}, {"web": {"auth": None}}, {"web": {"auth": "x"}}, {"web": {"auth": {"pin": "24680"}}}, {"web": {"auth": {"pin": 7}}}):
+        assert policy.own_pin(cfg, doc) is doc
+    assert policy.own_pin(DawnConfig(), {"web": {"auth": {"pin": MASK}}})["web"]["auth"]["pin"] is None
+
+
+async def test_the_config_file_keeps_its_permissions(app, tmp_config: Path) -> None:
+    """The file holds the PIN. dawn-core wrote a new copy with the usual permissions over it on every change, so an
+    owner who had closed it to the other accounts on the box found it readable by all of them again."""
+    ctx = app.state.ctx
+
+    def mode() -> int:
+        return tmp_config.stat().st_mode & 0o777
+
+    for want in (0o600, 0o640, 0o644):
+        tmp_config.chmod(want)
+        await ctx.cfg_mgr.update({"general": {"name": f"Mode {want:o}"}})
+        assert mode() == want and f"Mode {want:o}" in tmp_config.read_text()
+        assert not tmp_config.with_suffix(".yaml.tmp").exists()
+    tmp_config.chmod(0o600)
+    async with client(app) as c:
+        assert (await c.patch("/api/config", json={"web": {"auth": {"pin": PIN}}})).status_code == 200
+    assert mode() == 0o600 and PIN in tmp_config.read_text()
+    # a file that is not there yet is made as before
+    from dawn_core.config.loader import write_config
+
+    fresh = tmp_config.with_name("fresh.yaml")
+    write_config(ctx.config, fresh)
+    assert fresh.read_text() == tmp_config.read_text()
+    # a copy left behind by an interrupted write, however open, does not decide anything
+    tmp_config.with_suffix(".yaml.tmp").write_text("left behind")
+    tmp_config.with_suffix(".yaml.tmp").chmod(0o666)
+    await ctx.cfg_mgr.update({"general": {"name": "After a stale copy"}})
+    assert mode() == 0o600 and "After a stale copy" in tmp_config.read_text()
+
+
+async def test_the_kiosk_is_the_kiosk_on_a_server_that_listens_on_ipv6_too(app) -> None:
+    """A server bound to `::` reports a client on 127.0.0.1 as ::ffff:127.0.0.1. That was not taken for the box
+    itself, so with a PIN set the clock's own face was asked for it."""
+    await set_pin(app, PIN)
+    for addr in (("::ffff:127.0.0.1", 40000), ("::1", 40000), KIOSK):
+        async with client(app, addr) as c:
+            assert (await c.get("/api/config")).status_code == 200, addr
+        async with client(app, addr, **{"X-Forwarded-For": "203.0.113.9"}) as c:
+            assert (await c.get("/api/config")).status_code == 401, addr
+        async with Socket(app, addr, host="localhost:8080") as s:
+            assert s.code is None, addr
+    for addr in (("::ffff:192.168.1.50", 40000), ("::ffff:127.0.0.2", 40000), ("127.0.0.2", 40000), ("::2", 40000), ("", 0), ("localhost", 1)):
+        async with client(app, addr) as c:
+            assert (await c.get("/api/config")).status_code == 401, addr
+
+
+async def test_restore_says_what_is_wrong_without_this_clocks_pin(app) -> None:
+    """The backup's configuration gets this clock's PIN put in before it is validated, and the answer to a refused
+    restore was pydantic's own text, which quotes the document it refused: a session that did not know the PIN could
+    read it there."""
+    ctx = app.state.ctx
+    await set_pin(app, PIN)
+    clash = {"inputs": {"encoder": {"clk_pin": 5, "dt_pin": 5}}}
+    async with client(app, KIOSK) as c:
+        for web in ({"auth": {"pin": MASK}}, {"auth": {"pin": None}}, {"auth": {}}, {}, {"auth": {"pin": MASK, "session_hours": 0}}):
+            r = await c.post("/api/system/restore", json={"dawn_backup": 1, "config": {**clash, "web": web}, "db": {}})
+            assert r.status_code == 422 and PIN not in r.text and "input_value" not in r.text, r.text
+            assert "GPIO pins must be unique" in r.text or "session_hours" in r.text, r.text  # still says what is wrong
+        r = await c.post("/api/system/restore", json={"dawn_backup": 1, "config": {"general": {"timezone": "Mars/Phobos"}}, "db": {}})
+        assert r.status_code == 422 and "general.timezone" in r.text and PIN not in r.text
+        assert (await c.post("/api/system/restore", json={"not": "a backup"})).status_code == 422
+    assert ctx.config.web.auth.pin == PIN
+
+
+async def test_a_whole_document_without_a_pin_in_it_does_not_remove_the_pin(app) -> None:
+    ctx = app.state.ctx
+    await set_pin(app, PIN)
+    async with client(app, KIOSK) as c:
+        doc = (await c.get("/api/config")).json()
+        for web in ({k: v for k, v in doc["web"].items() if k != "auth"}, dict(doc["web"], auth={"session_hours": 12}), None):
+            body = dict(doc, web=web) if web is not None else {k: v for k, v in doc.items() if k != "web"}
+            r = await c.put("/api/config", json=body)
+            assert r.status_code == 200 and r.json()["web"]["auth"]["pin"] == MASK and ctx.config.web.auth.pin == PIN, (web, r.text)
+        async with client(app) as stranger:
+            assert (await stranger.get("/api/config")).status_code == 401
+        # saying so removes it, as before
+        r = await c.put("/api/config", json=dict(doc, web=dict(doc["web"], auth={"pin": None, "session_hours": 12})))
+        assert r.status_code == 200 and ctx.config.web.auth.pin is None
+        r = await c.put("/api/config", json={k: v for k, v in doc.items() if k != "web"})  # and with no PIN there is none to keep
+        assert r.status_code == 200 and ctx.config.web.auth.pin is None
+
+
+async def test_the_mask_is_not_a_pin(app, tmp_config: Path, tmp_path: Path) -> None:
+    """`/api/config/yaml` shows a set PIN as ********. Pasted into config.yaml from there, eight stars became the PIN:
+    one that is written in the documentation."""
+    from dawn_core.config.loader import load_config_lenient
+
+    ctx = app.state.ctx
+    with pytest.raises(ValueError, match="not a PIN"):
+        DawnConfig.model_validate({"web": {"auth": {"pin": MASK}}})
+    # at start-up: the clock is closed, the rest of `web` is as written, and the log says why
+    p = tmp_path / "pasted.yaml"
+    write_web(p, f"  port: 8090\n  allowed_hosts: [clock.example]\n  auth:\n    pin: '{MASK}'\n    session_hours: 12\n")
+    cfg, error = load_config_lenient(p)
+    assert cfg.web.auth.pin and cfg.web.auth.pin != MASK and len(cfg.web.auth.pin) >= 20
+    assert cfg.web.port == 8090 and cfg.web.allowed_hosts == ["clock.example"] and cfg.web.auth.session_hours == 12
+    assert error and error.endswith("web.auth.pin (it cannot be read, so no PIN is accepted until it is corrected)"), error
+    # while dawn-core runs: refused, and the PIN stays the one it was
+    await set_pin(app, PIN)
+    good = tmp_config.read_text()
+    assert PIN in good
+    tmp_config.write_text(good.replace(f"pin: '{PIN}'", f"pin: '{MASK}'"))
+    assert MASK in tmp_config.read_text()
+    assert not await ctx.cfg_mgr.reload()
+    assert ctx.config.web.auth.pin == PIN and "web.auth.pin" in ctx.cfg_mgr.last_error and "not a PIN" in ctx.cfg_mgr.last_error
+    async with client(app) as c:
+        assert (await c.post("/api/auth/login", json={"pin": MASK})).status_code == 401
+        assert (await c.post("/api/auth/login", json={"pin": PIN})).status_code == 200
+        # the YAML view still shows the mask (it is made without asking whether the mask is a PIN)
+        assert yaml.safe_load((await c.get("/api/config/yaml")).json()["yaml"])["web"]["auth"]["pin"] == MASK
+
+
+async def test_what_a_proxy_adds_is_told_by_name(app) -> None:
+    """Named here one by one, not read from the list in the code: taking one off that list has to fail a test."""
+    await set_pin(app, PIN)
+    proxied = ("X-Forwarded-For", "X-Forwarded-Host", "X-Forwarded-Proto", "X-Forwarded-Server", "X-Forwarded-Port", "X-Forwarded-Ssl", "Forwarded",
+               "X-Real-IP", "Via", "Tailscale-User-Login", "Tailscale-User-Name", "Tailscale-Funnel-Request", "Tailscale-Headers-Info", "CF-Connecting-IP",
+               "True-Client-IP", "X-Client-IP", "X-Original-Forwarded-For")
+    for header in proxied:
+        for value in ("100.64.0.9", "", "127.0.0.1"):
+            async with client(app, KIOSK, **{header: value}) as c:
+                assert (await c.get("/api/config")).status_code == 401, (header, value)
+            async with Socket(app, KIOSK, host="localhost:8080", **{header.replace("-", "_"): value}) as s:
+                assert s.code == 4401, (header, value)
+    # what Chromium on the box sends, and what the clock's own scripts send, is not a proxy's
+    own = {"User-Agent": "Mozilla/5.0 (X11; Linux aarch64) Chrome/130", "Accept": "*/*", "Accept-Language": "en", "Cookie": "a=b", "Referer": "http://localhost:8080/face/",
+           "Sec-Fetch-Site": "same-origin", "X-Dawn-Client": "1", "X-Requested-With": "x", "Forward": "x", "X-Forward": "x", "Tailscal": "x", "Origin": "http://localhost:8080"}
+    async with AsyncClient(transport=ASGITransport(app=app, client=KIOSK), base_url="http://localhost:8080", headers=own) as c:
+        assert (await c.get("/api/config")).status_code == 200
+        assert (await c.post("/api/face/wake")).status_code == 200
+
+
+async def test_a_page_of_another_site_is_refused_whoever_its_visitor_is(app, monkeypatch, caplog) -> None:
+    """The origin check stands on its own: a visitor who is signed in, who is on the clock itself, or on a clock with
+    a PIN, is exactly the visitor a page of another site wants to borrow."""
+    from dawn_core.api import ws
+
+    on_a_real_clock(app, monkeypatch)
+    monkeypatch.setattr(ws, "_refused", {})
+    async with Socket(app, KIOSK, host="localhost:8080", origin="http://evil.example") as s:
+        assert s.code == 4403
+    await set_pin(app, PIN)
+    async with client(app) as c:
+        assert (await c.post("/api/auth/login", json={"pin": PIN})).status_code == 200
+        cookie = f"dawn_session={c.cookies.get('dawn_session')}"
+    for addr, host in ((LAN, "dawn.local:8080"), (KIOSK, "localhost:8080")):
+        for origin in ("http://evil.example", "http://dawn.local:8000", "http://localhost:3000"):
+            async with Socket(app, addr, host=host, origin=origin, cookie=cookie) as s:
+                assert s.code == 4403 and not s.got, (addr, origin)
+        async with Socket(app, addr, host=host, origin=f"http://{host}", cookie=cookie) as s:
+            assert s.code is None
+    # the owner of a dashboard or a proxy finds out from the log why nothing updates; once, not at every retry
+    assert caplog.text.count("'http://evil.example' was refused the live connection") == 1 and "web.cors_origins" in caplog.text
+    assert caplog.text.count("was refused the live connection") == 3
+
+
+async def test_a_crash_is_answered_with_the_headers_too(app, monkeypatch) -> None:
+    from dawn_core.app import SECURITY_HEADERS
+
+    def boom(*a, **kw):
+        raise RuntimeError("a bug")
+
+    monkeypatch.setattr(app.state.ctx.db, "recent_events", boom)
+    async with AsyncClient(transport=ASGITransport(app=app, client=LAN, raise_app_exceptions=False), base_url="http://dawn.local:8080") as c:
+        r = await c.get("/api/events")
+        assert r.status_code == 500 and r.text == "Internal Server Error"
+        for name, value in SECURITY_HEADERS.items():
+            assert r.headers.get(name) == value, name
+    async with client(app) as c:  # and the exception still reaches the server's log (and a test that would hide a bug)
+        with pytest.raises(RuntimeError, match="a bug"):
+            await c.get("/api/events")
+
+
+async def test_a_listed_origin_may_show_the_clock_in_a_frame(app) -> None:
+    """A dashboard that frames the clock's page worked before the anti-framing headers. The origins the owner already
+    trusts to call the API (`web.cors_origins`) may frame; nobody else, and by default nobody."""
+    from dawn_core.app import SECURITY_HEADERS, security_headers
+
+    ctx = app.state.ctx
+    assert security_headers([]) is SECURITY_HEADERS and security_headers(["*"]) is SECURITY_HEADERS
+    assert security_headers(["http://x; script-src *", "https://a.example,https://b.example", "https://a b", "javascript:1", "", "'none'", "https://x/path"]) is SECURITY_HEADERS
+    await ctx.cfg_mgr.update({"web": {"cors_origins": ["https://panel.example", "*", "http://ha.local:8123/", "http://x; default-src *", "https://panel.example", "http://[fd00::2]:8123"]}})
+    async with client(app) as c:
+        for path in ("/", "/face/", "/api/state", "/api/nope"):
+            r = await c.get(path)
+            assert r.headers["Content-Security-Policy"] == "frame-ancestors 'self' https://panel.example http://ha.local:8123 http://[fd00::2]:8123", path
+            assert "X-Frame-Options" not in r.headers and r.headers["X-Content-Type-Options"] == "nosniff" and r.headers["Referrer-Policy"] == "same-origin"
+    await ctx.cfg_mgr.update({"web": {"cors_origins": []}})
+    async with client(app) as c:
+        r = await c.get("/")
+        assert r.headers["X-Frame-Options"] == "DENY" and r.headers["Content-Security-Policy"] == "frame-ancestors 'none'"
+
+
+def test_the_schemes_a_stream_may_have_are_these() -> None:
+    from dawn_core.audio.sources import STREAM_SCHEMES, check_stream_url, playlist_name_ok, source_problem
+
+    assert STREAM_SCHEMES == {"http", "https", "rtsp", "rtmp", "rtmps", "mms", "mmsh", "mmst"}
+    for url in ("udp://239.0.0.1:1234", "rtp://239.0.0.1:1234", "tcp://10.0.0.1:9", "srt://h:9", "gopher://h/x", "icy://radio.example/x", "tls://h:1", "unix:///run/x",
+                "http://radio.example/a\x85b", "http://radio.example/a b", "http://radio.example/a b", "http://radio.example/a\x7fb"):
+        with pytest.raises(ValueError, match="not a stream address"):
+            check_stream_url(url)
+    assert "not a stream address" in source_problem("url:file:///etc/passwd") and "not a stream address" in source_problem("url:")
+    for ref in ("url:http://radio.example/x", "chime:gentle_bell", "dab:0x1002", "playlist:Jazz", "playlist:/etc", "last-played", "", "nonsense"):
+        assert source_problem(ref) is None, ref
+    # a name longer than a file name can be is "no such playlist", not an error from the file system
+    assert not playlist_name_ok("x" * 256) and not playlist_name_ok("Jazz/" + "é" * 128) and playlist_name_ok("x" * 255) and playlist_name_ok("a/" * 200 + "b")
+
+
+def add_presets(ctx, *sources: str) -> None:
+    from dawn_core.db.models import PresetRow
+
+    with ctx.db.session() as s:
+        for n, source in enumerate(sources):
+            s.add(PresetRow(label=f"P{n}", source=source, position=n))
+        s.commit()
+
+
+async def test_a_preset_that_cannot_be_played_is_passed_over(app, caplog) -> None:
+    """Next-preset raised on a preset whose source is refused (and, before that, on one whose playlist is gone): the
+    button and the knob answered with an error at every press and never got past it."""
+    from dawn_core.audio.service import AudioService
+    from dawn_core.inputs.service import InputService
+
+    ctx = app.state.ctx
+    audio = ctx.svc(AudioService)
+    a, c_ = "url:http://radio.example/a.mp3", "url:http://radio.example/c.mp3"
+    add_presets(ctx, a, "url:/var/lib/dawn/media/local.mp3", "playlist:gone", c_, "url:file:///etc/passwd")
+    async with client(app) as c:
+        heard = []
+        for _ in range(5):
+            r = await c.post("/api/presets/next")
+            assert r.status_code == 200, r.text
+            heard.append(r.json()["preset"]["source"])
+            assert audio.arbiter.slot("user").source.ref == heard[-1] == ctx.db.get("audio.last_source")
+        assert heard == [a, c_, a, c_, a]
+        back = [(await c.post("/api/presets/prev")).json()["preset"]["source"] for _ in range(3)]
+        assert back == [c_, a, c_]
+        # the knob takes the same way
+        await ctx.svc(InputService).controller.a.next_preset()
+        assert audio.arbiter.slot("user").source.ref == a
+        assert "cannot be played" in caplog.text and "not a stream address" in caplog.text
+        # from standby the last one played comes back; when that one cannot be played, the next that can
+        await audio.stop_level("user")
+        assert (await c.post("/api/presets/next")).json()["preset"]["source"] == a
+        await audio.stop_level("user")
+        ctx.db.set("audio.last_source", "playlist:gone")
+        assert (await c.post("/api/presets/next")).json()["preset"]["source"] == c_
+    # none can be played: an answer, and nothing playing
+    from dawn_core.db.models import PresetRow
+    from sqlmodel import delete
+
+    await audio.stop_level("user")
+    with ctx.db.session() as s:
+        s.exec(delete(PresetRow))  # type: ignore[arg-type]
+        s.commit()
+    add_presets(ctx, "url:file:///etc/passwd", "playlist:gone")
+    async with client(app) as c:
+        r = await c.post("/api/presets/next")
+        assert r.status_code == 200 and r.json() == {"preset": None} and audio.arbiter.slot("user") is None
+
+
+async def test_the_sleep_timer_says_when_it_has_nothing_to_play(app) -> None:
+    from dawn_core.alarms.timers import TimerService
+    from dawn_core.audio.service import AudioService
+
+    ctx = app.state.ctx
+    audio, timers = ctx.svc(AudioService), ctx.svc(TimerService)
+    async with client(app) as c:
+        for last in ("url:file:///etc/passwd", "url:udp://239.0.0.1:1234", "url:radio.example/stream", "playlist:gone"):
+            ctx.db.set("audio.last_source", last)
+            audio._last_source = last
+            r = await c.post("/api/timers/sleep", json={"minutes": 15})
+            assert r.status_code == 400 and "Nothing to play for the sleep timer" in r.json()["detail"], (last, r.status_code, r.text)
+            assert audio.arbiter.slot("sleep") is None and ctx.store.state.timers.sleep is None
+        ctx.db.set("audio.last_source", "url:http://radio.example/a.mp3")
+        audio._last_source = "url:http://radio.example/a.mp3"
+        r = await c.post("/api/timers/sleep", json={"minutes": 15})
+        assert r.status_code == 200 and audio.arbiter.slot("sleep") is not None
+        assert (await c.delete("/api/timers/sleep")).status_code == 200
+    await timers.cancel_sleep(resume=False)
+
+
+async def test_a_sound_that_would_not_be_played_is_refused_when_it_is_saved(app) -> None:
+    """A new alarm or preset with an address that is not a stream was saved without a word; the alarm then rang its
+    backup chime. Now the page says so. What is already stored stays editable (its time, its label)."""
+    from dawn_core.alarms.service import AlarmService
+    from dawn_core.db.models import AlarmRow, PresetRow
+
+    ctx = app.state.ctx
+    alarms = ctx.svc(AlarmService)
+    alarm = {"time": "06:30", "label": "Work", "days": [0, 1, 2, 3, 4], "source": "url:http://radio.example/a.mp3"}
+    async with client(app) as c:
+        for bad in ("url:file:///etc/passwd", "url:/var/lib/dawn/media/x.mp3", "url:udp://239.0.0.1:1234", "url:"):
+            r = await c.post("/api/alarms", json=dict(alarm, source=bad))
+            assert r.status_code == 422 and "not a stream address" in r.json()["detail"], (bad, r.text)
+            r = await c.post("/api/presets", json={"label": "Local", "source": bad})
+            assert r.status_code == 422 and "not a stream address" in r.json()["detail"], (bad, r.text)
+        for good in ("url:http://radio.example/a.mp3", "chime:gentle_bell", "dab:0x1002", "playlist:Jazz", "last-played"):
+            r = await c.post("/api/alarms", json=dict(alarm, source=good))
+            assert r.status_code == 201, (good, r.text)
+        aid = r.json()["id"]
+        assert (await c.put(f"/api/alarms/{aid}", json=dict(alarm, source="url:file:///etc/passwd"))).status_code == 422
+        assert alarms.get(aid).source == "last-played"
+        # an alarm stored with such a sound (before this, a restored backup): its time and label can still be changed
+        with ctx.db.session() as s:
+            row = s.get(AlarmRow, aid)
+            row.source = "url:file:///home/pi/song.mp3"
+            s.add(row)
+            s.commit()
+        alarms._invalidate()
+        r = await c.put(f"/api/alarms/{aid}", json=dict(alarm, time="07:15", label="Later", source="url:file:///home/pi/song.mp3"))
+        assert r.status_code == 200 and r.json()["time"] == "07:15" and alarms.get(aid).source == "url:file:///home/pi/song.mp3"
+        assert (await c.put(f"/api/alarms/{aid}", json=dict(alarm, source="url:file:///other"))).status_code == 422
+        assert (await c.put(f"/api/alarms/{aid}", json=dict(alarm, source="chime:birds"))).status_code == 200
+        assert (await c.put("/api/alarms/99999", json=alarm)).status_code == 404
+        # the same for a preset
+        r = await c.post("/api/presets", json={"label": "Radio", "source": "url:http://radio.example/a.mp3"})
+        assert r.status_code == 200
+        pid = r.json()["id"]
+        assert (await c.put(f"/api/presets/{pid}", json={"label": "Radio", "source": "url:file:///x"})).status_code == 422
+        with ctx.db.session() as s:
+            row = s.get(PresetRow, pid)
+            row.source = "url:/var/lib/dawn/media/local.mp3"
+            s.add(row)
+            s.commit()
+        r = await c.put(f"/api/presets/{pid}", json={"label": "Renamed", "source": "url:/var/lib/dawn/media/local.mp3"})
+        assert r.status_code == 200
+        assert (await c.put(f"/api/presets/{pid}", json={"label": "Renamed", "source": "playlist:Jazz"})).status_code == 200
+
+
+async def test_the_check_before_an_alarm_says_its_sound_will_not_be_played(app) -> None:
+    """Diagnostics shows what the next alarm will ring on. An address that is refused is known beforehand."""
+    from dawn_core.alarms.service import AlarmService
+    from dawn_core.db.models import AlarmRow
+
+    alarms = app.state.ctx.svc(AlarmService)
+    row = AlarmRow(id=7, label="File", time="06:30", days="0", source="url:file:///etc/passwd")
+    problems, pending, start = await alarms._check(row, (7, "2026-12-14T06:30:00"), row.source)
+    assert any("not a stream address" in p for p in problems) and not pending and start in ("chime", "buzzer"), (problems, start)
+    problems, _, _ = await alarms._check(row, (7, "2026-12-14T06:30:00"), "url:http://radio.example/a.mp3")
+    assert not any("not a stream address" in p for p in problems)

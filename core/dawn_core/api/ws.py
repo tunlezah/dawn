@@ -1,8 +1,9 @@
 """WebSocket: pushes the full UI state on connect and on every change.
 
 Who may open it: a browser applies neither CORS nor the same-origin rule to a WebSocket, so any page anywhere could
-open one to the clock and read the state. The browser does say which page is asking (`Origin`): only the clock's own
-pages, and origins listed in `web.cors_origins`, get in. Programs that are not browsers send no Origin.
+open one to the clock and read the state. The browser does say which page is asking (`Origin`): only the pages this
+server itself handed out (the origin is the host and port the request is addressed to), and origins listed in
+`web.cors_origins`, get in. Programs that are not browsers send no Origin.
 
 Who is the face: the kiosk says `hello role=face`, and the supervisor restarts the kiosk when no face is heard from.
 Only a connection from the box itself is taken at its word; a face page open on a phone is `face-remote`.
@@ -14,30 +15,54 @@ import asyncio
 import json
 import logging
 import time
-from typing import Any
 from urllib.parse import urlsplit
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
+
+from .guard import host_name, host_port
 
 log = logging.getLogger("dawn.ws")
 router = APIRouter()
 SEND_TIMEOUT_S = 2.0
 FACE, REMOTE_FACE = "face", "face-remote"
+_refused: dict[str, float] = {}  # origin -> when it was last logged
 
 
-def origin_ok(origin: str | None, hosts: Any, cors_origins: list[str]) -> bool:
-    """May a page from `origin` open the socket? Yes when it is one of the clock's own names (the same check the
-    Host header gets) or listed in `web.cors_origins`; `*` there is ignored, as it is for the API."""
+def note_refused(origin: str, host: str) -> None:
+    """Say once in ten minutes per origin that a page was turned away (the browser tells its page nothing)."""
+    now = time.monotonic()
+    key = origin[:200]
+    if now - _refused.get(key, -1e9) < 600:
+        return
+    if len(_refused) >= 50:
+        _refused.clear()
+    _refused[key] = now
+    log.warning("a page at %r was refused the live connection: it is not a page of this clock as it was asked for (%r). "
+                "If it is yours (a dashboard, or the clock behind a proxy that changes Host), list it in web.cors_origins.", key, host[:200])
+
+
+def origin_ok(origin: str | None, host: str | None, cors_origins: list[str]) -> bool:
+    """May a page from `origin` open the socket? Yes when it is a page this server handed out: the origin's host and
+    port are the ones the request itself is addressed to (`host`, its Host header, already checked to be a name of
+    this clock), or the origin is listed in `web.cors_origins`; `*` there is ignored, as it is for the API.
+
+    Not "any name of the clock": localhost and 10.42.0.1 are among those, and in a visitor's browser they are the
+    visitor's own machine and whatever hotspot it has joined; another port on the clock's name is another program."""
     if not origin:
         return True  # not a browser: there is no page of another site behind it
     o = origin.strip().rstrip("/").lower()
     if o in {c.strip().rstrip("/").lower() for c in cors_origins if c.strip() != "*"}:
         return True
     try:
-        host = urlsplit(o).hostname
+        u = urlsplit(o)
+        name, port = u.hostname, u.port
     except ValueError:
         return False
-    return bool(host) and hosts.ok(f"[{host}]" if ":" in host else host)  # "null" (a file:// page) has no host
+    # an origin is scheme://host[:port] and nothing else; "null" (a file:// page) has no host
+    if u.scheme not in ("http", "https") or not name or not host or "@" in u.netloc or u.path or u.query or u.fragment:
+        return False
+    default = 443 if u.scheme == "https" else 80
+    return name == host_name(host) and (port or default) == (host_port(host) or default)
 
 
 class WsHub:
@@ -119,7 +144,8 @@ async def ws_endpoint(ws: WebSocket) -> None:
         if not hosts.ok(ws.headers.get("host")):
             await ws.close(code=4421)  # DNS rebinding: not a name of this clock
             return
-        if not origin_ok(ws.headers.get("origin"), hosts, ctx.config.web.cors_origins):
+        if not origin_ok(ws.headers.get("origin"), ws.headers.get("host"), ctx.config.web.cors_origins):
+            note_refused(ws.headers.get("origin", ""), ws.headers.get("host", ""))
             await ws.close(code=4403)  # a page of another site: it would read the state through its visitor's browser
             return
     pin = ctx.config.web.auth.pin

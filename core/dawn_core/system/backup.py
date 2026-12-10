@@ -49,7 +49,7 @@ async def restore_backup(ctx: DawnContext, doc: dict[str, Any], *, kept: list[st
     if isinstance(cfg_doc, dict):
         tidy_names(cfg_doc, "backup")  # a backup from before the name rule is restored, not refused
         tidy_plain(cfg_doc, "backup")  # ...and so is one from before decoder arguments and the branch had to be plain
-        cfg_doc = policy.unmask(ctx.config, cfg_doc)  # a backup carries no PIN: this clock keeps the one it has
+        cfg_doc = policy.own_pin(ctx.config, cfg_doc)  # a backup carries no PIN: this clock keeps the one it has
     cfg = DawnConfig.model_validate(cfg_doc)
     for r in doc.get("db", {}).get("alarms") or []:
         _check_alarm(dict(r))

@@ -47,6 +47,14 @@ def host_name(header: str) -> str:
     return h
 
 
+def host_port(header: str) -> int | None:
+    """`dawn.local:8080` -> 8080, `[fe80::1]:8080` -> 8080, `dawn.local` -> None (the scheme's own port)."""
+    h = header.strip()
+    tail = h.split("]", 1)[1] if h.startswith("[") and "]" in h else (h if h.count(":") == 1 else "")
+    port = tail.rsplit(":", 1)[1] if ":" in tail else ""
+    return int(port) if port.isascii() and port.isdigit() and len(port) <= 5 else None
+
+
 def _addr(addr: str | None) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
     try:
         ip = ipaddress.ip_address(addr or "")

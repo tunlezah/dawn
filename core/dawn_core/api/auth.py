@@ -9,13 +9,15 @@ proxy on the box (`tailscale serve`, Caddy, nginx) connects from there too, on b
 say so in a header (`is_local`).
 
 A session is the expiry time signed with a key made of a random secret and the PIN, so a new PIN signs every
-session out.
+session out; the secret is also replaced when the PIN changes, so going back to an earlier PIN does not bring that
+PIN's sessions back.
 """
 
 from __future__ import annotations
 
 import hashlib
 import hmac
+import ipaddress
 import secrets
 import time
 
@@ -23,22 +25,28 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from starlette.requests import HTTPConnection
 
+from ..config import DawnConfig
 from ..context import DawnContext
-from .guard import LoginLimiter, arrived_on, from_hotspot
+from .guard import LoginLimiter, _addr, arrived_on, from_hotspot
 
 COOKIE = "dawn_session"
 EXEMPT_PREFIXES = ("/api/auth/", "/api/health", "/assets", "/face", "/static", "/manifest.webmanifest", "/sw.js")
-LOOPBACK = ("127.0.0.1", "::1")
-# what a reverse proxy adds to the requests it passes on: tailscale serve (X-Forwarded-*, Tailscale-User-*), Caddy
-# (X-Forwarded-*), nginx as usually set up (X-Real-IP, X-Forwarded-For). Chromium on the box sends none of them.
-PROXY_HEADERS = ("x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "forwarded", "x-real-ip", "via", "tailscale-user-login")
+LOOPBACK = (ipaddress.ip_address("127.0.0.1"), ipaddress.ip_address("::1"))
+# what a reverse proxy adds to the requests it passes on: tailscale serve (X-Forwarded-*, Tailscale-*), Caddy
+# (X-Forwarded-*), nginx as usually set up (X-Real-IP, X-Forwarded-For), Cloudflare's tunnel (CF-Connecting-IP).
+# Chromium on the box sends none of them. A forwarder that adds nothing (nginx with a bare proxy_pass, a TCP forward)
+# cannot be told from the kiosk this way: README, Troubleshooting.
+PROXY_HEADERS = ("forwarded", "via", "x-real-ip", "x-client-ip", "true-client-ip", "cf-connecting-ip", "x-original-forwarded-for")
+PROXY_PREFIXES = ("x-forwarded-", "tailscale-")
 
 
 def is_local(conn: HTTPConnection) -> bool:
     """Is this the clock's own kiosk (or another program on the box talking to it directly)? Then no PIN is asked.
     A request a proxy on the box passed on comes from the loopback address as well, and is not."""
-    host = conn.client.host if conn.client else ""
-    return host in LOOPBACK and not any(h in conn.headers for h in PROXY_HEADERS)
+    # _addr: a server listening on `::` reports the kiosk as ::ffff:127.0.0.1
+    if _addr(conn.client.host if conn.client else None) not in LOOPBACK:
+        return False
+    return not any(name in PROXY_HEADERS or name.startswith(PROXY_PREFIXES) for name in (k.lower() for k in conn.headers.keys()))
 
 
 def _secret(ctx: DawnContext) -> str:
@@ -76,6 +84,12 @@ def check_token(ctx: DawnContext, token: str | None) -> bool:
 
 
 def install_auth(app: FastAPI, ctx: DawnContext) -> None:
+    def new_pin_new_secret(old: DawnConfig, new: DawnConfig) -> None:
+        if old.web.auth.pin != new.web.auth.pin:
+            ctx.db.set("auth.secret", secrets.token_hex(32))
+
+    ctx.cfg_mgr.on_change(new_pin_new_secret)
+
     @app.middleware("http")
     async def auth_mw(request: Request, call_next):
         pin = ctx.config.web.auth.pin

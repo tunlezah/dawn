@@ -6,7 +6,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import ValidationError
 
 from ..config import DawnConfig, policy
-from ..config.loader import dump_config
+from ..config.loader import dump_doc
 from ..context import DawnContext
 from .deps import get_ctx
 
@@ -39,7 +39,7 @@ def get_schema() -> dict[str, Any]:
 
 @router.get("/yaml")
 def get_yaml(ctx: DawnContext = Depends(get_ctx)) -> dict[str, str]:
-    return {"path": str(ctx.cfg_mgr.path), "yaml": dump_config(DawnConfig.model_validate(shown(ctx.config)))}
+    return {"path": str(ctx.cfg_mgr.path), "yaml": dump_doc(shown(ctx.config))}
 
 
 @router.get("/defaults")
@@ -64,7 +64,7 @@ async def patch_config(patch: dict[str, Any], ctx: DawnContext = Depends(get_ctx
 async def put_config(doc: dict[str, Any], ctx: DawnContext = Depends(get_ctx)) -> dict[str, Any]:
     """Replace the whole document. The settings that belong to the install keep the values the clock has."""
     try:
-        new = await ctx.cfg_mgr.replace(policy.unmask(ctx.config, doc), policy=policy.keep_locked)
+        new = await ctx.cfg_mgr.replace(policy.absent_pin(ctx.config, policy.unmask(ctx.config, doc)), policy=policy.keep_locked)
     except ValidationError as e:
         raise HTTPException(422, detail=_errors(e)) from e
     return shown(new)

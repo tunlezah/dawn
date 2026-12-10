@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 
 from . import __version__
@@ -45,6 +46,20 @@ SECURITY_HEADERS = {
     "X-Content-Type-Options": "nosniff",
     "Referrer-Policy": "same-origin",
 }
+_ORIGIN = re.compile(r"https?://[A-Za-z0-9.\-]+(:[0-9]{1,5})?|https?://\[[0-9A-Fa-f:.]+\](:[0-9]{1,5})?")
+
+
+def security_headers(cors_origins: list[str]) -> dict[str, str]:
+    """The headers every answer carries. An origin the owner listed in `web.cors_origins` may already call the API
+    and open the live connection; it may also show the clock's pages in a frame (a dashboard with the clock in it).
+    Only what is plainly an origin goes into the header."""
+    allowed = [o for o in (c.strip().rstrip("/") for c in cors_origins) if _ORIGIN.fullmatch(o)]
+    if not allowed:
+        return SECURITY_HEADERS
+    out = dict(SECURITY_HEADERS)
+    del out["X-Frame-Options"]  # it can only say all or nothing; frame-ancestors is what browsers go by
+    out["Content-Security-Policy"] = "frame-ancestors 'self' " + " ".join(dict.fromkeys(allowed))
+    return out
 
 
 def file_under(root: Path, path: str) -> Path | None:
@@ -115,9 +130,15 @@ def create_app(cfg_mgr: ConfigManager | None = None) -> FastAPI:
     async def headers_mw(request, call_next):
         # on every answer, the guard's refusals included. A route that sets one of these itself keeps its own.
         response = await call_next(request)
-        for name, value in SECURITY_HEADERS.items():
+        for name, value in security_headers(ctx.config.web.cors_origins).items():
             response.headers.setdefault(name, value)
         return response
+
+    @app.exception_handler(Exception)
+    async def crashed(request: Request, exc: Exception) -> PlainTextResponse:
+        # the answer to a request that raised is made outside every middleware; it is still an answer. The exception
+        # is raised again after it (Starlette does), so the log has it as before.
+        return PlainTextResponse("Internal Server Error", status_code=500, headers=security_headers(ctx.config.web.cors_origins))
 
     app.include_router(router_state.router)
     app.include_router(router_config.router)

@@ -25,12 +25,12 @@ import copy
 import logging
 from typing import Any
 
-from .schema import DawnConfig
+from .schema import PIN_MASK, DawnConfig
 
 log = logging.getLogger("dawn.config")
 
 WHERE = "/etc/dawn/config.yaml on the clock"
-MASK = "********"  # what a set PIN reads as outside the clock
+MASK = PIN_MASK  # what a set PIN reads as outside the clock
 
 # Dotted paths of leaf settings. Each is here because of what dawn-core does with it:
 LOCKED: tuple[str, ...] = (
@@ -163,4 +163,30 @@ def unmask(current: DawnConfig, doc: dict[str, Any]) -> dict[str, Any]:
         return doc
     out = copy.deepcopy(doc)
     _auth(out)["pin"] = current.web.auth.pin  # type: ignore[index]
+    return out
+
+
+def absent_pin(current: DawnConfig, doc: dict[str, Any]) -> dict[str, Any]:
+    """A whole configuration document that came in (PUT), with this clock's PIN where the document does not mention
+    one: leaving `web` or `web.auth` out is not a request to open the clock. `pin: null` is. Returns `doc` itself when
+    there is nothing to put in."""
+    web = doc.get("web", {})
+    auth = web.get("auth", {}) if isinstance(web, dict) else None
+    if not isinstance(auth, dict) or "pin" in auth or current.web.auth.pin is None:
+        return doc
+    out = copy.deepcopy(doc)
+    out.setdefault("web", {}).setdefault("auth", {})["pin"] = current.web.auth.pin
+    return out
+
+
+def own_pin(current: DawnConfig, doc: dict[str, Any]) -> dict[str, Any]:
+    """A configuration from a backup, with this clock's PIN where the backup has none to give: a PIN that reads MASK,
+    no PIN, or no `web` section at all. A backup made before PINs were left out still brings the one it holds. So
+    restoring never opens a clock its owner had closed. Returns `doc` itself when there is nothing to put in."""
+    web = doc.get("web", {})
+    auth = web.get("auth", {}) if isinstance(web, dict) else None
+    if not isinstance(auth, dict) or auth.get("pin") not in (None, "", MASK):
+        return doc  # a PIN of the backup's own, or something validation will refuse
+    out = copy.deepcopy(doc)
+    out.setdefault("web", {}).setdefault("auth", {})["pin"] = current.web.auth.pin
     return out

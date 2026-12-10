@@ -410,11 +410,20 @@ class AudioService(Service):
         idx = next((i for i, p in enumerate(presets) if p.source == current), -1)
         active = self.arbiter.slot("user")
         if active is None or active.state not in ("playing", "ducked", "starting"):
-            nxt = presets[idx if idx >= 0 else 0]
+            first = idx if idx >= 0 else 0
         else:
-            nxt = presets[(idx + step) % len(presets)]
-        await self.play(nxt.source)
-        return nxt
+            first = idx + step
+        # one that cannot be played (a playlist that is gone, an address that is not a stream) is passed over: it would
+        # raise at every turn of the knob, and the presets after it could never be reached
+        for k in range(len(presets)):
+            nxt = presets[(first + k * (step or 1)) % len(presets)]
+            try:
+                await self.play(nxt.source)
+            except (ValueError, FileNotFoundError) as e:
+                log.warning("preset %r cannot be played (%s); going on to the next one", nxt.label, e)
+                continue
+            return nxt
+        return None
 
     def chimes(self) -> list[dict[str, str]]:
         return [{"name": n, "label": {"gentle_bell": "Gentle bell", "rising_synth": "Rising synth", "birds": "Birds"}[n]} for n in CHIME_NAMES]
