@@ -424,7 +424,15 @@ install -m 0755 "$D/bin/dawn-usb-reset" /usr/local/bin/dawn-usb-reset
 # the update log: written by dawn-update.service (root), read by dawn-core for the UI
 [ -f /var/log/dawn-update.log ] || install -m 0644 /dev/null /var/log/dawn-update.log
 install -m 0440 "$D/sudoers/dawn" /etc/sudoers.d/dawn && visudo -cf /etc/sudoers.d/dawn >/dev/null
-sed -i -E 's/^(\s*name\s*=\s*)"[^"]*"/\1"'"$(grep -E '^\s*name:' /etc/dawn/config.yaml | head -1 | sed -E 's/.*name:\s*//; s/^"//; s/"$//' || echo Dawn)"'"/' /etc/shairport-sync.conf || true
+# The AirPlay name is general.name (the first `name:` in the file). It is handed to dawn-airplay-name as an argument:
+# text from the config file never becomes part of a sed program here. YAML's quotes around a value come off first.
+AIRPLAY_NAME="$(grep -m1 -E '^\s*name:' /etc/dawn/config.yaml 2>/dev/null | sed -E 's/^\s*name:\s*//; s/\s+$//' || true)"
+SQ="'"
+case "$AIRPLAY_NAME" in
+  \"*\") AIRPLAY_NAME="${AIRPLAY_NAME#\"}"; AIRPLAY_NAME="${AIRPLAY_NAME%\"}";;
+  "$SQ"*"$SQ") AIRPLAY_NAME="${AIRPLAY_NAME#"$SQ"}"; AIRPLAY_NAME="${AIRPLAY_NAME%"$SQ"}"; AIRPLAY_NAME="${AIRPLAY_NAME//"$SQ$SQ"/$SQ}";;
+esac
+/usr/local/bin/dawn-airplay-name "${AIRPLAY_NAME:-Dawn}" >/dev/null 2>&1 || true
 udevadm control --reload-rules && udevadm trigger || true
 
 # chrony SHM units: gpsd creates 0 and 1; make sure unit 2 (dawn-timed) can be created unprivileged

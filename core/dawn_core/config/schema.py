@@ -7,6 +7,7 @@ Keep field descriptions short and user-facing: they are shown in the UI.
 
 from __future__ import annotations
 
+import unicodedata
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -19,6 +20,45 @@ class StrictModel(BaseModel):
 
 
 # --------------------------------------------------------------------------- #
+# Device names
+# --------------------------------------------------------------------------- #
+# The clock's name ends up in shairport-sync's config file (inside a quoted string, written by a root script), in
+# BlueZ and in mDNS. It is free text (accents, emoji, punctuation), minus what those cannot carry: the quote and the
+# backslash that end or escape that string, anything that breaks a line, and anything longer than one DNS label.
+NAME_MAX = 63
+_NAME_BAD_CHARS = frozenset('"\\\ufeff\ufffe\uffff')
+_NAME_BAD_CATEGORIES = frozenset({"Cc", "Cs", "Zl", "Zp"})  # control characters, lone surrogates, line and paragraph separators
+
+
+def _name_char_ok(c: str) -> bool:
+    return c not in _NAME_BAD_CHARS and unicodedata.category(c) not in _NAME_BAD_CATEGORIES
+
+
+def clean_device_name(v: str) -> str:
+    """`v` with everything a name may not hold taken out (for a file or a backup; see config/loader.py tidy_names)."""
+    return "".join(c for c in v if _name_char_ok(c)).strip()[:NAME_MAX].strip()
+
+
+def _device_name(v: object) -> object:
+    if not isinstance(v, str):
+        return v  # not a string: left for pydantic to refuse
+    v = v.strip()
+    if not v:
+        raise ValueError("a name cannot be empty")
+    if len(v) > NAME_MAX:
+        raise ValueError(f"a name is at most {NAME_MAX} characters")
+    if not all(_name_char_ok(c) for c in v):
+        raise ValueError('a name cannot contain ", \\ or control characters')
+    return v
+
+
+def _optional_device_name(v: object) -> object:
+    if isinstance(v, str) and not v.strip():
+        return None  # an empty name has always meant "use general.name"
+    return _device_name(v)
+
+
+# --------------------------------------------------------------------------- #
 # General
 # --------------------------------------------------------------------------- #
 class GeneralConfig(StrictModel):
@@ -28,6 +68,11 @@ class GeneralConfig(StrictModel):
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
     data_dir: str = Field("/var/lib/dawn", description="Writable state directory (SQLite, caches, media).")
     runtime_dir: str = Field("/run/dawn", description="Runtime directory for sockets and the heartbeat file.")
+
+    @field_validator("name", mode="before")
+    @classmethod
+    def _name_ok(cls, v: object) -> object:
+        return _device_name(v)
 
     @field_validator("timezone")
     @classmethod
@@ -309,6 +354,11 @@ class AirPlayConfig(StrictModel):
     metadata_pipe: str = "/tmp/shairport-sync-metadata"
     dbus: bool = Field(True, description="Use the shairport-sync D-Bus interface for pause/resume.")
 
+    @field_validator("name", mode="before")
+    @classmethod
+    def _name_ok(cls, v: object) -> object:
+        return _optional_device_name(v)
+
 
 class BluetoothConfig(StrictModel):
     enabled: bool = True
@@ -316,6 +366,11 @@ class BluetoothConfig(StrictModel):
     auto_reconnect: bool = True
     discoverable_timeout_s: int = Field(180, ge=30, le=600)
     adapter: str = "hci0"
+
+    @field_validator("name", mode="before")
+    @classmethod
+    def _name_ok(cls, v: object) -> object:
+        return _optional_device_name(v)
 
 
 # --------------------------------------------------------------------------- #

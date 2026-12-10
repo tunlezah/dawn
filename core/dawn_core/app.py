@@ -36,6 +36,19 @@ def find_web_dist(override: str | None) -> Path | None:
     return None
 
 
+def file_under(root: Path, path: str) -> Path | None:
+    """The file `path` names inside `root` (already resolved), or None. `root / path` alone is not enough: an absolute
+    `path` replaces the root (`dist / "/etc/passwd"` is `/etc/passwd`) and `..` walks out of it, and the fallback route
+    below is served to anyone, PIN or not."""
+    try:
+        candidate = (root / path).resolve()
+        if candidate.is_relative_to(root) and candidate.is_file():
+            return candidate
+    except (OSError, ValueError):  # a NUL in the path, a name too long, a symlink loop
+        pass
+    return None
+
+
 def create_app(cfg_mgr: ConfigManager | None = None) -> FastAPI:
     cfg_mgr = cfg_mgr or ConfigManager()
     ctx = DawnContext(cfg_mgr)
@@ -116,14 +129,16 @@ def create_app(cfg_mgr: ConfigManager | None = None) -> FastAPI:
 
                 app.add_api_route(f"/{name}", _mk(dist / name), include_in_schema=False)
 
+        dist_root = dist.resolve()
+
         @app.get("/{path:path}", include_in_schema=False)
         async def control_spa(path: str, request: Request):
             if path.startswith("api/") or path == "ws":
                 return JSONResponse({"detail": "Not Found"}, status_code=404)
-            candidate = dist / path
-            if path and candidate.is_file():
-                return FileResponse(candidate)
-            return FileResponse(index)
+            # only files inside the web root; anything else (a route of the single-page app, or an attempt to walk
+            # out of the root) gets the app itself
+            candidate = file_under(dist_root, path) if path else None
+            return FileResponse(candidate or index)
 
         log.info("serving web UI from %s", dist)
     else:

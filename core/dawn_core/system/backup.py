@@ -9,6 +9,7 @@ from sqlmodel import delete, select
 
 from .. import __version__
 from ..config import DawnConfig
+from ..config.loader import tidy_names
 from ..context import DawnContext
 from ..db.models import KV, AlarmRow, DabEnsembleRow, DabServiceRow, PresetRow
 
@@ -42,7 +43,10 @@ def _check_alarm(r: dict[str, Any]) -> None:
 async def restore_backup(ctx: DawnContext, doc: dict[str, Any]) -> dict[str, int]:
     if doc.get("dawn_backup") != 1:
         raise ValueError("not a Dawn backup document")
-    cfg = DawnConfig.model_validate(doc.get("config") or {})
+    cfg_doc = doc.get("config") or {}
+    if isinstance(cfg_doc, dict):
+        tidy_names(cfg_doc, "backup")  # a backup from before the name rule is restored, not refused
+    cfg = DawnConfig.model_validate(cfg_doc)
     for r in doc.get("db", {}).get("alarms") or []:
         _check_alarm(dict(r))
     counts: dict[str, int] = {}

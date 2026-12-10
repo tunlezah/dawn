@@ -1,10 +1,16 @@
 #!/usr/bin/env bash
 # Set the AirPlay advertised name in /etc/shairport-sync.conf and restart shairport-sync.
-# Called by dawn-core via sudo (see deploy/sudoers/dawn).
+# Called by dawn-core via sudo (see deploy/sudoers/dawn), and by install.sh.
+#
+# The name is data from the web UI and this runs as root: nothing in it may become sed program text or end the
+# quoted string in the config file. So a quote, a backslash and every control character (a newline ends a sed
+# command) are dropped, and what is special in a sed replacement (the | delimiter, & and \) is escaped.
 set -euo pipefail
 name="${1:-Dawn}"
-name="${name//\"/}"
+name="$(printf '%s' "$name" | tr -d '"\\' | tr -d '\000-\037\177')"
+[ -n "$name" ] || name=Dawn
+esc="$(printf '%s' "$name" | sed -e 's/[|&\\]/\\&/g')"
 conf=/etc/shairport-sync.conf
 [ -f "$conf" ] || exit 0
-sed -i -E "s|^(\s*name\s*=\s*)\"[^\"]*\"|\1\"${name}\"|" "$conf"
+sed -i -E "s|^(\s*name\s*=\s*)\"[^\"]*\"|\1\"${esc}\"|" "$conf"
 systemctl try-restart shairport-sync.service

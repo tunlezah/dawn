@@ -12,7 +12,7 @@ from typing import Any
 import yaml
 from pydantic import ValidationError
 
-from .schema import DawnConfig
+from .schema import DawnConfig, clean_device_name
 
 log = logging.getLogger("dawn.config")
 
@@ -36,7 +36,23 @@ def _read_yaml(path: Path) -> dict[str, Any]:
     if not isinstance(data, dict):
         raise ValueError(f"{path}: top level must be a mapping")
     migrate(data)
+    tidy_names(data, str(path))
     return data
+
+
+def tidy_names(data: dict[str, Any], where: str) -> None:
+    """The names in a config file or a backup, with what a name may not hold taken out (in place).
+
+    The API refuses such a name. A file is not refused over one: it may be older than the rule or edited by hand, and
+    a section that fails validation at start-up runs on its defaults, which for `general` means the time zone too."""
+    for section, fallback in (("general", "Dawn"), ("airplay", None), ("bluetooth", None)):
+        sec = data.get(section)
+        if not isinstance(sec, dict) or not isinstance(sec.get("name"), str):
+            continue
+        name = clean_device_name(sec["name"]) or fallback
+        if name != sec["name"].strip():
+            log.warning("%s: %s.name holds characters a name cannot (or is too long); using %r", where, section, name)
+        sec["name"] = name
 
 
 def migrate(data: dict[str, Any]) -> bool:
