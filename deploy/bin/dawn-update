@@ -88,8 +88,10 @@ branch_ok() {
   [ "${#1}" -le 100 ] || return 1
   case "$1" in ''|[!A-Za-z0-9_]*|*..*|*[!A-Za-z0-9._/-]*) return 1;; esac
 }
+# Only the start of the file is read, and not for long: between the check and the read the dawn user could put a
+# link to /dev/zero or a pipe there, and root would read without end or wait for ever.
 if [ -z "$BRANCH" ] && [ -f "$BRANCH_FILE" ] && [ ! -L "$BRANCH_FILE" ]; then
-  BRANCH="$(LC_ALL=C sed -n 's/^DAWN_UPDATE_BRANCH=\([A-Za-z0-9_][A-Za-z0-9._/-]\{0,99\}\)$/\1/p' "$BRANCH_FILE" 2>/dev/null | head -n 1)"
+  BRANCH="$(timeout 5 head -c 512 -- "$BRANCH_FILE" 2>/dev/null | LC_ALL=C sed -n 's/^DAWN_UPDATE_BRANCH=\([A-Za-z0-9_][A-Za-z0-9._/-]\{0,99\}\)$/\1/p' | head -n 1)"
 fi
 BRANCH="${BRANCH:-main}"
 if ! branch_ok "$BRANCH"; then

@@ -379,6 +379,28 @@ class BluetoothConfig(StrictModel):
 # --------------------------------------------------------------------------- #
 WELLE_ARGS_MAX = 32
 _WELLE_ARG = re.compile(r"[A-Za-z0-9_.,:+=/@-]{1,64}")
+BRANCH_PATTERN = r"^[A-Za-z0-9_][A-Za-z0-9._/-]{0,99}$"
+_BRANCH = re.compile(BRANCH_PATTERN)
+
+
+def plain_welle_args(v: list[str]) -> list[str]:
+    """welle-cli arguments as they are kept: each item split at spaces (the shell did that anyway), every argument a
+    plain token. ValueError otherwise. They reach welle-cli through a systemd EnvironmentFile and an unquoted shell
+    expansion (dab.env, dawn-dab.service): a line break there adds a variable to the unit's environment, and quotes,
+    `$` or `*` mean something to systemd or the shell."""
+    args = [tok for a in v for tok in a.split(" ") if tok]
+    if len(args) > WELLE_ARGS_MAX:
+        raise ValueError(f"at most {WELLE_ARGS_MAX} welle-cli arguments")
+    for a in args:
+        if not _WELLE_ARG.fullmatch(a):
+            raise ValueError(f"welle-cli argument {a!r}: only letters, digits and _ . , : + = / @ - are allowed (at most 64 characters)")
+    return args
+
+
+def branch_name_ok(v: str) -> bool:
+    """A git branch name as dawn-core and (as root) dawn-update hand it to git: it never starts like an option and
+    holds no `..`. deploy/bin/dawn-update applies the same rule to what it reads."""
+    return _BRANCH.fullmatch(v) is not None and ".." not in v
 
 
 class DabConfig(StrictModel):
@@ -424,19 +446,9 @@ class DabConfig(StrictModel):
     @field_validator("welle_args", mode="before")
     @classmethod
     def _plain_args(cls, v: object) -> object:
-        """The arguments reach welle-cli through a systemd EnvironmentFile and an unquoted shell expansion (dab.env,
-        dawn-dab.service): a line break there adds a variable to the unit's environment, and quotes, `$` or `*` mean
-        something to systemd or the shell. Each item is split at spaces (the shell did that anyway) and every
-        argument must then be a plain token."""
         if not isinstance(v, list) or not all(isinstance(a, str) for a in v):
             return v  # left for pydantic to refuse
-        args = [tok for a in v for tok in a.split(" ") if tok]
-        if len(args) > WELLE_ARGS_MAX:
-            raise ValueError(f"at most {WELLE_ARGS_MAX} welle-cli arguments")
-        for a in args:
-            if not _WELLE_ARG.fullmatch(a):
-                raise ValueError(f"welle-cli argument {a!r}: only letters, digits and _ . , : + = / @ - are allowed (at most 64 characters)")
-        return args
+        return plain_welle_args(v)
 
 
 # --------------------------------------------------------------------------- #
@@ -629,7 +641,7 @@ class SystemConfig(StrictModel):
     update_repo_dir: str = Field("/opt/dawn", description="Git checkout used by the software updater.")
     # a git branch name: it is passed to git (by dawn-core and, as root, by dawn-update), so it never starts like an
     # option and holds no `..`
-    update_branch: str = Field("main", pattern=r"^[A-Za-z0-9_][A-Za-z0-9._/-]{0,99}$")
+    update_branch: str = Field("main", pattern=BRANCH_PATTERN)
     update_quiet_minutes: int = Field(
         60, ge=0, le=720,
         description="No software update while an alarm, a snooze or a nap is on, or when the next alarm (or its light wake) is due within this many minutes.",
@@ -641,7 +653,7 @@ class SystemConfig(StrictModel):
     @field_validator("update_branch")
     @classmethod
     def _no_dotdot(cls, v: str) -> str:
-        if ".." in v:
+        if not branch_name_ok(v):
             raise ValueError("a branch name cannot contain '..'")
         return v
 

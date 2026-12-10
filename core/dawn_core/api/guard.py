@@ -47,30 +47,47 @@ def host_name(header: str) -> str:
     return h
 
 
-def _in_hotspot_net(addr: str | None) -> bool:
+def _addr(addr: str | None) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
     try:
         ip = ipaddress.ip_address(addr or "")
     except ValueError:
-        return False
+        return None
     if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:  # a dual-stack socket reports ::ffff:10.42.0.7
-        ip = ip.ipv4_mapped
-    return ip in HOTSPOT_NET
+        return ip.ipv4_mapped
+    return ip
 
 
-def from_hotspot(ctx: DawnContext, client: str) -> bool:
-    """Is this request from a device on the clock's own setup hotspot?
+def _in_hotspot_net(addr: str | None) -> bool:
+    ip = _addr(addr)
+    return ip is not None and ip in HOTSPOT_NET
 
-    An address in the hotspot's range says yes. The one exception is a clock that is itself an ordinary, online
-    member of a network using that range (a laptop sharing its connection through NetworkManager hands out
-    10.42.0.x too): there those addresses are the home network. Anything unclear counts as the hotspot, for
-    example the minutes after dawn-core restarted while NetworkManager kept the hotspot up."""
+
+def from_hotspot(ctx: DawnContext, client: str, server: str | None = None) -> bool:
+    """Is this request from a device on the clock's own setup hotspot? `client` is where it came from and `server`
+    the address of the clock it arrived on, when the web server says (uvicorn does; behind a proxy on the box that
+    is 127.0.0.1, which tells nothing).
+
+    An address in the hotspot's range says yes while the hotspot is up, and whenever the request arrived on the
+    hotspot's own address: that also covers the minutes after dawn-core restarted while NetworkManager kept the
+    hotspot up. The exception is a clock that is itself an ordinary member of a network using that range (a laptop
+    sharing its connection through NetworkManager hands out 10.42.0.x too): there those addresses are the home
+    network, the clock is reached on its own address in it, and that must go on working when the internet is down
+    and the clock no longer counts as online. Anything still unclear counts as the hotspot."""
     if not _in_hotspot_net(client):
         return False
     net = ctx.store.state.system.network
-    if net.hotspot_active:
+    if net.hotspot_active or _addr(server) == _addr(HOTSPOT_IP):
         return True
-    member = net.online and net.ip != HOTSPOT_IP and _in_hotspot_net(net.ip)
+    if _in_hotspot_net(server):
+        return False  # it arrived on the clock's own address in such a network
+    member = net.ip != HOTSPOT_IP and _in_hotspot_net(net.ip)
     return not member
+
+
+def arrived_on(request: Request) -> str | None:
+    """The clock's address this request came in on, as the web server reports it (None when it does not)."""
+    server = request.scope.get("server")
+    return str(server[0]) if server and server[0] else None
 
 
 class HostCheck:
@@ -148,7 +165,7 @@ def install_guard(app: FastAPI, ctx: DawnContext) -> HostCheck:
         if path.startswith("/api/") and request.method not in ("GET", "HEAD", "OPTIONS") and request.headers.get(CLIENT_HEADER) != "1":
             return JSONResponse({"detail": "This request needs the X-Dawn-Client header (sent by Dawn's own web pages)."}, status_code=403)
         # every path, not only /api/: nothing else takes a change, and a path that merely looks different must not pass
-        if request.method not in ("GET", "HEAD", "OPTIONS") and path not in HOTSPOT_MAY and from_hotspot(ctx, client):
+        if request.method not in ("GET", "HEAD", "OPTIONS") and path not in HOTSPOT_MAY and from_hotspot(ctx, client, arrived_on(request)):
             return JSONResponse({"detail": HOTSPOT_REFUSAL}, status_code=403)
         return await call_next(request)
 

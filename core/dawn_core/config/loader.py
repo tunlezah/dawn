@@ -12,7 +12,7 @@ from typing import Any
 import yaml
 from pydantic import ValidationError
 
-from .schema import DawnConfig, clean_device_name
+from .schema import DabConfig, DawnConfig, branch_name_ok, clean_device_name, plain_welle_args
 
 log = logging.getLogger("dawn.config")
 
@@ -53,6 +53,33 @@ def tidy_names(data: dict[str, Any], where: str) -> None:
         if name != sec["name"].strip():
             log.warning("%s: %s.name holds characters a name cannot (or is too long); using %r", where, section, name)
         sec["name"] = name
+
+
+def tidy_plain(data: dict[str, Any], where: str) -> list[str]:
+    """The decoder's arguments and the update branch in a config file or a backup, put back to their defaults when
+    they are not the plain values these two settings now have to be (in place). Returns the names of those it put
+    back.
+
+    The API refuses such a value. A file read at start-up and a backup are not refused over one: they may be older
+    than the rule, and a section that fails validation at start-up runs on its defaults as a whole, which for `dab`
+    and `system` means the tuned channel, the unit names and the watchdog too. A value of the wrong type is left for
+    validation to report."""
+    changed: list[str] = []
+    dab = data.get("dab")
+    if isinstance(dab, dict) and isinstance(dab.get("welle_args"), list) and all(isinstance(a, str) for a in dab["welle_args"]):
+        try:
+            plain_welle_args(dab["welle_args"])
+        except ValueError as e:
+            default = list(DabConfig().welle_args)
+            log.warning("%s: dab.welle_args is not usable (%s); using the default %s", where, e, default)
+            dab["welle_args"] = default
+            changed.append("dab.welle_args")
+    system = data.get("system")
+    if isinstance(system, dict) and isinstance(system.get("update_branch"), str) and not branch_name_ok(system["update_branch"]):
+        log.warning("%s: system.update_branch %r is not a branch name Dawn hands to git; using main", where, system["update_branch"][:120])
+        system["update_branch"] = "main"
+        changed.append("system.update_branch")
+    return changed
 
 
 def migrate(data: dict[str, Any]) -> bool:
@@ -108,7 +135,8 @@ def load_config_lenient(path: Path | None = None) -> tuple[DawnConfig, str | Non
         log.error("%s cannot be read (%s); running with the default configuration", p, error)
         return DawnConfig(), f"{error}; the whole file is replaced by the defaults"
     good: dict[str, Any] = {}
-    dropped: list[str] = []
+    # two values that had to become plain are put back alone, not with their whole section
+    dropped: list[str] = tidy_plain(data, str(p))
     for key, value in data.items():
         if key not in DawnConfig.model_fields:
             dropped.append(key)

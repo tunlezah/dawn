@@ -9,7 +9,7 @@ from sqlmodel import delete, select
 
 from .. import __version__
 from ..config import DawnConfig, policy
-from ..config.loader import tidy_names
+from ..config.loader import tidy_names, tidy_plain
 from ..context import DawnContext
 from ..db.models import KV, AlarmRow, DabEnsembleRow, DabServiceRow, PresetRow
 
@@ -48,6 +48,7 @@ async def restore_backup(ctx: DawnContext, doc: dict[str, Any], *, kept: list[st
     cfg_doc = doc.get("config") or {}
     if isinstance(cfg_doc, dict):
         tidy_names(cfg_doc, "backup")  # a backup from before the name rule is restored, not refused
+        tidy_plain(cfg_doc, "backup")  # ...and so is one from before decoder arguments and the branch had to be plain
         cfg_doc = policy.unmask(ctx.config, cfg_doc)  # a backup carries no PIN: this clock keeps the one it has
     cfg = DawnConfig.model_validate(cfg_doc)
     for r in doc.get("db", {}).get("alarms") or []:
@@ -67,9 +68,8 @@ async def restore_backup(ctx: DawnContext, doc: dict[str, Any], *, kept: list[st
             counts[name] = len(rows)
         kv = doc.get("db", {}).get("kv")
         if isinstance(kv, dict):
+            kv = {k: v for k, v in kv.items() if not str(k).startswith("auth.")}  # secrets are this clock's own
             for k, v in kv.items():
-                if k.startswith("auth."):
-                    continue
                 row = s.get(KV, k)
                 if row is None:
                     s.add(KV(key=k, value=str(v)))

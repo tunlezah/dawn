@@ -683,16 +683,17 @@ async def test_from_the_setup_hotspot_only_wifi_can_be_set_up(app, monkeypatch) 
             assert r.status_code == 200, (addr, r.text)
 
     # nothing says the hotspot is up (dawn-core restarted while NetworkManager kept it): still the hotspot
-    for state in ((False, False, None), (False, True, "192.168.1.42"), (False, False, "10.42.0.57"), (False, True, "10.42.0.1")):
+    for state in ((False, False, None), (False, True, "192.168.1.42"), (False, True, "10.42.0.1")):
         hotspot(*state)
         async with client(app, HOTSPOT_CLIENT) as c:
             await refused(c)
-    # ...unless the clock is itself an online member of a network that uses the same addresses
-    hotspot(False, True, "10.42.0.57")
-    async with client(app, HOTSPOT_CLIENT) as c:
-        r = await c.patch("/api/config", json={"general": {"name": "Shared laptop network"}})
-        assert r.status_code == 200, r.text
-        await c.patch("/api/config", json={"general": {"name": before["general"]["name"]}})
+    # ...unless the clock is itself a member of a network that uses the same addresses (with or without internet)
+    for state in ((False, True, "10.42.0.57"), (False, False, "10.42.0.57")):
+        hotspot(*state)
+        async with client(app, HOTSPOT_CLIENT) as c:
+            r = await c.patch("/api/config", json={"general": {"name": "Shared laptop network"}})
+            assert r.status_code == 200, r.text
+            await c.patch("/api/config", json={"general": {"name": before["general"]["name"]}})
 
     # the one thing the hotspot is for
     hotspot(True, False, "10.42.0.1")
@@ -1017,7 +1018,7 @@ async def test_a_pin_guess_or_cookie_that_is_not_ascii_is_just_wrong(app) -> Non
 
 
 async def test_a_proxy_on_the_box_is_not_the_kiosk(app) -> None:
-    """The kiosk (Chromium on the clock) is let in without the PIN because it comes from the loopback address. So does
+    """DAWN-08. The kiosk (Chromium on the clock) is let in without the PIN because it comes from the loopback address. So does
     everything `tailscale serve` or another reverse proxy on the box passes on; those say so in a header."""
     from dawn_core.api.auth import PROXY_HEADERS
 
@@ -1078,7 +1079,7 @@ async def test_every_answer_says_not_in_a_frame(app, monkeypatch) -> None:
         check(r, "refused: name")
 
 
-# ---- DAWN-08: playlists stay in the media directory ----------------------------------------------------------------
+# ---- DAWN-13: playlists stay in the media directory, and a stream is a network stream ---------------------------------
 def test_a_playlist_name_stays_inside_the_media_directory(tmp_path: Path) -> None:
     from dawn_core.audio.sources import PlaylistSource, playlist_files, playlist_name_ok
 
@@ -1134,7 +1135,6 @@ async def test_a_playlist_outside_the_media_directory_is_not_played(app, tmp_pat
     assert audio.arbiter.slot("user") is None
 
 
-# ---- DAWN-13: a stream is a network stream --------------------------------------------------------------------------
 def test_only_network_streams_are_played_as_urls() -> None:
     from dawn_core.audio.sources import UrlSource, check_stream_url
 
@@ -1287,3 +1287,174 @@ def test_sudo_is_not_asked_whether_a_unit_is_running() -> None:
         for m in re.finditer(r"is-active", src.read_text()):
             line = src.read_text()[: m.end()].splitlines()[-1]
             assert "sudo" not in line, (src, line)
+
+
+# ---- after the reviews of DAWN-03, DAWN-04a and DAWN-05 --------------------------------------------------------------
+def test_a_file_from_before_the_stricter_rules_keeps_its_sections(tmp_path: Path, caplog) -> None:
+    """Decoder arguments and the update branch must now be plain. A config.yaml written before that with a value the
+    rule refuses would fail validation, and the lenient loader then puts the *whole* section back to its defaults
+    (the DAB channel, the unit names, the watchdog...). Such a value alone goes back to its default instead, and
+    Diagnostics names it."""
+    from dawn_core.config.loader import load_config, load_config_lenient
+
+    p = tmp_path / "config.yaml"
+    p.write_text(yaml.safe_dump({"dab": {"welle_args": ["-w", "8000", "--odd=$(id)"], "default_channel": "12B", "service_name": "my-dab", "gain": 30},
+                                 "system": {"update_branch": "feature#1", "update_quiet_minutes": 30, "log_tail_lines": 500, "watchdog": False}}))
+    cfg, error = load_config_lenient(p)
+    assert error and error.endswith("the defaults are used for: dab.welle_args, system.update_branch"), error
+    assert cfg.dab.welle_args == DawnConfig().dab.welle_args == ["-w", "8000"]
+    assert (cfg.dab.default_channel, cfg.dab.service_name, cfg.dab.gain) == ("12B", "my-dab", 30)  # the rest of the section is the owner's
+    assert cfg.system.update_branch == "main"
+    assert (cfg.system.update_quiet_minutes, cfg.system.log_tail_lines, cfg.system.watchdog) == (30, 500, False)
+    assert "dab.welle_args" in caplog.text and "system.update_branch" in caplog.text  # and the log says so
+    with pytest.raises(ValueError):  # a hand edit while dawn-core runs is checked as strictly as the API (the reload keeps the previous config)
+        load_config(p)
+    # a section with another mistake in it still goes back to its defaults as a whole, the rest stays
+    p.write_text(yaml.safe_dump({"dab": {"welle_args": ["--odd=$(id)"], "default_channel": "12B", "no_such_key": 1},
+                                 "system": {"update_branch": "feature#1", "update_quiet_minutes": 30}}))
+    cfg, error = load_config_lenient(p)
+    assert error and error.endswith("the defaults are used for: dab.welle_args, system.update_branch, dab"), error
+    assert cfg.dab.default_channel == DawnConfig().dab.default_channel and cfg.system.update_quiet_minutes == 30
+
+    # values the rules accept are read as they are
+    p.write_text(yaml.safe_dump({"dab": {"welle_args": ["-w 8000", "-C", "1", "-P"]}, "system": {"update_branch": "claude/fix-1.2_x"}}))
+    cfg, error = load_config_lenient(p)
+    assert error is None and cfg.dab.welle_args == ["-w", "8000", "-C", "1", "-P"] and cfg.system.update_branch == "claude/fix-1.2_x"
+    # a value of the wrong kind is a mistake in the file, reported as before
+    p.write_text(yaml.safe_dump({"dab": {"welle_args": "-w 8000", "default_channel": "12B"}, "system": {"update_branch": ["main"]}}))
+    cfg, error = load_config_lenient(p)
+    assert error and error.endswith("the defaults are used for: dab, system"), error
+    # and over the network the rules are the rules
+    for bad in ({"dab": {"welle_args": ["--odd=$(id)"]}}, {"system": {"update_branch": "feature#1"}}, {"system": {"update_branch": "a..b"}}):
+        with pytest.raises(ValueError):
+            DawnConfig.model_validate(bad)
+
+
+async def test_a_backup_from_before_the_stricter_rules_restores(app) -> None:
+    ctx = app.state.ctx
+    args = list(ctx.config.dab.welle_args)
+    async with client(app) as c:
+        backup = (await c.get("/api/system/backup")).json()
+        backup["config"]["dab"]["welle_args"] = ["-w", "8000", "--odd=$(id)"]
+        backup["config"]["system"]["update_branch"] = "feature#1"
+        backup["config"]["general"]["name"] = "From the backup"
+        r = await c.post("/api/system/restore", json=backup)
+        assert r.status_code == 200, r.text
+    assert ctx.config.general.name == "From the backup"
+    assert ctx.config.dab.welle_args == args and ctx.config.system.update_branch == "main"
+
+
+async def test_a_backup_brings_no_secrets_of_another_clock(app) -> None:
+    ctx = app.state.ctx
+    net = quiet_network(app)
+    pw = net.hotspot_password()
+    async with client(app) as c:
+        assert (await c.post("/api/auth/login", json={})).status_code == 200  # makes the signing secret
+        secret = ctx.db.get("auth.secret")
+        assert secret
+        backup = (await c.get("/api/system/backup")).json()
+        assert not [k for k in backup["db"]["kv"] if k.startswith("auth.")]
+        backup["db"]["kv"] = {"auth.hotspot_password": "chosen-by-someone-else", "auth.secret": "0" * 64, "auth.anything": "x", "test.note": "kept"}
+        r = await c.post("/api/system/restore", json=backup)
+        assert r.status_code == 200, r.text
+        assert r.json()["restored"]["kv"] == 1  # what was written, not what was offered
+    assert ctx.db.get("auth.hotspot_password") == pw == net.hotspot_password()
+    assert ctx.db.get("auth.secret") == secret and ctx.db.get("auth.anything") is None
+    assert ctx.db.get("test.note") == "kept"
+
+
+def arriving_at(app, server: str, addr: tuple[str, int] = HOTSPOT_CLIENT) -> AsyncClient:
+    """A client whose requests arrive on the clock's address `server` (a server passes that on with each request)."""
+    return AsyncClient(transport=ASGITransport(app=app, client=addr), base_url=f"http://{server}:8080", headers={"X-Dawn-Client": "1"})
+
+
+async def test_the_hotspot_is_told_by_where_a_request_arrived(app) -> None:
+    """10.42.0.x is also what a laptop sharing its connection hands out. A clock on such a network is reached on its
+    own address there (10.42.0.57, say), never on the hotspot's 10.42.0.1: its owner must not be shut out when the
+    internet is down and the clock no longer knows whether it is online."""
+    ctx = app.state.ctx
+    net = quiet_network(app)
+    st = ctx.store.state.system.network
+
+    def state(active: bool, online: bool, ip: str | None) -> None:
+        net.hotspot_active = st.hotspot_active = active
+        st.online, st.ip = online, ip
+
+    async def may_change(server: str, addr: tuple[str, int] = HOTSPOT_CLIENT) -> bool:
+        async with arriving_at(app, server, addr) as c:
+            assert (await c.get("/api/state")).status_code == 200
+            r = await c.post("/api/face/wake")
+            assert r.status_code in (200, 403), r.text
+            return r.status_code == 200
+
+    unknown = ((False, False, None), (False, True, "192.168.1.42"), (False, False, "10.42.0.57"), (False, True, "10.42.0.57"))
+    for s in unknown:
+        state(*s)
+        # on the hotspot's own address: the hotspot, whatever the clock believes (dawn-core restarted, NetworkManager kept it up)
+        assert not await may_change("10.42.0.1"), s
+        assert not await may_change("[::ffff:10.42.0.1]"), s
+        # on the clock's own address in a network that uses the range: the home network, online or not
+        assert await may_change("10.42.0.57"), s
+        assert await may_change("[::ffff:10.42.0.57]"), s
+    # while the hotspot is up everything from its range is the hotspot, wherever it arrived
+    state(True, False, "10.42.0.1")
+    for server in ("10.42.0.1", "10.42.0.57", "192.168.1.42", "dawn.local", "127.0.0.1"):
+        assert not await may_change(server), server
+    # where it arrived is not known (a proxy on the box passes requests on from 127.0.0.1): by what the clock knows
+    for server in ("dawn.local", "127.0.0.1", "192.168.1.42"):
+        state(False, False, None)
+        assert not await may_change(server), server
+        state(False, True, "192.168.1.42")
+        assert not await may_change(server), server
+        state(False, True, "10.42.0.57")
+        assert await may_change(server), server
+    # and none of this is about anyone outside the range
+    state(True, False, "10.42.0.1")
+    for server in ("10.42.0.1", "192.168.1.42", "dawn.local"):
+        assert await may_change(server, LAN) and await may_change(server, KIOSK)
+
+
+async def test_pin_guesses_from_the_hotspot_share_one_allowance(app) -> None:
+    """Five wrong PINs a minute per address is no limit for someone on the hotspot, who can take any of its 253
+    addresses in turn. Everyone on the hotspot shares one allowance; the home network is counted as before."""
+    ctx = app.state.ctx
+    net = quiet_network(app)
+    await set_pin(app, PIN)
+    net.hotspot_active = ctx.store.state.system.network.hotspot_active = True
+    codes = []
+    for i in range(8):
+        async with client(app, (f"10.42.0.{20 + i}", 40000)) as c:
+            codes.append((await c.post("/api/auth/login", json={"pin": "0000"})).status_code)
+    assert codes == [401] * 5 + [429] * 3
+    async with client(app, ("10.42.0.99", 40000)) as c:  # the right PIN waits as well, from there
+        assert (await c.post("/api/auth/login", json={"pin": PIN})).status_code == 429
+    async with client(app, LAN) as c:  # the home network has its own count per address
+        assert (await c.post("/api/auth/login", json={"pin": "0000"})).status_code == 401
+        assert (await c.post("/api/auth/login", json={"pin": PIN})).status_code == 200
+    async with client(app, KIOSK) as c:
+        assert (await c.get("/api/config")).status_code == 200
+
+
+@needs_shell
+def test_the_updater_reads_only_the_start_of_its_file(tmp_path: Path) -> None:
+    """The file is the dawn user's, the reader is root: a file without end (a link to /dev/zero put there after the
+    check) must not be read into memory. A branch name is in the first line; nothing further in is looked at."""
+    run, marker = run_updater(tmp_path, "x" * 3_000_000 + "\nDAWN_UPDATE_BRANCH=late\n")
+    assert branch_used(run) == "main" and not marker.exists(), run.stdout[-300:]
+    run, _ = run_updater(tmp_path, "# a comment\n\nDAWN_UPDATE_BRANCH=claude/x-1\n" + "y" * 3_000_000)
+    assert branch_used(run) == "claude/x-1"
+    script = (ROOT / "deploy" / "bin" / "dawn-update").read_text()
+    line = next(ln for ln in script.splitlines() if "DAWN_UPDATE_BRANCH=" in ln and "sed" in ln)
+    assert re.search(r"head -c \d+ ", line) and '"$BRANCH_FILE" 2>/dev/null |' in line  # sed never opens the file itself
+
+
+@needs_shell
+def test_dawn_core_writes_the_branch_file_the_way_the_updater_reads_it(tmp_path: Path) -> None:
+    from dawn_core.system.update import branch_file_text
+
+    for branch in ("main", "claude/dawn-security-fixes-b81heb", "v0.5.x", "release/2026-12", "a" * 100):
+        cfg = DawnConfig.model_validate({"system": {"update_branch": branch}})
+        text = branch_file_text(cfg)
+        assert text == f"DAWN_UPDATE_BRANCH={branch}\n"
+        run, _ = run_updater(tmp_path, text)
+        assert branch_used(run) == branch, run.stdout[-300:]

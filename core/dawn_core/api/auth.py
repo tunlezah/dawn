@@ -24,7 +24,7 @@ from fastapi.responses import JSONResponse
 from starlette.requests import HTTPConnection
 
 from ..context import DawnContext
-from .guard import LoginLimiter
+from .guard import LoginLimiter, arrived_on, from_hotspot
 
 COOKIE = "dawn_session"
 EXEMPT_PREFIXES = ("/api/auth/", "/api/health", "/assets", "/face", "/static", "/manifest.webmanifest", "/sw.js")
@@ -92,6 +92,8 @@ def install_auth(app: FastAPI, ctx: DawnContext) -> None:
     async def login(body: dict, request: Request) -> JSONResponse:
         pin = ctx.config.web.auth.pin
         addr = request.client.host if request.client else "?"
+        if from_hotspot(ctx, addr, arrived_on(request)):
+            addr = "the setup hotspot"  # one allowance for all of it: a device there can take any of its 253 addresses in turn
         wait = limiter.locked(addr)
         if wait:
             return JSONResponse({"ok": False, "detail": f"Too many wrong PINs; try again in {wait:.0f} s."}, status_code=429,
