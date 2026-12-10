@@ -916,8 +916,14 @@ changed).
   on its defaults so that one typo cannot keep the alarms from starting. The default for the PIN is "none", which
   turned a typo under `web:` into an open clock. The sign-in settings are salvaged first; a PIN that is set but
   cannot be read (a list, `yes`) is replaced for that run by one nobody knows, and the journal says so: the owner
-  edited the file over SSH and can correct it there, and the clock's own screen never needs the PIN. A file that
-  cannot be parsed at all still gives the defaults, PIN included: there is nothing to tell whether one was set.
+  edited the file over SSH and can correct it there, and the clock's own screen never needs the PIN. That stand-in
+  is never written to the file: a save of anything else would have replaced the owner's PIN with it for good, so the
+  file keeps what it has. A PIN written without quotes is the characters in the file, not YAML's number for them
+  (`0123` is 83 to YAML). A PIN set in a section that is written twice counts even when the last copy has none. A
+  file that cannot be parsed at all still gives the defaults; when a line under `auth:` in it sets a `pin:` (other
+  settings are called `pin` too, the GPIO ones), the control page is closed with a stand-in and no save touches the
+  file, because there is no PIN of the owner's to write back. With no such line the clock is as open as it was: the
+  owner of a clock without a PIN must not be shut out of the web UI by a typo.
 - **Restore and `PUT` do not remove a PIN by leaving it out.** A backup carries no PIN, so "no PIN in the document"
   cannot mean "remove it" there; for `PUT` an explicit `pin: null` does, a missing key does not.
 - **Streams by scheme, playlists by name, neither by resolving.** `url:` sources are limited to network schemes

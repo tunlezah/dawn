@@ -6,9 +6,11 @@ import asyncio
 import datetime
 import logging
 import os
+import re
 import secrets
 import stat
 from collections.abc import Awaitable, Callable
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
@@ -20,6 +22,9 @@ from .schema import DabConfig, DawnConfig, branch_name_ok, clean_device_name, pl
 log = logging.getLogger("dawn.config")
 
 DEFAULT_PATH = "/etc/dawn/config.yaml"
+# what reading a config file can raise besides a validation error: not YAML, not text, a directory, nested a few
+# thousand levels deep, `version: .inf`. None of them may keep dawn-core, and with it every alarm, from starting.
+UNREADABLE = (ValueError, yaml.YAMLError, OSError, RecursionError, OverflowError)
 CONFIG_VERSION = 2  # 2: alarms stop an hour after the first sound (the old default of 30 min becomes 60)
 
 
@@ -65,43 +70,106 @@ def _auth_of(data: dict[str, Any]) -> dict[str, Any] | None:
     return auth if isinstance(auth, dict) else None
 
 
-def _pin_as_written(text: str) -> str | None:
-    """The characters of web.auth.pin as the file has them, when it is one plain value written without quotes."""
+def _pin_nodes(text: str, every: bool = False) -> list[yaml.Node]:
+    """Where the file writes web.auth.pin. A key written twice counts once for YAML, the last time: that one alone
+    is returned, or with `every` each of them, in the order of the file."""
     try:
-        node = yaml.compose(text, Loader=yaml.SafeLoader)
-    except yaml.YAMLError:
-        return None
+        nodes: list[yaml.Node] = [yaml.compose(text, Loader=yaml.SafeLoader)]
+    except UNREADABLE:
+        return []
     for key in ("web", "auth", "pin"):
-        if not isinstance(node, yaml.MappingNode):
-            return None
-        found = None
-        for k, v in node.value:
-            if isinstance(k, yaml.ScalarNode) and k.value == key:
-                found = v  # written twice, the last one counts: as it does for the loader
-        node = found
-    if isinstance(node, yaml.ScalarNode) and node.style is None:
-        return str(node.value)
-    return None
+        found: list[yaml.Node] = []
+        for node in nodes:
+            if isinstance(node, yaml.MappingNode):
+                found += [v for k, v in node.value if isinstance(k, yaml.ScalarNode) and k.value == key]
+        nodes = found if every else found[-1:]
+    return nodes
+
+
+def _sets_a_pin(node: yaml.Node) -> bool:
+    if not isinstance(node, yaml.ScalarNode):
+        return True  # a list, a mapping: not a PIN, and not "no PIN" either
+    if node.tag == "tag:yaml.org,2002:null":
+        return False
+    if node.tag == "tag:yaml.org,2002:bool":
+        return node.value.lower() in ("yes", "true", "on")
+    return node.value != ""
 
 
 def tidy_pin(data: dict[str, Any], where: str, text: str = "") -> None:
-    """A PIN written in the file without quotes is a number to YAML (or a date, or a time), and that is not a valid
-    PIN: validation refused it, and at start-up that put the whole `web` section back to its defaults, PIN included,
-    so the clock came up with none. The PIN is the characters as the file (`text`) has them, in place: not YAML's
-    reading of them, which is 83 for `0123` and 750 for `12:30`. `pin: no` (false to YAML) is no PIN.
+    """The PIN as the file means it (in place).
+
+    Written without quotes it is a number to YAML (or a date, or a time), and that is not a valid PIN: validation
+    refused it, and at start-up that put the whole `web` section back to its defaults, PIN included, so the clock
+    came up with none. The PIN is the characters as the file (`text`) has them: not YAML's reading of them, which is
+    83 for `0123` and 750 for `12:30`. `pin: no` (false to YAML) is no PIN.
+
+    `web:`, `auth:` or `pin:` written twice is not an error to YAML: the last one counts, and when that one has no
+    PIN the clock was open although the file sets one. A PIN set anywhere in the file is not undone that way.
 
     The value is never logged."""
     auth = _auth_of(data)
-    if auth is None:
-        return
-    pin = auth.get("pin")
-    if pin is False:
-        auth["pin"] = None
-    elif isinstance(pin, int | float | datetime.date) and not isinstance(pin, bool):
-        written = _pin_as_written(text)
-        if written:  # else it stays what it is, which validation refuses: no PIN is accepted until it is corrected
-            auth["pin"] = written
+    pin = auth.get("pin") if auth is not None else None
+    if auth is not None and pin is False:
+        pin = auth["pin"] = None
+    if pin in (None, ""):
+        if "pin" not in text:
+            return
+        written = [n for n in _pin_nodes(text, every=True) if _sets_a_pin(n)]
+        if not written:
+            return
+        node = written[-1]
+        value = yaml.safe_load(yaml.serialize(node))  # as the loader reads it: `yes` is still not a PIN
+        if isinstance(node, yaml.ScalarNode) and not isinstance(value, bool):
+            value = str(node.value)  # the characters written, quoted or not
+        web = data.get("web") if isinstance(data.get("web"), dict) else {}
+        data["web"] = {**web, "auth": {**(auth or {}), "pin": value}}
+        log.warning("%s: web.auth.pin is written more than once and the last of them sets no PIN; the PIN that is set there counts. Leave one of them.", where)
+    elif auth is not None and isinstance(pin, int | float | datetime.date) and not isinstance(pin, bool):
+        node = next(iter(_pin_nodes(text)), None)
+        if isinstance(node, yaml.ScalarNode) and node.style is None and node.value:
+            # else it stays what it is, which validation refuses: no PIN is accepted until it is corrected
+            auth["pin"] = str(node.value)
             log.warning("%s: web.auth.pin is written without quotes; the PIN is the characters as they are written there. Put it in quotes.", where)
+
+
+_AUTH_LINE = re.compile(r"(?:^|[\s{,])auth[ \t]*:(.*)$")
+_PIN_LINE = re.compile(r"^[ \t]*pin[ \t]*:(.*)$")
+_PIN_INLINE = re.compile(r"\bpin[ \t]*:([^,}#]*)")
+_NO_PIN = ("", "null", "~", "no", "false", "off", "''", '""')
+
+
+def looks_closed(path: Path) -> bool:
+    """For a file YAML cannot read at all: does it look as if it sets a PIN (an `auth:` line with a `pin:` under or
+    in it that has a value)? Then the clock must not start open because of a slip elsewhere in the file. (Other
+    settings are called `pin` too, the GPIO ones: only the one under `auth:` is meant.)"""
+    try:
+        lines = path.read_bytes().decode("utf-8", errors="replace").splitlines()
+    except OSError:
+        return False
+
+    def is_set(value: str) -> bool:
+        return value.split(" #")[0].strip().lower() not in _NO_PIN
+
+    def indent(line: str) -> int:
+        return len(line.expandtabs()) - len(line.expandtabs().lstrip())
+
+    for i, line in enumerate(lines):
+        m = _AUTH_LINE.search(line.split("#")[0])
+        if m is None:
+            continue
+        inline = _PIN_INLINE.search(m.group(1))  # auth: {pin: "1234"}
+        if inline is not None and is_set(inline.group(1)):
+            return True
+        for under in lines[i + 1:]:
+            if not under.strip() or under.lstrip().startswith("#"):
+                continue
+            if indent(under) <= indent(line):
+                break
+            pin = _PIN_LINE.match(under)
+            if pin is not None and is_set(pin.group(1)):
+                return True
+    return False
 
 
 def keep_pin(web: Any) -> tuple[dict[str, Any] | None, str, str | None]:
@@ -174,7 +242,7 @@ def migrate(data: dict[str, Any]) -> bool:
         return False
     try:
         version = int(data.get("version", 1))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return False  # left for validation to report
     if version >= CONFIG_VERSION:
         return False
@@ -192,7 +260,7 @@ def _file_version(path: Path) -> int | None:
         with path.open("r", encoding="utf-8") as f:
             data = yaml.safe_load(f)
         return int(data.get("version", 1)) if isinstance(data, dict) and data else None
-    except (OSError, ValueError, TypeError, yaml.YAMLError):
+    except (*UNREADABLE, TypeError):
         return None
 
 
@@ -203,7 +271,22 @@ def load_config(path: Path | None = None) -> DawnConfig:
     return DawnConfig.model_validate(data)
 
 
+def load_tidied(path: Path | None = None) -> tuple[DawnConfig, list[str]]:
+    """Load and validate as `load_config` does, but for the decoder's arguments and the update branch: when they are
+    not the plain values they now have to be, they are put back to their defaults, and named in the second value.
+
+    For a file edited while dawn-core runs. Start-up reads such a file this way (it may be older than the rule);
+    were a later edit of the same file refused over the same two values, its owner could change nothing by hand
+    until they had found them."""
+    p = path or config_path()
+    data = _read_yaml(p)
+    put_back = tidy_plain(data, str(p))
+    return DawnConfig.model_validate(data), put_back
+
+
 PIN_UNREAD = "web.auth.pin cannot be read, so no PIN is accepted until it is corrected in the file"
+FILE_UNREAD = "config.yaml sets a PIN that cannot be used as the file is: no PIN is accepted, and nothing is saved to the file, until it is corrected"
+UNPARSED = object()  # stands where the file's own PIN would, when the file as a whole could not be read
 
 
 def load_config_lenient(path: Path | None = None) -> tuple[DawnConfig, str | None]:
@@ -221,16 +304,20 @@ def load_at_start(path: Path | None = None) -> tuple[DawnConfig, str | None, tup
     read at all gives the defaults.
 
     The third value is None unless the file sets a PIN that cannot be read: then it is the PIN nobody knows that
-    stands in for it and the value the file has. The stand-in is for this run only and is never written to the file
-    (`ConfigManager._write`)."""
+    stands in for it and the value the file has (`UNPARSED` when the file as a whole cannot be read, but looks as
+    if it sets a PIN). The stand-in is for this run only and is never written to the file (`ConfigManager._write`)."""
     p = path or config_path()
     try:
         return load_config(p), None, None
-    except (ValidationError, ValueError, yaml.YAMLError) as e:
+    except (ValidationError, *UNREADABLE) as e:
         error = str(e).strip().splitlines()[0] if str(e).strip() else type(e).__name__
     try:
         data = _read_yaml(p)
-    except (ValueError, yaml.YAMLError, OSError):
+    except UNREADABLE:
+        if looks_closed(p):  # a clock its owner had closed does not open over a slip in the file
+            stand_in = secrets.token_urlsafe(18)
+            log.error("%s cannot be read (%s); running with the default configuration. It sets a PIN: no PIN is accepted until it is corrected", p, error)
+            return DawnConfig.model_validate({"web": {"auth": {"pin": stand_in}}}), f"{error}; the whole file is replaced by the defaults. {FILE_UNREAD}", (stand_in, UNPARSED)
         log.error("%s cannot be read (%s); running with the default configuration", p, error)
         return DawnConfig(), f"{error}; the whole file is replaced by the defaults", None
     good: dict[str, Any] = {}
@@ -241,7 +328,7 @@ def load_at_start(path: Path | None = None) -> tuple[DawnConfig, str | None, tup
     stand_in: str | None = None
     for key, value in data.items():
         if key not in DawnConfig.model_fields:
-            dropped.append(key)
+            dropped.append(str(key))  # `1: 2` is a key too
             continue
         try:
             DawnConfig.model_validate({key: value})
@@ -263,8 +350,17 @@ def load_at_start(path: Path | None = None) -> tuple[DawnConfig, str | None, tup
         dropped[dropped.index("web")] = note
     what = ", ".join(dropped) or "nothing"
     log.error("%s is invalid (%s); running with the defaults for: %s", p, error, what)
-    unread = (stand_in, (_auth_of(data) or {}).get("pin")) if stand_in is not None else None
-    return cfg, f"{error}; the defaults are used for: {what}", unread
+    if stand_in is not None:
+        return cfg, f"{error}; the defaults are used for: {what}", (stand_in, (_auth_of(data) or {}).get("pin"))
+    if not cfg.web.auth.pin and looks_closed(p):
+        # the file sets a PIN, but not where it is read as one (`auth:` moved out of `web:` by a slip in the
+        # indentation, `web:` gone): as for a file that cannot be read at all
+        stand_in = secrets.token_urlsafe(18)
+        doc = cfg.model_dump(mode="json")
+        doc["web"]["auth"]["pin"] = stand_in
+        log.error("%s sets a PIN where it is not read as one: no PIN is accepted until it is corrected", p)
+        return DawnConfig.model_validate(doc), f"{error}; the defaults are used for: {what}. {FILE_UNREAD}", (stand_in, UNPARSED)
+    return cfg, f"{error}; the defaults are used for: {what}", None
 
 
 class _Dumper(yaml.SafeDumper):
@@ -311,7 +407,11 @@ def write_config(cfg: DawnConfig, path: Path | None = None, *, unread_pin: Any =
     else:
         # the file keeps the permissions it has (it holds the PIN: an owner who closed it to other accounts on the box
         # keeps it closed), and the copy being written is never more open than that
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        # ...nor one left by a write that was cut short, or put there by another account: with the file's own
+        # permissions (read-only, say) it could not be opened again, and no later save would go through
+        with suppress(FileNotFoundError):
+            tmp.unlink()
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             os.fchmod(fd, mode)
             f.write(text)
@@ -401,17 +501,18 @@ class ConfigManager:
 
     async def reload(self) -> bool:
         try:
-            new = load_config(self.path)
-        except (ValidationError, ValueError, yaml.YAMLError) as e:
+            new, put_back = load_tidied(self.path)
+        except (ValidationError, *UNREADABLE) as e:
             self.last_error = explain(e)
             log.error("config reload failed, keeping previous config: %s", self.last_error)
             self._report(self.last_error)
             return False
-        self.last_error = None
+        # as at start-up: the file is used, and says which of its values are not
+        self.last_error = f"not usable as written; the defaults are used for: {', '.join(put_back)}" if put_back else None
         self._unread_pin = None
         old, self.config = self.config, new
         log.info("config reloaded from %s", self.path)
-        self._report(None)
+        self._report(self.last_error)
         await self._notify(old, new)
         return True
 
@@ -423,6 +524,11 @@ class ConfigManager:
         brightness). The file keeps what it has until a PIN is set or the file is corrected."""
         held = self._unread_pin
         if held is not None and new.web.auth.pin == held[0]:
+            if held[1] is UNPARSED:
+                # the file cannot be read, or sets its PIN where it is not read as one: there is no PIN of its
+                # owner's to write back, so it is left as it is, for its owner to correct. The change is in use until
+                # dawn-core restarts.
+                return FILE_UNREAD
             write_config(new, self.path, unread_pin=held[1])
             return PIN_UNREAD
         self._unread_pin = None

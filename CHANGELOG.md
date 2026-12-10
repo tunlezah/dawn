@@ -39,8 +39,8 @@ under *Known limits* and *Not in this release*.
   `Origin`: it must be the host and port the socket itself is opened to, or be listed in `web.cors_origins`. (Not
   "any name of the clock": `localhost` and `10.42.0.1` are among those, and in a visitor's browser they are the
   visitor's own machine.) Clients that are not browsers send no `Origin` and are unaffected. A refused page is logged
-  once. Only the kiosk on the box counts as *the face* for the supervisor; a face page open elsewhere is
-  `face-remote`.
+  once in ten minutes, and no more than twenty such lines are written in ten minutes. Only the kiosk on the box
+  counts as *the face* for the supervisor; a face page open elsewhere is `face-remote`.
 - **The PIN is never sent back** (DAWN-07, DAWN-11). A PIN that is set reads `********` in `GET /api/config`, the YAML
   view, the answers to `PATCH` and `PUT`, and in backups; `********` coming in means "as it is", and is not accepted
   as a PIN itself. The reason a hand edit or a restore was refused no longer quotes the values it refused (the PIN
@@ -51,9 +51,16 @@ under *Known limits* and *Not in this release*.
   which YAML reads as a number) started the clock with no PIN. The sign-in settings are now kept when the rest of the
   section is not, an unquoted PIN is the characters as they are written (`0123` is 0123, not the 83 YAML reads in
   it), and a PIN that cannot be read at all closes the control page until the file is corrected; the file keeps what
-  its owner wrote until then, whatever else is saved. Restoring a backup, or a `PUT` that does not mention the PIN,
-  never removes it. `config.yaml` keeps the permissions it has when dawn-core rewrites it, and text holding one of the
+  its owner wrote until then, whatever else is saved. A PIN is not undone by `web:`, `auth:` or `pin:` being
+  written a second time without one (YAML takes the last and says nothing). A file YAML cannot read at all (a tab, a
+  quote left open) still runs on the defaults, but when it can be seen to set a PIN the control page is closed and
+  nothing is saved over the file until it is corrected. Restoring a backup, or a `PUT` that does not mention the
+  PIN, never removes it. `config.yaml` keeps the permissions it has when dawn-core rewrites it, the copy being
+  written is closed to other accounts and is never a file left there by anyone else, and text holding one of the
   three characters YAML takes for line breaks (U+0085, U+2028, U+2029) is read back as it was written.
+- **Every file starts the clock.** Reading `config.yaml` raised for a few files (`version: .inf`, a key that is a
+  number, a few thousand levels of nesting, a directory in its place) and dawn-core did not start, and with it no
+  alarm. They are reported like any other mistake in the file.
 - **A reverse proxy on the box is not the kiosk** (DAWN-08). The kiosk needs no PIN because it connects from
   127.0.0.1; so does everything `tailscale serve`, Caddy or nginx on the clock passes on, for anyone. A request from
   127.0.0.1 that carries a proxy's headers (`X-Forwarded-*`, `Forwarded`, `X-Real-IP`, `Via`, `Tailscale-*`,
@@ -78,14 +85,20 @@ under *Known limits* and *Not in this release*.
   one, set `network.hotspot.password`.
 - Everyone signed in with the PIN signs in once more after this update. A backup carries no PIN and restoring one
   never changes the PIN of the clock it is restored to (a backup made before 0.6.0 still brings the PIN it holds).
-- A `config.yaml` or backup with a name, decoder arguments or an update branch the new rules refuse is still read: the
-  name is cleaned, the other two go back to their defaults, and the log says so.
+- A `config.yaml` or backup with a name, decoder arguments or an update branch the new rules refuse is still read, at
+  start-up and when the file is edited while dawn-core runs: the name is cleaned, the other two go back to their
+  defaults, and the log and Diagnostics say so until the file is corrected or a setting is saved.
+- Requests that were accepted and are now refused. Through the API: a name with `"`, `\`, a control character or more
+  than 63 characters, decoder arguments that are not plain words, an update branch that is not a plain branch name
+  (`.hidden`, `a..b`), a DAB channel that is not a channel name (422); an installer-only setting (403); any change
+  but Wi-Fi setup from the hotspot (403). Playing or saving a `url:` that is not `http`, `https`, `rtsp`, `rtmp(s)`
+  or `mms` (400 when played, 422 when saved): that leaves out `udp://` and `rtp://`, which are network streams too.
 - A web page on another origin that opens the WebSocket or shows the clock in a frame (a dashboard of your own) must
   be listed in `web.cors_origins`, as it already had to be to call the API. So must the clock's own address behind a
   proxy that changes the `Host` header (nginx, unless told `proxy_set_header Host $host;`).
 - A new alarm or preset with a `url:` that is not a network stream is refused when it is saved (422, with the
-  reason). One that is already stored can still be edited; to play a local file, put it in `audio.media_dir` and
-  choose it as a playlist.
+  reason, which the alarm editor and the Radio page now show, keeping what was typed). One that is already stored
+  can still be edited; to play a local file, put it in `audio.media_dir` and choose it as a playlist.
 - Next and previous preset pass over a preset that cannot be played (a refused address, a playlist that is gone)
   instead of failing on it at every press. The sleep timer answers 400 with the reason, not 500, when what played
   last cannot be played.
@@ -102,6 +115,10 @@ under *Known limits* and *Not in this release*.
 - The firewall on welle-cli's page relies on systemd's cgroup filter. On a kernel without it systemd only warns:
   `systemctl show dawn-dab -p IPAddressDeny` and a request to port 7979 from another machine tell.
 - `config.yaml` and the database are still created readable by every account on the clock.
+- Whoever may change settings (anyone on the network when no PIN is set, anyone signed in when one is) can set a new
+  PIN without knowing the current one, and can read and set a hotspot password chosen in `network.hotspot.password`
+  (the one the clock makes for itself is not in the configuration).
+- A `config.yaml` that cannot be read at all, and in which no PIN can be seen, runs on the defaults as before.
 
 ### Not in this release
 Reported, and left for later because they need the hardware or a design decision: who owns `/opt/dawn` and the

@@ -15,6 +15,7 @@ import asyncio
 import json
 import logging
 import time
+from collections import deque
 from urllib.parse import urlsplit
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
@@ -25,20 +26,42 @@ log = logging.getLogger("dawn.ws")
 router = APIRouter()
 SEND_TIMEOUT_S = 2.0
 FACE, REMOTE_FACE = "face", "face-remote"
-_refused: dict[str, float] = {}  # origin -> when it was last logged
+class RefusalLog:
+    """Says in the log that a page was turned away from the live connection (the browser tells its page nothing):
+    once in ten minutes per origin, and no more than twenty times in ten minutes in all. The Origin header is
+    whatever a client that is not a browser cares to send, and each handshake with a new one would be a line in the
+    journal."""
+
+    EVERY_S = 600.0
+
+    def __init__(self) -> None:
+        self.origins: dict[str, float] = {}  # origin -> when it was last logged
+        self.lines: deque[float] = deque(maxlen=20)  # when the last lines were logged, whatever the origin
+        self.left_out_at = -1e9  # when it was last said that lines are being left out
+
+    def note(self, origin: str, host: str) -> None:
+        now = time.monotonic()
+        key = origin[:200]
+        if now - self.origins.get(key, -1e9) < self.EVERY_S:
+            return
+        if len(self.lines) == self.lines.maxlen and now - self.lines[0] < self.EVERY_S:
+            if self.left_out_at < self.lines[0]:  # once for each such stretch
+                self.left_out_at = now
+                log.warning("more pages are being refused the live connection; they are not listed for the next minutes")
+            return
+        while len(self.origins) >= 50:
+            del self.origins[min(self.origins, key=self.origins.__getitem__)]  # the one not heard from for longest
+        self.origins[key] = now
+        self.lines.append(now)
+        log.warning("a page at %r was refused the live connection: it is not a page of this clock as it was asked for (%r). "
+                    "If it is yours (a dashboard, or the clock behind a proxy that changes Host), list it in web.cors_origins.", key, host[:200])
+
+
+refusals = RefusalLog()
 
 
 def note_refused(origin: str, host: str) -> None:
-    """Say once in ten minutes per origin that a page was turned away (the browser tells its page nothing)."""
-    now = time.monotonic()
-    key = origin[:200]
-    if now - _refused.get(key, -1e9) < 600:
-        return
-    if len(_refused) >= 50:
-        _refused.clear()
-    _refused[key] = now
-    log.warning("a page at %r was refused the live connection: it is not a page of this clock as it was asked for (%r). "
-                "If it is yours (a dashboard, or the clock behind a proxy that changes Host), list it in web.cors_origins.", key, host[:200])
+    refusals.note(origin, host)
 
 
 def origin_ok(origin: str | None, host: str | None, cors_origins: list[str]) -> bool:

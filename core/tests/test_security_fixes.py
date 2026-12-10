@@ -1508,7 +1508,7 @@ def test_a_pin_written_as_a_number_is_still_a_pin(tmp_path: Path, caplog) -> Non
     assert "web.auth.pin is written without quotes" in caplog.text and "4821" not in caplog.text
     # the PIN is the characters written, not what YAML reads in them: 0123 is 83 to YAML (octal), 12:30 is 750 (base
     # 60), 0x1F is 31, and 2026-12-10 is a date. The owner types what the file says.
-    as_written = ("0123", "1_000", "12:30", "0x1F", "+12", "1.50", "2026-12-10", "2026-12-10 07:30:00", "0999", "abc", "007")
+    as_written = ("0123", "1_000", "12:30", "0x1F", "+12", "1.50", "2026-12-10", "2026-12-10 07:30:00", "0999", "abc", "007", "0", "0.0", "0000")
     for text in as_written:
         write_web(p, f"  auth:\n    pin: {text}\n")
         cfg, error = load_config_lenient(p)
@@ -1599,6 +1599,247 @@ def test_what_is_written_to_the_file_is_what_is_read_back(tmp_path: Path) -> Non
     assert back.network.hotspot.password == "\x85" * 8
 
 
+async def test_a_hand_edit_is_taken_on_a_clock_whose_file_has_an_old_value(tmp_path: Path) -> None:
+    """A file written before the decoder's arguments and the update branch had to be plain values starts with the
+    defaults for those two. A later edit of the same file, of anything else, was refused over them: its owner could
+    change nothing by hand until they had found the two values. The edit is taken as the file is at start-up."""
+    p = tmp_path / "config.yaml"
+
+    def write(name: str, dab: str = "  welle_args: ['-c', '--odd=$(id)']\n", branch: str = ".hidden/branch") -> None:
+        p.write_text(f"version: 2\ngeneral:\n  name: {name}\ndab:\n  default_channel: 9B\n{dab}system:\n  update_branch: {branch}\n")
+
+    write("Bedside")
+    mgr = ConfigManager(p)
+    default_args = DawnConfig().dab.welle_args
+    assert mgr.config.general.name == "Bedside" and mgr.config.dab.default_channel == "9B"
+    assert mgr.config.dab.welle_args == default_args and mgr.config.system.update_branch == "main"
+    assert mgr.last_error and "dab.welle_args" in mgr.last_error and "system.update_branch" in mgr.last_error
+    told: list[str | None] = []
+    mgr.on_error(told.append)
+    write("Kitchen")
+    assert await mgr.reload()
+    assert mgr.config.general.name == "Kitchen" and mgr.config.dab.default_channel == "9B"
+    assert mgr.config.dab.welle_args == default_args and mgr.config.system.update_branch == "main"  # still not used
+    assert mgr.last_error and "dab.welle_args" in mgr.last_error and "system.update_branch" in mgr.last_error and "$(id)" not in mgr.last_error
+    assert told == [mgr.last_error]
+    # anything else that is wrong is refused as before, and the configuration in use stays
+    write("Hall", dab="  welle_args: 5\n")
+    assert not await mgr.reload() and mgr.config.general.name == "Kitchen" and "dab.welle_args" in (mgr.last_error or "")
+    # corrected, nothing is said any more
+    write("Hall", dab="  welle_args: ['-c', '-T']\n", branch="main")
+    assert await mgr.reload() and mgr.last_error is None and told[-1] is None
+    assert mgr.config.general.name == "Hall" and mgr.config.dab.welle_args == ["-c", "-T"]
+
+
+EXAMPLE = Path(__file__).resolve().parents[2] / "config" / "config.example.yaml"
+BREAKS = (b"\n\tbroken: [\n", b"\nname: 'no end\n", b"\n---\nsecond: document\n", b"\ncaf\xe9: 1\n", b"\nnul: \x00\n", b"\n}{\n")
+
+
+async def test_a_file_that_cannot_be_read_does_not_open_a_closed_clock(tmp_path: Path) -> None:
+    """A file YAML cannot read at all (a tab, a quote left open, a byte that is not UTF-8) gives the defaults, and the
+    defaults have no PIN: a slip anywhere in the file opened a clock its owner had closed. When the file looks as if
+    it sets a PIN, no PIN is accepted until it is corrected, and the file is left alone for its owner to correct."""
+    from dawn_core.config.loader import FILE_UNREAD
+
+    p = tmp_path / "config.yaml"
+    text = EXAMPLE.read_bytes()
+    assert b"\n    pin: null\n" in text and b"pin: 23" in text  # the PIN, and a setting that is only called pin
+    closed = text.replace(b"\n    pin: null\n", b"\n    pin: '4821'   # the door code\n")
+    for slip in BREAKS:
+        p.write_bytes(closed + slip)
+        mgr = ConfigManager(p)
+        stand_in = mgr.config.web.auth.pin
+        assert stand_in and stand_in != "4821" and len(stand_in) >= 20, slip
+        assert mgr.last_error and FILE_UNREAD in mgr.last_error and "4821" not in mgr.last_error
+        # a save changes what is in use, and leaves the file as its owner wrote it
+        await mgr.update({"display": {"ambient_after_s": 5}})
+        assert p.read_bytes() == closed + slip and mgr.config.display.ambient_after_s == 5
+        assert mgr.config.web.auth.pin == stand_in and mgr.last_error == FILE_UNREAD
+        await mgr.replace(mgr.config.model_dump(mode="json"))
+        assert p.read_bytes() == closed + slip
+        # corrected: the PIN is the owner's again, and saves are saved
+        p.write_bytes(closed)
+        assert await mgr.reload() and mgr.config.web.auth.pin == "4821" and mgr.last_error is None
+        await mgr.update({"display": {"ambient_after_s": 7}})
+        on_disk = yaml.safe_load(p.read_text())
+        assert on_disk["web"]["auth"]["pin"] == "4821" and on_disk["display"]["ambient_after_s"] == 7
+    # the file can be read, but its PIN is not where one is read: `auth:` slipped out of `web:`, or `web:` is gone
+    start, end = closed.index(b"\n  auth:\n") + 1, closed.index(b"    session_hours: 720\n") + len(b"    session_hours: 720\n")
+    block = closed[start:end]
+    assert b"pin: '4821'" in block and closed.count(b"\nweb:\n") == 1
+    dedented = b"".join(line[2:] for line in block.splitlines(keepends=True))
+    moved = (closed.replace(block, dedented), closed.replace(b"\nweb:\n", b"\n"), closed.replace(b"\nweb:\n", b"\nwebb:\n"),
+             closed.replace(block, b"") + b"network:\n  auth:\n    pin: '4821'\n")
+    for doc in moved:
+        p.write_bytes(doc)
+        mgr = ConfigManager(p)
+        stand_in = mgr.config.web.auth.pin
+        assert stand_in and stand_in != "4821" and len(stand_in) >= 20, doc[-200:]
+        assert mgr.last_error and FILE_UNREAD in mgr.last_error and "4821" not in mgr.last_error
+        await mgr.update({"display": {"ambient_after_s": 5}})
+        assert p.read_bytes() == doc and mgr.config.web.auth.pin == stand_in and ConfigManager(p).config.web.auth.pin
+    # a clock with no PIN is as open as before, whatever else is called `pin` in its file, and its saves are saved
+    for slip in BREAKS:
+        p.write_bytes(text + slip)
+        mgr = ConfigManager(p)
+        assert mgr.config.web.auth.pin is None and mgr.last_error and "PIN" not in mgr.last_error, slip
+        await mgr.update({"display": {"ambient_after_s": 5}})
+        assert yaml.safe_load(p.read_text())["display"]["ambient_after_s"] == 5 and mgr.last_error is None
+    for doc in (text.replace(b"\nweb:\n", b"\n"), text.replace(b"\nweb:\n", b"\nwebb:\n"), text + b"auth:\n  pin: null\n"):
+        p.write_bytes(doc)
+        mgr = ConfigManager(p)
+        assert mgr.config.web.auth.pin is None and mgr.last_error and "PIN" not in mgr.last_error
+
+
+def test_what_looks_like_a_pin_in_a_file_that_cannot_be_read(tmp_path: Path) -> None:
+    from dawn_core.config.loader import looks_closed
+
+    p = tmp_path / "config.yaml"
+    yes = ("web:\n  auth:\n    pin: '1234'\n", "web:\n  auth:\n    pin: 1234 # door\n", "web:\n  auth: {pin: \"1\"}\n", "web: {auth: {session_hours: 3, pin: abc}}\n",
+           "web:\n\tauth:\n\t\tpin: 1234\n", "web:\n  auth:\n    # the code\n\n    session_hours: 3\n    pin: [1, 2]\n", "auth:\n  pin: yes\n", "web:\n  auth:\n    pin : 9\n")
+    no = ("", "pin: 23\n", "web:\n  auth:\n    pin: null\n", "web:\n  auth:\n    pin:\n", "web:\n  auth:\n    pin: ~  # none\n", "web:\n  auth:\n    pin: no\n",
+          "web:\n  auth:\n    pin: ''\n", "web:\n  auth: {pin: null, session_hours: 3}\n", "web:\n  auth:  # pin: 1234\n    pin: null\n",
+          "web:\n  auth:\n    session_hours: 3\ninputs:\n  button:\n    pin: 23\n", "web:\n  auth: {}\n  pin: 5\n", "# auth:\n#   pin: 1234\n", "author: x\npin: 5\n")
+    for text in yes:
+        p.write_text(text)
+        assert looks_closed(p), text
+    for text in no:
+        p.write_text(text)
+        assert not looks_closed(p), text
+    assert not looks_closed(tmp_path / "missing.yaml") and not looks_closed(tmp_path)
+
+
+def test_a_pin_is_not_undone_by_writing_its_section_twice(tmp_path: Path, caplog) -> None:
+    """`web:`, `auth:` or `pin:` written twice is not an error to YAML: the last one counts. When that one set no PIN
+    the clock started open, with nothing said, although its file sets a PIN."""
+    from dawn_core.config.loader import load_config, load_config_lenient
+
+    p = tmp_path / "config.yaml"
+    twice = ("web:\n  auth:\n    pin: '4821'\nweb:\n  port: 8090\n", "web:\n  port: 8090\n  auth:\n    pin: '4821'\n  auth:\n    session_hours: 12\n",
+             "web:\n  port: 8090\n  auth:\n    pin: '4821'\n    pin: null\n", "web:\n  port: 8090\n  auth:\n    pin: 4821\n    pin:\n",
+             "web: {auth: {pin: '4821'}}\nweb: {port: 8090}\n", "web:\n  auth:\n    pin: '4821'\nweb:\n  port: 8090\n  auth:\n    pin: no\n")
+    for text in twice:
+        p.write_text("version: 2\ngeneral:\n  name: Bedside\n" + text)
+        cfg, error = load_config_lenient(p)
+        assert error is None and cfg.web.auth.pin == "4821" and cfg.web.port == 8090 and cfg.general.name == "Bedside", text
+        assert load_config(p).web.auth.pin == "4821", text
+    assert "written more than once" in caplog.text and "4821" not in caplog.text
+    # the last one that sets a PIN is the PIN, as it always was
+    p.write_text("web:\n  auth:\n    pin: '1111'\n    pin: '4821'\nweb:\n  auth:\n    pin: '2222'\n")
+    assert load_config(p).web.auth.pin == "2222"
+    # one that cannot be read stays closed
+    for unread in ("[1, 2]", "yes", "{a: b}"):
+        p.write_text(f"web:\n  auth:\n    pin: {unread}\nweb:\n  port: 8090\n")
+        cfg, error = load_config_lenient(p)
+        assert error and cfg.web.auth.pin and len(cfg.web.auth.pin) >= 20 and cfg.web.port == 8090, unread
+    # and a file that sets none has none
+    for text in ("web:\n  auth:\n    pin: null\n    pin: ~\n", "web:\n  auth:\n    pin: no\nweb:\n  auth:\n    pin: ''\n", "inputs:\n  snooze_button:\n    pin: 23\nweb:\n  port: 8090\n"):
+        p.write_text(text)
+        cfg, _error = load_config_lenient(p)
+        assert cfg.web.auth.pin in (None, ""), text
+
+
+async def test_no_file_keeps_dawn_core_from_starting(tmp_path: Path) -> None:
+    """Reading the file raised for a few of them (`version: .inf`, a few thousand levels of nesting, a directory in
+    its place): dawn-core did not start, and with it no alarm."""
+    p = tmp_path / "config.yaml"
+    huge = "0x" + "f" * 5000
+    files = ("version: .inf\n", "version: -.inf\n", "version: .nan\n", "version: 1e999\n", "a: " + "[" * 3000 + "]" * 3000 + "\n", f"web:\n  auth:\n    pin: {huge}\n",
+             "\x00", "- a\n- b\n", "just text", "web: [1, 2]\n", "? [a]\n: b\n", "web:\n  auth: 5\n", "1: 2\n", "version: [1]\n")
+    for text in files:
+        p.write_text(text)
+        mgr = ConfigManager(p)
+        assert isinstance(mgr.config, DawnConfig), text[:40]
+        p.write_text(text + "\n# edited\n")
+        await mgr.reload()  # refused or taken, never raised: the watcher that calls it must go on running
+        assert isinstance(mgr.config, DawnConfig), text[:40]
+    p.write_text(f"web:\n  auth:\n    pin: {huge}\n")
+    assert ConfigManager(p).config.web.auth.pin == huge  # a number too long to print is still the characters written
+    p.unlink()
+    p.mkdir()
+    mgr = ConfigManager(p)
+    assert mgr.config == DawnConfig() and mgr.last_error
+    assert not await mgr.reload() and mgr.last_error
+
+
+def test_a_write_that_was_cut_short_does_not_spoil_the_next(tmp_path: Path, monkeypatch) -> None:
+    """The copy being written is this write's own file: not one left by a write that was cut short (with the file's
+    read-only permissions it could not be opened again, and no later save went through), nor one another account put
+    there and holds open (it would read the next configuration, the PIN with it). And it is closed to other accounts
+    until it has the permissions of the file it replaces."""
+    import stat
+
+    from dawn_core.config.loader import load_config, write_config
+
+    p = tmp_path / "config.yaml"
+    write_config(DawnConfig(), p)
+    os.chmod(p, 0o440)
+    tmp = tmp_path / "config.yaml.tmp"
+    held = tmp_path / "held"
+    held.write_text("half a file")
+    os.chmod(held, 0o440)
+    os.link(held, tmp)  # the leftover, and somebody else's name for the same file
+    seen: list[int] = []
+    real = os.fchmod
+
+    def fchmod(fd: int, mode: int) -> None:
+        seen.append(stat.S_IMODE(os.fstat(fd).st_mode))
+        real(fd, mode)
+
+    monkeypatch.setattr(os, "fchmod", fchmod)
+    old_umask = os.umask(0)
+    try:
+        write_config(DawnConfig.model_validate({"general": {"name": "Kitchen"}, "web": {"auth": {"pin": PIN}}}), p)
+    finally:
+        os.umask(old_umask)
+    assert load_config(p).general.name == "Kitchen" and stat.S_IMODE(p.stat().st_mode) == 0o440 and not tmp.exists()
+    assert held.read_text() == "half a file"  # not written through
+    assert seen == [0o600]  # what the copy was open to before it was given the file's permissions
+
+
+def test_refused_pages_cannot_fill_the_journal(caplog, monkeypatch) -> None:
+    """A page that is turned away is logged once in ten minutes. The table of origins was emptied when it reached
+    fifty: fifty-one origins in turn were a line for every handshake. A client that is not a browser sends whatever
+    Origin it likes."""
+    import types
+
+    from dawn_core.api import ws
+
+    clock = [1000.0]
+    monkeypatch.setattr(ws, "time", types.SimpleNamespace(monotonic=lambda: clock[0], time=time.time))
+    monkeypatch.setattr(ws, "refusals", ws.RefusalLog())
+    table = ws.refusals.origins
+
+    def lines() -> int:
+        return sum(1 for r in caplog.records if r.name == "dawn.ws")
+
+    with caplog.at_level("WARNING", logger="dawn.ws"):
+        for i in range(5100):
+            ws.note_refused(f"http://evil{i % 51}.example", "dawn.local:8080")
+            clock[0] += 0.01
+        assert 1 <= lines() <= 21 and len(table) <= 50
+        assert caplog.text.count("are not listed") == 1  # and that is said, once
+        # an origin already told of is not told of again within ten minutes, the others' noise or not
+        clock[0] += 601
+        caplog.clear()
+        ws.note_refused("http://dashboard.lan", "dawn.local:8080")
+        ws.note_refused("http://dashboard.lan", "dawn.local:8080")
+        assert lines() == 1
+        clock[0] += 601
+        ws.note_refused("http://dashboard.lan", "dawn.local:8080")
+        assert lines() == 2
+        # over days the table holds the fifty heard from last
+        for i in range(300):
+            clock[0] += 601
+            ws.note_refused(f"http://page{i}.example", "dawn.local:8080")
+        assert len(table) == 50 and "http://page299.example" in table and "http://page0.example" not in table
+        # and neither the table nor a line holds more of an origin or a host than 200 characters
+        clock[0] += 601
+        caplog.clear()
+        ws.note_refused("http://" + "a" * 5000, "h" * 5000)
+        assert all(len(k) <= 200 for k in table) and len(caplog.records[-1].getMessage()) < 900
+
+
 def test_a_mistake_under_web_does_not_take_the_pin_away(tmp_path: Path, caplog) -> None:
     """A section that fails validation at start-up runs on its defaults. For `web` that included the PIN: one slip
     anywhere under `web:` opened a clock its owner had closed."""
@@ -1618,7 +1859,7 @@ def test_a_mistake_under_web_does_not_take_the_pin_away(tmp_path: Path, caplog) 
         assert cfg.web.auth.pin == PIN and cfg.web.auth.session_hours == 24 * 30 and error and PIN not in error, slip
     # a PIN that is set and cannot be read: nobody gets in from elsewhere until the file is corrected, and nothing says
     # what the stand-in is
-    for text in ("[4, 8, 2, 1]", "{a: 1}", "yes", "true", "On"):
+    for text in ("[4, 8, 2, 1]", "{a: 1}", "yes", "true", "On", "[]", "{}"):
         write_web(p, f"  port: 8090\n  auth:\n    pin: {text}\n")
         cfg, error = load_config_lenient(p)
         assert cfg.web.auth.pin and len(cfg.web.auth.pin) >= 20, text
@@ -1879,7 +2120,7 @@ async def test_a_page_of_another_site_is_refused_whoever_its_visitor_is(app, mon
     from dawn_core.api import ws
 
     on_a_real_clock(app, monkeypatch)
-    monkeypatch.setattr(ws, "_refused", {})
+    monkeypatch.setattr(ws, "refusals", ws.RefusalLog())
     async with Socket(app, KIOSK, host="localhost:8080", origin="http://evil.example") as s:
         assert s.code == 4403
     await set_pin(app, PIN)
@@ -2071,9 +2312,10 @@ async def test_a_sound_that_would_not_be_played_is_refused_when_it_is_saved(app)
         assert (await c.put(f"/api/presets/{pid}", json={"label": "Renamed", "source": "playlist:Jazz"})).status_code == 200
 
 
-async def test_the_check_before_an_alarm_says_its_sound_will_not_be_played(app) -> None:
+async def test_the_check_before_an_alarm_says_its_sound_will_not_be_played(app, monkeypatch) -> None:
     """Diagnostics shows what the next alarm will ring on. An address that is refused is known beforehand."""
     from dawn_core.alarms.service import AlarmService
+    from dawn_core.audio.service import AudioService
     from dawn_core.db.models import AlarmRow
 
     alarms = app.state.ctx.svc(AlarmService)
@@ -2082,3 +2324,7 @@ async def test_the_check_before_an_alarm_says_its_sound_will_not_be_played(app) 
     assert any("not a stream address" in p for p in problems) and not pending and start in ("chime", "buzzer"), (problems, start)
     problems, _, _ = await alarms._check(row, (7, "2026-12-14T06:30:00"), "url:http://radio.example/a.mp3")
     assert not any("not a stream address" in p for p in problems)
+    # with nothing to play to, the ring starts on the buzzer: a refused address does not move it up to the chime
+    monkeypatch.setattr(app.state.ctx.svc(AudioService), "has_output", lambda: False)
+    problems, _, start = await alarms._check(row, (7, "2026-12-14T06:30:00"), row.source)
+    assert start == "buzzer" and "no audio output found" in problems, (problems, start)
