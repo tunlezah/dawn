@@ -65,6 +65,9 @@ def _addr(addr: str | None) -> ipaddress.IPv4Address | ipaddress.IPv6Address | N
     return ip
 
 
+LOOPBACK = (ipaddress.ip_address("127.0.0.1"), ipaddress.ip_address("::1"))  # where the kiosk's requests come from
+
+
 def _in_hotspot_net(addr: str | None) -> bool:
     ip = _addr(addr)
     return ip is not None and ip in HOTSPOT_NET
@@ -83,10 +86,9 @@ def from_hotspot(ctx: DawnContext, client: str, server: str | None = None) -> bo
     network, the clock is reached on its own address in it, and that must go on working when the internet is down
     and the clock no longer counts as online. Anything still unclear counts as the hotspot."""
     if _addr(server) == _addr(HOTSPOT_IP):
-        # whatever address the device gave itself: the range is only what the hotspot hands out. A loopback address
-        # is a program on the clock itself, which the network cannot be
-        ip = _addr(client)
-        return not (ip is not None and ip.is_loopback)
+        # whatever address the device gave itself: the range is only what the hotspot hands out. The kiosk's address
+        # is a program on the clock itself, which nothing on a network can be
+        return _addr(client) not in LOOPBACK
     if not _in_hotspot_net(client):
         return False
     net = ctx.store.state.system.network

@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import hashlib
 import hmac
-import ipaddress
 import secrets
 import time
 
@@ -27,11 +26,10 @@ from starlette.requests import HTTPConnection
 
 from ..config import DawnConfig
 from ..context import DawnContext
-from .guard import LoginLimiter, _addr, arrived_on, from_hotspot
+from .guard import LOOPBACK, LoginLimiter, _addr, arrived_on, from_hotspot
 
 COOKIE = "dawn_session"
 EXEMPT_PREFIXES = ("/api/auth/", "/api/health", "/assets", "/face", "/static", "/manifest.webmanifest", "/sw.js")
-LOOPBACK = (ipaddress.ip_address("127.0.0.1"), ipaddress.ip_address("::1"))
 # what a reverse proxy adds to the requests it passes on: tailscale serve (X-Forwarded-*, Tailscale-*), Caddy
 # (X-Forwarded-*), nginx as usually set up (X-Real-IP, X-Forwarded-For), Cloudflare's tunnel (CF-Connecting-IP).
 # Chromium on the box sends none of them. A forwarder that adds nothing (nginx with a bare proxy_pass, a TCP forward)
