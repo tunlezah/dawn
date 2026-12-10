@@ -19,6 +19,7 @@ from httpx import ASGITransport, AsyncClient
 
 from dawn_core.app import create_app, file_under
 from dawn_core.config import ConfigManager
+from dawn_core.config.loader import dump_config
 from dawn_core.config.schema import NAME_MAX, DawnConfig, clean_device_name
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -136,8 +137,23 @@ def test_file_under_only_names_files_inside_the_root(tmp_path: Path) -> None:
         assert file_under(root, bad) is None, bad
 
 
+async def test_a_symlink_loop_in_the_web_root_is_not_an_error(app, web_root: Path, monkeypatch) -> None:
+    os.symlink("loop-b", web_root / "loop-a")
+    os.symlink("loop-a", web_root / "loop-b")
+    assert file_under(web_root.resolve(), "loop-a") is None
+    status, body, _ = await raw_get(app, "/loop-a")
+    assert status == 200 and body == (web_root / "index.html").read_bytes()
+
+    def resolve(self, strict=False):  # what Path.resolve() does with a loop before Python 3.13 (the Pi has 3.11)
+        raise RuntimeError(f"Symlink loop from {self}")
+
+    monkeypatch.setattr(Path, "resolve", resolve)
+    assert file_under(web_root, "loop-a") is None
+
+
 # ---- DAWN-01: the device name is data ---------------------------------------------------------------------------------
-GOOD_NAMES = ["Dawn", "Bedroom clock", "Mark's clock", "Kids & co", "a/b|c", "Zoë's Wecker", "réveil ☀️ 🌅", "Dawn (sim)", "#1", "100%", "x" * NAME_MAX, "$(id)", "`id`", "'quoted'"]
+GOOD_NAMES = ["Dawn", "Bedroom clock", "Mark's clock", "Kids & co", "a/b|c", "Zoë's Wecker", "réveil ☀️ 🌅", "Dawn (sim)", "#1", "100%", "x" * NAME_MAX, "$(id)", "`id`", "'quoted'",
+              "' " * 31 + "'"]  # 63 characters, 128 once YAML has doubled the quotes
 BAD_NAMES = ['Bedroom"; x', "back\\slash", "two\nlines", "tab\there", "bell\x07", "esc\x1b[0m", "n\x85el", "s\u2028ep", "x" * (NAME_MAX + 1), "", "   ", "\ufeffbom"]
 
 
@@ -170,8 +186,7 @@ async def test_names_are_validated_by_the_api(app) -> None:
 def test_every_accepted_name_is_written_to_yaml_on_one_line_without_escapes() -> None:
     """install.sh reads general.name back with grep: an accepted name is a plain or single-quoted scalar on one line."""
     for name in [*GOOD_NAMES, "123", "true", "null", "~", "- x", "a: b", "it''s", "'", "''", "a" * 31 + " " + "b" * 31]:
-        cfg = DawnConfig.model_validate({"general": {"name": name}})
-        text = yaml.safe_dump(cfg.model_dump(mode="json"), sort_keys=False, allow_unicode=True)
+        text = dump_config(DawnConfig.model_validate({"general": {"name": name}}))  # what dawn-core writes to config.yaml
         line = next(ln for ln in text.splitlines() if ln.startswith("  name:"))
         value = line.split(":", 1)[1].strip()
         assert not value.startswith('"') and "\\" not in value, (name, line)
@@ -211,9 +226,9 @@ needs_shell = pytest.mark.skipif(shutil.which("bash") is None or shutil.which("s
 SHAIRPORT_CONF = ROOT / "deploy" / "shairport-sync" / "shairport-sync.conf"
 
 
-def run_airplay_name(tmp_path: Path, name: str) -> tuple[subprocess.CompletedProcess[str], str, Path]:
-    """The real dawn-airplay-name on a copy of the shairport-sync config (only the config's path is changed), with
-    systemctl stubbed. Returns the run, the config's name line and a marker that a payload would create."""
+def airplay_lab(tmp_path: Path) -> tuple[Path, Path, Path]:
+    """The real dawn-airplay-name beside a copy of the shairport-sync config (only the config's path in it is
+    changed) and a systemctl that records its calls. Returns the script, the config and a marker a payload would create."""
     lab = tmp_path / "lab"
     lab.mkdir(exist_ok=True)
     conf = lab / "shairport-sync.conf"
@@ -221,19 +236,39 @@ def run_airplay_name(tmp_path: Path, name: str) -> tuple[subprocess.CompletedPro
     script = (ROOT / "deploy" / "bin" / "dawn-airplay-name").read_text()
     assert script.count("conf=/etc/shairport-sync.conf") == 1
     (lab / "dawn-airplay-name").write_text(script.replace("conf=/etc/shairport-sync.conf", f"conf={conf}"))
+    (lab / "dawn-airplay-name").chmod(0o755)
     (lab / "systemctl").write_text(f'#!/bin/sh\necho "$*" >>"{lab}/systemctl.log"\n')
     (lab / "systemctl").chmod(0o755)
+    (lab / "systemctl.log").unlink(missing_ok=True)
     marker = lab / "pwned"
     marker.unlink(missing_ok=True)
-    env = {**os.environ, "PATH": f"{lab}:{os.environ['PATH']}", "MARK": str(marker)}
-    r = subprocess.run(["bash", str(lab / "dawn-airplay-name"), name], env=env, capture_output=True, text=True, timeout=30, cwd=lab)
-    line = next(ln for ln in conf.read_text().splitlines() if re.match(r"\s*name\s*=", ln))
-    return r, line, marker
+    return lab / "dawn-airplay-name", conf, marker
+
+
+def conf_lines(conf: Path) -> list[str]:
+    """The file's lines with every byte kept (as Latin-1), split at newlines only: byte 0x85 is part of some UTF-8 characters."""
+    return conf.read_bytes().decode("latin-1").split("\n")
+
+
+def name_line(conf: Path) -> str:
+    return next(ln for ln in conf_lines(conf) if re.match(r"[ \t]*name[ \t]*=", ln))
+
+
+def other_lines(conf: Path) -> list[str]:
+    return [ln for ln in conf_lines(conf) if not re.match(r"[ \t]*name[ \t]*=", ln)]
+
+
+def run_airplay_name(tmp_path: Path, name: str | bytes, **env: str) -> tuple[subprocess.CompletedProcess[bytes], str, Path]:
+    """Run it with `name`. Returns the run, the config's name line (bytes as Latin-1) and the marker."""
+    script, conf, marker = airplay_lab(tmp_path)
+    environ = {**os.environ, "PATH": f"{script.parent}:{os.environ['PATH']}", "MARK": str(marker), **env}
+    r = subprocess.run(["bash", str(script), name], env=environ, capture_output=True, timeout=30, cwd=script.parent)
+    return r, name_line(conf), marker
 
 
 @needs_shell
 def test_the_airplay_name_script_treats_the_name_as_data(tmp_path: Path) -> None:
-    before = [ln for ln in SHAIRPORT_CONF.read_text().splitlines() if not re.match(r"\s*name\s*=", ln)]
+    before = other_lines(SHAIRPORT_CONF)
     payloads = ['Bedroom|;e touch "$MARK";#', "Bedroom|;e touch $MARK;#", "x|e touch $MARK\n", "a\ne touch $MARK", "a\\\ne touch $MARK\n#",
                 f"x|;w {tmp_path}/lab/pwned\n", '";\nrun_this_before_play_begins = "/bin/touch $MARK', "$(touch $MARK)", "`touch $MARK`"]
     for name in payloads:
@@ -241,33 +276,50 @@ def test_the_airplay_name_script_treats_the_name_as_data(tmp_path: Path) -> None
         assert r.returncode == 0, (name, r.stderr)
         assert not marker.exists(), f"the name {name!r} ran a command"
         assert line.count('"') == 2, (name, line)  # still one quoted string
-        conf = (tmp_path / "lab" / "shairport-sync.conf").read_text().splitlines()
-        assert [ln for ln in conf if not re.match(r"\s*name\s*=", ln)] == before, name  # nothing else in the file changed
+        assert other_lines(tmp_path / "lab" / "shairport-sync.conf") == before, name  # nothing else in the file changed
     # names keep every character a name may hold, exactly
     for name in GOOD_NAMES + ["pipe|pipe", "a & b", "&&&", "back/slash", "-n", "--help"]:
         r, line, _ = run_airplay_name(tmp_path, name)
-        assert r.returncode == 0 and re.match(r'\s*name\s*=\s*"(.*)";', line).group(1) == name, (name, line, r.stderr)
+        written = re.match(r'\s*name\s*=\s*"(.*)";', line).group(1).encode("latin-1").decode()
+        assert r.returncode == 0 and written == name, (name, line, r.stderr)
     assert 'name = "Dawn";' in run_airplay_name(tmp_path, "")[1]
     assert 'name = "Dawn";' in run_airplay_name(tmp_path, '"\\\n')[1]
-    assert (tmp_path / "lab" / "systemctl.log").read_text().splitlines()[-1] == "try-restart shairport-sync.service"
+    assert (tmp_path / "lab" / "systemctl.log").read_text().splitlines() == ["try-restart shairport-sync.service"]
+    # install.sh asks for the name only: it restarts shairport-sync itself, once, at its end
+    r, line, _ = run_airplay_name(tmp_path, "Quiet", DAWN_AIRPLAY_NO_RESTART="1")
+    assert r.returncode == 0 and 'name = "Quiet";' in line and not (tmp_path / "lab" / "systemctl.log").exists()
+    # bytes that are no text at all, in locales where a backslash can be half a character: still data, whatever the
+    # locale of the caller (the script works byte by byte)
+    raws = [b"caf\xe9|;e touch $MARK;#", b"\x81\\|;e touch $MARK;#", b"\x95\\&\\1|e touch $MARK", b"\xff\xfe|;e touch $MARK\n#", b"\xc2\x85|;e touch $MARK"]
+    for raw in raws:
+        for locale in ("C", "C.UTF-8", "ja_JP.SJIS", "zh_CN.GB18030", "zh_TW.BIG5"):
+            r, line, marker = run_airplay_name(tmp_path, raw, LC_ALL=locale, LANG=locale)
+            assert r.returncode == 0 and not marker.exists(), (raw, locale, r.stderr)
+            assert line.count('"') == 2 and "\\" not in line, (raw, locale, line)
+            assert other_lines(tmp_path / "lab" / "shairport-sync.conf") == before, (raw, locale)
+
+
+def install_sh_name_block() -> str:
+    """The lines of install.sh that read the name out of config.yaml and hand it to dawn-airplay-name."""
+    text = (ROOT / "deploy" / "install.sh").read_text()
+    m = re.search(r"^AIRPLAY_NAME=.*?^[^#\n]*/usr/local/bin/dawn-airplay-name [^\n]*$", text, re.S | re.M)
+    assert m, "install.sh no longer sets the AirPlay name through dawn-airplay-name"
+    # nothing read from the config file is spliced into a sed program any more
+    assert not re.search(r"sed [^\n]*\$\(grep[^\n]*config\.yaml", text)
+    return m.group(0)
 
 
 @needs_shell
 def test_install_sh_hands_the_name_over_as_an_argument(tmp_path: Path) -> None:
-    text = (ROOT / "deploy" / "install.sh").read_text()
-    m = re.search(r"^AIRPLAY_NAME=.*?^/usr/local/bin/dawn-airplay-name [^\n]*$", text, re.S | re.M)
-    assert m, "install.sh no longer sets the AirPlay name through dawn-airplay-name"
-    # nothing read from the config file is spliced into a sed program any more
-    assert not re.search(r"sed [^\n]*\$\(grep[^\n]*config\.yaml", text)
     lab = tmp_path / "lab"
     lab.mkdir()
     (lab / "capture").write_text('#!/bin/sh\nprintf "%s" "$1" >"$(dirname "$0")/got"\n')
     (lab / "capture").chmod(0o755)
-    block = m.group(0).replace("/etc/dawn/config.yaml", str(lab / "config.yaml")).replace("/usr/local/bin/dawn-airplay-name", str(lab / "capture"))
+    block = install_sh_name_block().replace("/etc/dawn/config.yaml", str(lab / "config.yaml")).replace("/usr/local/bin/dawn-airplay-name", str(lab / "capture"))
     marker = lab / "pwned"
     for name in [*GOOD_NAMES, "Dawn/;e touch $MARK;#", "Bedroom|;e touch $MARK;#", "it''s", "123", "true", "a: b"]:
-        (lab / "config.yaml").write_text(yaml.safe_dump({"version": 2, "general": {"name": name, "timezone": "UTC"}, "airplay": {"name": "other"}},
-                                                        sort_keys=False, allow_unicode=True))
+        # the file as dawn-core writes it
+        (lab / "config.yaml").write_text(dump_config(DawnConfig.model_validate({"general": {"name": name}, "airplay": {"name": "other"}})))
         r = subprocess.run(["bash", "-c", "set -euo pipefail\n" + block], env={**os.environ, "MARK": str(marker)}, capture_output=True, text=True, timeout=30)
         assert r.returncode == 0, (name, r.stderr)
         assert (lab / "got").read_text() == name, name
@@ -275,6 +327,30 @@ def test_install_sh_hands_the_name_over_as_an_argument(tmp_path: Path) -> None:
     (lab / "config.yaml").write_text("version: 2\n")  # no name at all
     subprocess.run(["bash", "-c", "set -euo pipefail\n" + block], check=True, timeout=30)
     assert (lab / "got").read_text() == "Dawn"
+
+
+@needs_shell
+def test_install_sh_with_a_hand_edited_config_file(tmp_path: Path) -> None:
+    """install.sh greps the file itself, so neither the schema nor the tidy-up has seen what it reads: a config.yaml
+    edited by hand (or by the dawn user) goes through the real script, and must stay data all the way."""
+    before = other_lines(SHAIRPORT_CONF)
+    single, double = "'", '"'
+    raw_lines = ["  name: x|;e touch $MARK;#", '  name: "x\\"|;e touch $MARK;#"', "  name: 'x\\|;e touch $MARK;#'", '  name: "a\\nb|;e touch $MARK;#"',
+                 "  name: $(touch $MARK)", "  name: `touch $MARK`", "  name: x&\\1", "  name: |", f"  name: {single * 4}", f"  name: {double}", f"  name: {single}",
+                 "  name: Dawn/;e touch $MARK;#", "  name: x\\", '  name: "; run_this_before_play_begins = "/bin/touch $MARK', "name:", "  name:    "]
+    for raw in raw_lines:
+        script, conf, marker = airplay_lab(tmp_path)
+        cfg = script.parent / "config.yaml"
+        cfg.write_text(f"version: 2\ngeneral:\n{raw}\n  timezone: UTC\n")
+        block = install_sh_name_block().replace("/etc/dawn/config.yaml", str(cfg)).replace("/usr/local/bin/dawn-airplay-name", str(script))
+        env = {**os.environ, "PATH": f"{script.parent}:{os.environ['PATH']}", "MARK": str(marker)}
+        r = subprocess.run(["bash", "-c", "set -euo pipefail\n" + block], env=env, capture_output=True, text=True, timeout=30, cwd=script.parent)
+        assert r.returncode == 0, (raw, r.stderr)
+        assert not marker.exists(), f"{raw!r} ran a command"
+        assert name_line(conf).count('"') == 2, (raw, name_line(conf))
+        assert other_lines(conf) == before, raw
+        # install.sh restarts shairport-sync itself, with the other services at its end: not here as well
+        assert not (script.parent / "systemctl.log").exists(), raw
 
 
 # ---- DAWN-03: settings that belong to the install -------------------------------------------------------------------

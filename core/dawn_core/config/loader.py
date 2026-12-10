@@ -129,7 +129,9 @@ def load_config_lenient(path: Path | None = None) -> tuple[DawnConfig, str | Non
 
 
 def dump_config(cfg: DawnConfig) -> str:
-    return yaml.safe_dump(cfg.model_dump(mode="json"), sort_keys=False, allow_unicode=True)
+    # width: no value is folded onto a second line. install.sh reads general.name with grep, one line at a time,
+    # and a name full of quotes is longer in YAML than its 63 characters.
+    return yaml.safe_dump(cfg.model_dump(mode="json"), sort_keys=False, allow_unicode=True, width=4096)
 
 
 def write_config(cfg: DawnConfig, path: Path | None = None) -> Path:

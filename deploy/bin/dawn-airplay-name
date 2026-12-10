@@ -5,7 +5,13 @@
 # The name is data from the web UI and this runs as root: nothing in it may become sed program text or end the
 # quoted string in the config file. So a quote, a backslash and every control character (a newline ends a sed
 # command) are dropped, and what is special in a sed replacement (the | delimiter, & and \) is escaped.
+# All of it byte by byte (LC_ALL=C): in a multibyte locale other than UTF-8 a \ can be the second byte of a
+# character, and tr, sed and the config file's reader would not agree on where characters begin.
+#
+#   dawn-airplay-name <name>
+#   DAWN_AIRPLAY_NO_RESTART=1 dawn-airplay-name <name>    write the name only (install.sh: it restarts later)
 set -euo pipefail
+export LC_ALL=C
 name="${1:-Dawn}"
 name="$(printf '%s' "$name" | tr -d '"\\' | tr -d '\000-\037\177')"
 [ -n "$name" ] || name=Dawn
@@ -13,4 +19,4 @@ esc="$(printf '%s' "$name" | sed -e 's/[|&\\]/\\&/g')"
 conf=/etc/shairport-sync.conf
 [ -f "$conf" ] || exit 0
 sed -i -E "s|^(\s*name\s*=\s*)\"[^\"]*\"|\1\"${esc}\"|" "$conf"
-systemctl try-restart shairport-sync.service
+[ -n "${DAWN_AIRPLAY_NO_RESTART:-}" ] || systemctl try-restart shairport-sync.service

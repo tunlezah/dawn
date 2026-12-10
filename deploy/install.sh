@@ -432,7 +432,8 @@ case "$AIRPLAY_NAME" in
   \"*\") AIRPLAY_NAME="${AIRPLAY_NAME#\"}"; AIRPLAY_NAME="${AIRPLAY_NAME%\"}";;
   "$SQ"*"$SQ") AIRPLAY_NAME="${AIRPLAY_NAME#"$SQ"}"; AIRPLAY_NAME="${AIRPLAY_NAME%"$SQ"}"; AIRPLAY_NAME="${AIRPLAY_NAME//"$SQ$SQ"/$SQ}";;
 esac
-/usr/local/bin/dawn-airplay-name "${AIRPLAY_NAME:-Dawn}" >/dev/null 2>&1 || true
+# the name only: shairport-sync is restarted with the other services at the end, as it always was
+DAWN_AIRPLAY_NO_RESTART=1 /usr/local/bin/dawn-airplay-name "${AIRPLAY_NAME:-Dawn}" >/dev/null 2>&1 || true
 udevadm control --reload-rules && udevadm trigger || true
 
 # chrony SHM units: gpsd creates 0 and 1; make sure unit 2 (dawn-timed) can be created unprivileged

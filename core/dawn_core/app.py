@@ -44,7 +44,9 @@ def file_under(root: Path, path: str) -> Path | None:
         candidate = (root / path).resolve()
         if candidate.is_relative_to(root) and candidate.is_file():
             return candidate
-    except (OSError, ValueError):  # a NUL in the path, a name too long, a symlink loop
+    except (OSError, ValueError, RuntimeError):
+        # a NUL in the path (ValueError), a name too long (OSError), a symlink loop (OSError from Python 3.13,
+        # RuntimeError before it; the Pi runs 3.11)
         pass
     return None
 
