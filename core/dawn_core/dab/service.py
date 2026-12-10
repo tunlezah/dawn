@@ -400,7 +400,8 @@ class DabService(Service):
         got = await self.client.slide(sid)
         if got:
             data, ctype = got
-            self.logos.store(sid, data, ctype)
+            if self.logos.store(sid, data, ctype) is None:
+                return  # not a service id: nothing was stored
             self._slide_seen[sid] = lastchange
             with self.ctx.db.session() as s:
                 for row in s.exec(select(DabServiceRow).where(DabServiceRow.sid == sid)).all():

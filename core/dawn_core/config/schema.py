@@ -553,7 +553,10 @@ class NetworkConfig(StrictModel):
 
 
 class AuthConfig(StrictModel):
-    pin: str | None = Field(None, description="Optional PIN for the control UI (null = open on the LAN).")
+    pin: str | None = Field(
+        None,
+        description="Optional PIN for the control UI (null = open on the LAN). The web UI and backups never show it: a PIN that is set reads ********. Setting another signs everyone out.",
+    )
     session_hours: int = Field(24 * 30, ge=1)
 
 
@@ -563,7 +566,7 @@ class WebConfig(StrictModel):
     static_dir: str | None = Field(None, description="Built web assets (null = bundled web/dist).")
     cors_origins: list[str] = Field(
         default_factory=list,
-        description="Other web origins allowed to call the API from a browser (e.g. http://laptop.local:5173 for UI development). '*' is ignored: it would let any page on the network change the clock.",
+        description="Other web origins allowed to call the API and open the live connection from a browser (e.g. http://laptop.local:5173 for UI development). '*' is ignored: it would let any page on the network change the clock.",
     )
     allowed_hosts: list[str] = Field(
         default_factory=list,

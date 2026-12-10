@@ -19,7 +19,7 @@ TABLES = {"alarms": AlarmRow, "presets": PresetRow, "dab_services": DabServiceRo
 
 
 def make_backup(ctx: DawnContext) -> dict[str, Any]:
-    out: dict[str, Any] = {"dawn_backup": 1, "version": __version__, "created_at": ctx.store.iso(), "config": ctx.config.model_dump(mode="json"), "db": {}}
+    out: dict[str, Any] = {"dawn_backup": 1, "version": __version__, "created_at": ctx.store.iso(), "config": policy.redact(ctx.config.model_dump(mode="json")), "db": {}}
     with ctx.db.session() as s:
         for name, model in TABLES.items():
             out["db"][name] = [r.model_dump(mode="json") for r in s.exec(select(model)).all()]
@@ -48,6 +48,7 @@ async def restore_backup(ctx: DawnContext, doc: dict[str, Any], *, kept: list[st
     cfg_doc = doc.get("config") or {}
     if isinstance(cfg_doc, dict):
         tidy_names(cfg_doc, "backup")  # a backup from before the name rule is restored, not refused
+        cfg_doc = policy.unmask(ctx.config, cfg_doc)  # a backup carries no PIN: this clock keeps the one it has
     cfg = DawnConfig.model_validate(cfg_doc)
     for r in doc.get("db", {}).get("alarms") or []:
         _check_alarm(dict(r))

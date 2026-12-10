@@ -132,10 +132,25 @@ def resolve_chime(name: str, chime_dir: str | None) -> Path:
     return BUNDLED_CHIMES / f"{name}.ogg"
 
 
+# What a stream may be. mpv opens far more than radio: file://, smb://, ytdl://, av://, a bare path... A URL from the
+# API (an alarm's source, a preset) could otherwise make it read any file the dawn user can, or call into the LAN.
+STREAM_SCHEMES = frozenset({"http", "https", "rtsp", "rtmp", "rtmps", "mms", "mmsh", "mmst"})
+
+
+def check_stream_url(url: str) -> str:
+    """`url` if it is a network stream (STREAM_SCHEMES), else ValueError. Local files are played as playlists and
+    chimes, from their own directories."""
+    scheme, sep, rest = url.partition("://")
+    if not sep or scheme.lower() not in STREAM_SCHEMES or not rest.strip() or any(ord(c) < 32 or ord(c) == 127 for c in url):
+        raise ValueError(f"not a stream address (http, https, rtsp, rtmp or mms): {url[:80]!r}")
+    return url
+
+
 class UrlSource(PlayerSource):
     kind = "url"
 
     def __init__(self, player: Player, url: str, label: str | None = None):
+        check_stream_url(url)
         super().__init__(player, url)
         self.label = label or _label_from_url(url)
         self.ref = f"url:{url}"
@@ -170,7 +185,17 @@ class PlaylistSource(PlayerSource):
 AUDIO_EXT = {".mp3", ".ogg", ".oga", ".opus", ".flac", ".wav", ".m4a", ".aac", ".wma"}
 
 
+def playlist_name_ok(name: str) -> bool:
+    """A playlist is named relative to the media directory: `Jazz`, `Kids/Bedtime`, `song.mp3`. The name comes from
+    the API, so it may not be absolute (a join would drop the media directory) or step out with `..`; it is not
+    resolved, because a link the owner put in the media directory (music on a USB drive) is theirs to follow."""
+    p = Path(name)
+    return "\x00" not in name and not p.is_absolute() and ".." not in p.parts
+
+
 def playlist_files(name: str, media_dir: str) -> list[Path]:
+    if not playlist_name_ok(name):
+        return []
     base = Path(media_dir)
     cand = base / name
     if cand.is_dir():

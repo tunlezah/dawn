@@ -36,6 +36,17 @@ def find_web_dist(override: str | None) -> Path | None:
     return None
 
 
+# No page of another site may show Dawn's in a frame (a click on an invisible Shut down or Delete is still a click on
+# the real page, which the X-Dawn-Client check cannot tell from an intended one); nothing is guessed to be a script
+# from its content; and addresses on the clock are not handed to other sites as referrers.
+SECURITY_HEADERS = {
+    "X-Frame-Options": "DENY",
+    "Content-Security-Policy": "frame-ancestors 'none'",
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "same-origin",
+}
+
+
 def file_under(root: Path, path: str) -> Path | None:
     """The file `path` names inside `root` (already resolved), or None. `root / path` alone is not enough: an absolute
     `path` replaces the root (`dist / "/etc/passwd"` is `/etc/passwd`) and `..` walks out of it, and the fallback route
@@ -99,6 +110,14 @@ def create_app(cfg_mgr: ConfigManager | None = None) -> FastAPI:
 
     # added last, so it runs first: a refused request reaches neither the activity note, auth, nor the routes
     app.state.host_check = install_guard(app, ctx)
+
+    @app.middleware("http")
+    async def headers_mw(request, call_next):
+        # on every answer, the guard's refusals included. A route that sets one of these itself keeps its own.
+        response = await call_next(request)
+        for name, value in SECURITY_HEADERS.items():
+            response.headers.setdefault(name, value)
+        return response
 
     app.include_router(router_state.router)
     app.include_router(router_config.router)

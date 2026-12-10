@@ -6,7 +6,7 @@
 Cmnd_Alias DAWN_SERVICES = /usr/bin/systemctl restart dawn-dab, /usr/bin/systemctl restart dawn-dab.service, \
     /usr/bin/systemctl restart dawn-face, /usr/bin/systemctl restart dawn-face.service, \
     /usr/bin/systemctl restart dawn-timed, /usr/bin/systemctl restart shairport-sync, \
-    /usr/bin/systemctl try-restart shairport-sync.service, /usr/bin/systemctl is-active *, \
+    /usr/bin/systemctl try-restart shairport-sync.service, \
     /usr/bin/systemctl restart gpsd, /usr/bin/systemctl restart chrony, \
     /usr/bin/systemctl restart nqptp, /usr/bin/systemctl restart bluetooth, \
     /usr/bin/systemctl restart avahi-daemon, /usr/bin/systemctl restart NetworkManager, \

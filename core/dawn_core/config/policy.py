@@ -13,10 +13,15 @@ settings are *locked*: they are read and shown like the rest, and changed only i
   restoring a backup   (a backup from another clock does not bring that clock's paths and programs with it).
 
 A change made in the file itself is never checked here: this is about what arrives over the network.
+
+The PIN is the other thing the API handles differently: it is never sent back. Where a configuration leaves the
+clock (GET /api/config and /api/config/yaml, the answers to PATCH and PUT, a backup) a PIN that is set reads
+`********`, and `********` coming in means "the PIN as it is", so a client can send back what it read.
 """
 
 from __future__ import annotations
 
+import copy
 import logging
 from typing import Any
 
@@ -25,6 +30,7 @@ from .schema import DawnConfig
 log = logging.getLogger("dawn.config")
 
 WHERE = "/etc/dawn/config.yaml on the clock"
+MASK = "********"  # what a set PIN reads as outside the clock
 
 # Dotted paths of leaf settings. Each is here because of what dawn-core does with it:
 LOCKED: tuple[str, ...] = (
@@ -132,3 +138,29 @@ def mark_schema(schema: dict[str, Any]) -> dict[str, Any]:
             node = resolve(node)["properties"][part]
         node["readOnly"] = True
     return schema
+
+
+def _auth(doc: Any) -> dict[str, Any] | None:
+    web = doc.get("web") if isinstance(doc, dict) else None
+    auth = web.get("auth") if isinstance(web, dict) else None
+    return auth if isinstance(auth, dict) else None
+
+
+def redact(doc: dict[str, Any]) -> dict[str, Any]:
+    """A configuration document as it may leave the clock: a copy in which a PIN that is set reads MASK."""
+    out = copy.deepcopy(doc)
+    auth = _auth(out)
+    if auth and auth.get("pin"):
+        auth["pin"] = MASK
+    return out
+
+
+def unmask(current: DawnConfig, doc: dict[str, Any]) -> dict[str, Any]:
+    """A configuration document (or part of one) that came in: MASK where the PIN goes stands for the PIN the clock
+    has, which may be none. Returns `doc` itself when there is nothing to put back."""
+    auth = _auth(doc)
+    if not auth or auth.get("pin") != MASK:
+        return doc
+    out = copy.deepcopy(doc)
+    _auth(out)["pin"] = current.web.auth.pin  # type: ignore[index]
+    return out

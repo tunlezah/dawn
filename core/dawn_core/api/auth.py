@@ -3,6 +3,13 @@
 No auth by default on the LAN. When `web.auth.pin` is set, /api/* requires a
 session cookie obtained from POST /api/auth/login. The face (localhost) and the
 WebSocket from localhost are exempt so the kiosk keeps working.
+
+"Localhost" means the kiosk and the box's own programs, not everything that arrives from 127.0.0.1: a reverse
+proxy on the box (`tailscale serve`, Caddy, nginx) connects from there too, on behalf of someone far away. Those
+say so in a header (`is_local`).
+
+A session is the expiry time signed with a key made of a random secret and the PIN, so a new PIN signs every
+session out.
 """
 
 from __future__ import annotations
@@ -14,12 +21,24 @@ import time
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
+from starlette.requests import HTTPConnection
 
 from ..context import DawnContext
 from .guard import LoginLimiter
 
 COOKIE = "dawn_session"
 EXEMPT_PREFIXES = ("/api/auth/", "/api/health", "/assets", "/face", "/static", "/manifest.webmanifest", "/sw.js")
+LOOPBACK = ("127.0.0.1", "::1")
+# what a reverse proxy adds to the requests it passes on: tailscale serve (X-Forwarded-*, Tailscale-User-*), Caddy
+# (X-Forwarded-*), nginx as usually set up (X-Real-IP, X-Forwarded-For). Chromium on the box sends none of them.
+PROXY_HEADERS = ("x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "forwarded", "x-real-ip", "via", "tailscale-user-login")
+
+
+def is_local(conn: HTTPConnection) -> bool:
+    """Is this the clock's own kiosk (or another program on the box talking to it directly)? Then no PIN is asked.
+    A request a proxy on the box passed on comes from the loopback address as well, and is not."""
+    host = conn.client.host if conn.client else ""
+    return host in LOOPBACK and not any(h in conn.headers for h in PROXY_HEADERS)
 
 
 def _secret(ctx: DawnContext) -> str:
@@ -30,20 +49,30 @@ def _secret(ctx: DawnContext) -> str:
     return s
 
 
+def _key(ctx: DawnContext) -> bytes:
+    """What sessions are signed with. The PIN is part of it: sessions made under another PIN (or none) end with it."""
+    return f"{_secret(ctx)}|{ctx.config.web.auth.pin or ''}".encode()
+
+
+def _sign(ctx: DawnContext, exp: str) -> str:
+    return hmac.new(_key(ctx), exp.encode(), hashlib.sha256).hexdigest()
+
+
 def make_token(ctx: DawnContext) -> str:
     exp = int(time.time()) + ctx.config.web.auth.session_hours * 3600
-    sig = hmac.new(_secret(ctx).encode(), str(exp).encode(), hashlib.sha256).hexdigest()
-    return f"{exp}.{sig}"
+    return f"{exp}.{_sign(ctx, str(exp))}"
 
 
 def check_token(ctx: DawnContext, token: str | None) -> bool:
     if not token or "." not in token:
         return False
     exp_s, sig = token.split(".", 1)
-    if not exp_s.isdigit() or int(exp_s) < time.time():
+    # ASCII digits only, and few of them: isdigit() is also true for digits int() refuses, and int() of a very long
+    # string raises
+    if not (exp_s.isascii() and exp_s.isdigit() and len(exp_s) <= 12) or int(exp_s) < time.time():
         return False
-    good = hmac.new(_secret(ctx).encode(), exp_s.encode(), hashlib.sha256).hexdigest()
-    return hmac.compare_digest(good, sig)
+    # bytes: compare_digest raises on a str that is not ASCII, and the cookie is whatever the client sent
+    return hmac.compare_digest(_sign(ctx, exp_s).encode(), sig.encode())
 
 
 def install_auth(app: FastAPI, ctx: DawnContext) -> None:
@@ -52,8 +81,7 @@ def install_auth(app: FastAPI, ctx: DawnContext) -> None:
         pin = ctx.config.web.auth.pin
         path = request.url.path
         if pin and path.startswith("/api") and not path.startswith(EXEMPT_PREFIXES):
-            host = request.client.host if request.client else ""
-            if host not in ("127.0.0.1", "::1") and not check_token(ctx, request.cookies.get(COOKIE)):
+            if not is_local(request) and not check_token(ctx, request.cookies.get(COOKIE)):
                 return JSONResponse({"detail": "PIN required"}, status_code=401)
         return await call_next(request)
 
@@ -68,7 +96,8 @@ def install_auth(app: FastAPI, ctx: DawnContext) -> None:
         if wait:
             return JSONResponse({"ok": False, "detail": f"Too many wrong PINs; try again in {wait:.0f} s."}, status_code=429,
                                 headers={"Retry-After": str(int(wait) + 1)})
-        if pin and not hmac.compare_digest(str(body.get("pin", "")), pin):
+        # bytes: a guess that is not ASCII is a wrong PIN like any other (and counts), not an exception
+        if pin and not hmac.compare_digest(str(body.get("pin", "")).encode(), pin.encode()):
             limiter.failed(addr)
             return JSONResponse({"ok": False}, status_code=401)
         limiter.succeeded(addr)

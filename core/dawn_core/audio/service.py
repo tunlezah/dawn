@@ -19,7 +19,15 @@ from ..tasks import spawn
 from .arbiter import LEVELS, Arbiter, Slot
 from .backend import AudioBackend, PipeWireBackend, Sink, make_backend
 from .player import MpvPlayer, Player, SimPlayer
-from .sources import CHIME_NAMES, AudioSource, ChimeSource, PlaylistSource, UrlSource, list_playlists
+from .sources import (
+    CHIME_NAMES,
+    AudioSource,
+    ChimeSource,
+    PlaylistSource,
+    UrlSource,
+    check_stream_url,
+    list_playlists,
+)
 
 log = logging.getLogger("dawn.audio")
 
@@ -196,6 +204,7 @@ class AudioService(Service):
         return ChimeSource(await self.player(self.player_name("chime", level)), arg or self.ctx.config.audio.default_chime, self.ctx.config.audio.chime_dir)
 
     async def _make_url(self, arg: str, level: str = "user") -> AudioSource:
+        check_stream_url(arg)  # before an mpv is started for it
         return UrlSource(await self.player(self.player_name("media", level)), arg)
 
     async def _make_playlist(self, arg: str, level: str = "user") -> AudioSource:
