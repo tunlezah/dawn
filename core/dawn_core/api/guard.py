@@ -9,11 +9,15 @@ Dawn has no login by default, so any web page opened by anyone on the Wi-Fi coul
     served (localhost, its addresses, <hostname>.local, the setup hotspot's 10.42.0.1, and `web.allowed_hosts`);
     anything else gets 421. `/api/health` from the box itself is always answered.
   * PIN guessing: at most 5 failed logins a minute from one address, then 60 s of 429.
+  * The setup hotspot. It exists to hand the clock a Wi-Fi network, and whoever is in radio range can try to join
+    it. A device on it may read, sign in and call `/api/wifi/connect`; every other change gets 403 and is made
+    once the clock is on the home network.
 The kiosk (127.0.0.1) only needs the header, which the web client sends on every change.
 """
 
 from __future__ import annotations
 
+import ipaddress
 import socket
 import time
 from collections import deque
@@ -26,6 +30,9 @@ from ..context import DawnContext
 CLIENT_HEADER = "x-dawn-client"
 LOCAL = ("127.0.0.1", "::1", "localhost")
 HOTSPOT_IP = "10.42.0.1"
+HOTSPOT_NET = ipaddress.ip_network("10.42.0.0/24")  # NetworkManager's shared-connection range
+HOTSPOT_MAY = frozenset({"/api/wifi/connect", "/api/auth/login", "/api/auth/logout"})
+HOTSPOT_REFUSAL = "From the setup hotspot only Wi-Fi can be set up. Join your Wi-Fi network here, then open the clock's page from that network to change anything else."
 ADDR_TTL_S = 60.0
 LOGIN_WINDOW_S, LOGIN_MAX_FAILS, LOGIN_LOCKOUT_S = 60.0, 5, 60.0
 
@@ -38,6 +45,32 @@ def host_name(header: str) -> str:
     if h.count(":") == 1:
         return h.rsplit(":", 1)[0]
     return h
+
+
+def _in_hotspot_net(addr: str | None) -> bool:
+    try:
+        ip = ipaddress.ip_address(addr or "")
+    except ValueError:
+        return False
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:  # a dual-stack socket reports ::ffff:10.42.0.7
+        ip = ip.ipv4_mapped
+    return ip in HOTSPOT_NET
+
+
+def from_hotspot(ctx: DawnContext, client: str) -> bool:
+    """Is this request from a device on the clock's own setup hotspot?
+
+    An address in the hotspot's range says yes. The one exception is a clock that is itself an ordinary, online
+    member of a network using that range (a laptop sharing its connection through NetworkManager hands out
+    10.42.0.x too): there those addresses are the home network. Anything unclear counts as the hotspot, for
+    example the minutes after dawn-core restarted while NetworkManager kept the hotspot up."""
+    if not _in_hotspot_net(client):
+        return False
+    net = ctx.store.state.system.network
+    if net.hotspot_active:
+        return True
+    member = net.online and net.ip != HOTSPOT_IP and _in_hotspot_net(net.ip)
+    return not member
 
 
 class HostCheck:
@@ -114,6 +147,9 @@ def install_guard(app: FastAPI, ctx: DawnContext) -> HostCheck:
             return PlainTextResponse("Misdirected request: this is not a name of this clock", status_code=421)
         if path.startswith("/api/") and request.method not in ("GET", "HEAD", "OPTIONS") and request.headers.get(CLIENT_HEADER) != "1":
             return JSONResponse({"detail": "This request needs the X-Dawn-Client header (sent by Dawn's own web pages)."}, status_code=403)
+        # every path, not only /api/: nothing else takes a change, and a path that merely looks different must not pass
+        if request.method not in ("GET", "HEAD", "OPTIONS") and path not in HOTSPOT_MAY and from_hotspot(ctx, client):
+            return JSONResponse({"detail": HOTSPOT_REFUSAL}, status_code=403)
         return await call_next(request)
 
     return hosts

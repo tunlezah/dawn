@@ -142,6 +142,8 @@ def write_config(cfg: DawnConfig, path: Path | None = None) -> Path:
 
 
 Listener = Callable[[DawnConfig, DawnConfig], Awaitable[None] | None]
+# (current, new) -> the configuration to apply, or an exception: what a caller on the network may change (policy.py)
+Policy = Callable[[DawnConfig, DawnConfig], DawnConfig]
 
 
 class ConfigManager:
@@ -242,10 +244,13 @@ class ConfigManager:
             except Exception:  # noqa: BLE001
                 log.exception("config listener failed")
 
-    async def update(self, patch: dict[str, Any]) -> DawnConfig:
-        """Deep-merge `patch` into the current config, validate, write, notify."""
+    async def update(self, patch: dict[str, Any], *, policy: Policy | None = None) -> DawnConfig:
+        """Deep-merge `patch` into the current config, validate, write, notify. `policy` sees the result before it
+        is written and may refuse or adjust it (requests from the network; dawn-core's own updates pass none)."""
         merged = _deep_merge(self.config.model_dump(mode="json"), patch)
         new = DawnConfig.model_validate(merged)
+        if policy is not None:
+            new = policy(self.config, new)
         write_config(new, self.path)
         self._mtime = self._stat()
         old, self.config = self.config, new
@@ -254,8 +259,10 @@ class ConfigManager:
         await self._notify(old, new)
         return new
 
-    async def replace(self, data: dict[str, Any]) -> DawnConfig:
+    async def replace(self, data: dict[str, Any], *, policy: Policy | None = None) -> DawnConfig:
         new = DawnConfig.model_validate(data)
+        if policy is not None:
+            new = policy(self.config, new)
         write_config(new, self.path)
         self._mtime = self._stat()
         old, self.config = self.config, new

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import secrets
 import socket
 import time
 from pathlib import Path
@@ -31,6 +32,25 @@ HOTSPOT_CON = "dawn-hotspot"
 HOTSPOT_IP = "10.42.0.1"  # NetworkManager's default shared-connection gateway
 PROFILES_TTL_S = 120.0  # saved Wi-Fi profiles change rarely; nmcli is asked again after this long
 SCAN_SETTLE_S = 10.0  # after `nmcli dev wifi rescan`, before the list is read
+# The password every clock shipped with before 0.5.1. Anyone who has read the README knows it, so a config that
+# still says it counts as "no password chosen" and the clock makes its own.
+SHARED_HOTSPOT_PASSWORD = "dawnsetup"
+HOTSPOT_PASSWORD_KEY = "auth.hotspot_password"  # auth.* keys are never in a backup
+_PASSWORD_ALPHABET = "abcdefghjkmnpqrstuvwxyz23456789"  # no 0/o, 1/l/i: it is read off the clock face and typed
+
+
+def new_hotspot_password() -> str:
+    """xxxx-xxxx-xxxx, about 59 bits: enough that a captured WPA2 handshake is not worth attacking."""
+    return "-".join("".join(secrets.choice(_PASSWORD_ALPHABET) for _ in range(4)) for _ in range(3))
+
+
+def wifi_qr(ssid: str, password: str) -> str:
+    """The text of a join-this-network QR code. `\\ ; , : "` in a name or password are escaped, as phones expect."""
+
+    def esc(v: str) -> str:
+        return "".join("\\" + c if c in '\\;,:"' else c for c in v)
+
+    return f"WIFI:T:WPA;S:{esc(ssid)};P:{esc(password)};;"
 
 
 class NetworkService(Service):
@@ -42,6 +62,7 @@ class NetworkService(Service):
         self._offline_since: float | None = None
         self._booted = time.monotonic()
         self.hotspot_active = False
+        self._hotspot_password: str | None = None  # the one made for this clock, once read or made
         self._hub = httpx.AsyncClient(timeout=2.0)
         # ssid -> profile name of the saved Wi-Fi networks (None = not asked yet), and when it was read
         self._profiles: dict[str, str] | None = None
@@ -266,15 +287,36 @@ class NetworkService(Service):
             pass
         return f"{cfg.general.name.split(' ')[0]}-{serial}"
 
+    def hotspot_password(self) -> str:
+        """The configured password, or one made for this clock and kept across restarts.
+
+        Kept in the database, so it is the same every time the hotspot comes up; if the database cannot be
+        written (a read-only SD card) it lasts until dawn-core restarts, which the face shows either way."""
+        configured = self.ctx.config.network.hotspot.password
+        if configured and configured != SHARED_HOTSPOT_PASSWORD:
+            return configured
+        if self._hotspot_password is None:
+            try:
+                saved = self.ctx.db.get(HOTSPOT_PASSWORD_KEY)
+            except Exception as e:  # noqa: BLE001 - a broken database must not stop the setup hotspot
+                log.warning("cannot read the hotspot password: %s", e)
+                saved = None
+            if not (isinstance(saved, str) and 8 <= len(saved) <= 63 and saved != SHARED_HOTSPOT_PASSWORD):
+                saved = new_hotspot_password()
+                self.ctx.db.try_set(HOTSPOT_PASSWORD_KEY, saved)
+            self._hotspot_password = saved
+        return self._hotspot_password
+
     async def _hotspot(self, on: bool, *, retry: bool = False) -> None:
         cfg = self.ctx.config.network.hotspot
         ssid = self._hotspot_ssid()
+        password = self.hotspot_password() if on else ""
         if on:
             if not retry:
                 log.warning("no network; starting setup hotspot %s", ssid)
             if not self.ctx.sim:
                 await run("nmcli", "con", "delete", HOTSPOT_CON, timeout=10)
-                rc, out = await run("nmcli", "dev", "wifi", "hotspot", "ifname", cfg.interface, "con-name", HOTSPOT_CON, "ssid", ssid, "password", cfg.password, timeout=30)
+                rc, out = await run("nmcli", "dev", "wifi", "hotspot", "ifname", cfg.interface, "con-name", HOTSPOT_CON, "ssid", ssid, "password", password, timeout=30)
                 if rc != 0:
                     log.error("hotspot failed: %s", out.strip())
                     if retry:
@@ -284,7 +326,7 @@ class NetworkService(Service):
             self.hotspot_active = True
             port = self.ctx.config.web.port
             url = f"http://{HOTSPOT_IP}{'' if port == 80 else f':{port}'}/"  # core listens on web.port; nothing serves port 80
-            self.ctx.store.state.face.setup = SetupInfo(ssid=ssid, password=cfg.password, url=url, qr_payload=f"WIFI:T:WPA;S:{ssid};P:{cfg.password};;")
+            self.ctx.store.state.face.setup = SetupInfo(ssid=ssid, password=password, url=url, qr_payload=wifi_qr(ssid, password))
             if not retry:
                 self._last_retry = None
                 self.ctx.db.log_event("hotspot_start", ssid=ssid)

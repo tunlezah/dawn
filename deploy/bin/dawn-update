@@ -2,10 +2,12 @@
 # Software update: fast-forward /opt/dawn, reinstall, restart in order, check dawn-core is healthy, and roll back if
 # not. Run by systemd as dawn-update.service, so it lives in its own cgroup: started from dawn-core (as a child of it)
 # it was killed part way through when install.sh restarted dawn-core, and the kiosk never got the new bundle.
-# dawn-core starts it with `systemctl start --no-block dawn-update.service` (the branch comes from
-# /var/lib/dawn/update.env) and tails /var/log/dawn-update.log for the UI.
+# dawn-core starts it with `systemctl start --no-block dawn-update.service` and tails /var/log/dawn-update.log for the
+# UI. The branch comes from /var/lib/dawn/update.env, which dawn-core writes. That file belongs to the dawn user and
+# this script runs as root, so it is read as text and only for a branch name: it is never sourced and never an
+# EnvironmentFile (a line such as LD_PRELOAD=... or BASH_ENV=... in it made root run the dawn user's code).
 #
-#   dawn-update [branch]     (default main)
+#   dawn-update [branch]     (default: the branch in update.env, else main)
 #
 # Restart order: dawn-timed and dawn-dab, then dawn-core (and wait until /api/health reports the new version with its
 # alarm engine alive), then dawn-face last so the kiosk loads the new web bundle. Any failure after the merge puts
@@ -14,7 +16,8 @@
 set -uo pipefail
 DAWN_DIR="${DAWN_DIR:-/opt/dawn}"
 LOG="${DAWN_UPDATE_LOG:-/var/log/dawn-update.log}"
-BRANCH="${1:-main}"
+BRANCH="${1:-}"
+BRANCH_FILE="${DAWN_UPDATE_ENV:-/var/lib/dawn/update.env}"
 DAWN_REPO="${DAWN_REPO:-https://github.com/tunlezah/dawn.git}"
 HEALTH_URL="${DAWN_HEALTH_URL:-http://127.0.0.1:8080/api/health}"
 HEALTH_WAIT_S="${DAWN_HEALTH_WAIT_S:-120}"
@@ -76,6 +79,25 @@ rollback() {
   echo "=== ROLLED BACK to $BEFORE $(date -Is) ==="
   exit 1
 }
+
+# The branch: the argument, else the one line of update.env that is exactly DAWN_UPDATE_BRANCH=<branch name>.
+# Anything else in that file is ignored. A name is ASCII letters, digits and . _ / - (at most 100), does not start
+# with one of . / - and holds no "..": it is handed to git, where a leading - would be read as an option.
+branch_ok() {
+  local LC_ALL=C  # [A-Z] means the ASCII letters whatever locale the unit runs in
+  [ "${#1}" -le 100 ] || return 1
+  case "$1" in ''|[!A-Za-z0-9_]*|*..*|*[!A-Za-z0-9._/-]*) return 1;; esac
+}
+if [ -z "$BRANCH" ] && [ -f "$BRANCH_FILE" ] && [ ! -L "$BRANCH_FILE" ]; then
+  BRANCH="$(LC_ALL=C sed -n 's/^DAWN_UPDATE_BRANCH=\([A-Za-z0-9_][A-Za-z0-9._/-]\{0,99\}\)$/\1/p' "$BRANCH_FILE" 2>/dev/null | head -n 1)"
+fi
+BRANCH="${BRANCH:-main}"
+if ! branch_ok "$BRANCH"; then
+  echo "=== dawn-update $(date -Is) ==="
+  printf 'refusing the branch name %q: letters, digits and . _ / - only, not starting with . / or -\n' "$BRANCH"
+  write_result failed "not a branch name"
+  exit 1
+fi
 
 echo "=== dawn-update $(date -Is) branch=$BRANCH ==="
 cd "$DAWN_DIR" || { echo "no $DAWN_DIR"; write_result failed "no $DAWN_DIR"; exit 1; }

@@ -7,6 +7,7 @@ Keep field descriptions short and user-facing: they are shown in the UI.
 
 from __future__ import annotations
 
+import re
 import unicodedata
 from typing import Annotated, Literal
 
@@ -376,6 +377,10 @@ class BluetoothConfig(StrictModel):
 # --------------------------------------------------------------------------- #
 # DAB+
 # --------------------------------------------------------------------------- #
+WELLE_ARGS_MAX = 32
+_WELLE_ARG = re.compile(r"[A-Za-z0-9_.,:+=/@-]{1,64}")
+
+
 class DabConfig(StrictModel):
     enabled: bool = True
     welle_url: str = Field("http://127.0.0.1:8000", description="welle-cli web interface base URL.")
@@ -415,6 +420,23 @@ class DabConfig(StrictModel):
     @classmethod
     def _channels_upper(cls, v: list[str]) -> list[str]:
         return [c.upper() for c in v]
+
+    @field_validator("welle_args", mode="before")
+    @classmethod
+    def _plain_args(cls, v: object) -> object:
+        """The arguments reach welle-cli through a systemd EnvironmentFile and an unquoted shell expansion (dab.env,
+        dawn-dab.service): a line break there adds a variable to the unit's environment, and quotes, `$` or `*` mean
+        something to systemd or the shell. Each item is split at spaces (the shell did that anyway) and every
+        argument must then be a plain token."""
+        if not isinstance(v, list) or not all(isinstance(a, str) for a in v):
+            return v  # left for pydantic to refuse
+        args = [tok for a in v for tok in a.split(" ") if tok]
+        if len(args) > WELLE_ARGS_MAX:
+            raise ValueError(f"at most {WELLE_ARGS_MAX} welle-cli arguments")
+        for a in args:
+            if not _WELLE_ARG.fullmatch(a):
+                raise ValueError(f"welle-cli argument {a!r}: only letters, digits and _ . , : + = / @ - are allowed (at most 64 characters)")
+        return args
 
 
 # --------------------------------------------------------------------------- #
@@ -508,7 +530,10 @@ class WeatherConfig(StrictModel):
 class HotspotConfig(StrictModel):
     enabled: bool = True
     ssid: str | None = Field(None, description="Hotspot SSID (null = <name>-<serial4>).")
-    password: str = Field("dawnsetup", min_length=8, max_length=63)
+    password: str | None = Field(
+        None, min_length=8, max_length=63,
+        description="Hotspot password. null = one made up for this clock, shown on the face with the QR code (as is 'dawnsetup', the password every clock used to share).",
+    )
     wait_for_network_s: int = Field(45, ge=5, le=600, description="Seconds without a network before the hotspot starts, on a box with no saved Wi-Fi network.")
     configured_wait_s: int = Field(
         900, ge=10, le=86400,
@@ -599,7 +624,9 @@ class SystemConfig(StrictModel):
     cpu_temp_path: str = "/sys/class/thermal/thermal_zone0/temp"
     vcgencmd_binary: str = Field("vcgencmd", description="Reads under-voltage / throttling flags on a Pi.")
     update_repo_dir: str = Field("/opt/dawn", description="Git checkout used by the software updater.")
-    update_branch: str = Field("main", pattern=r"^[A-Za-z0-9._/-]{1,100}$")
+    # a git branch name: it is passed to git (by dawn-core and, as root, by dawn-update), so it never starts like an
+    # option and holds no `..`
+    update_branch: str = Field("main", pattern=r"^[A-Za-z0-9_][A-Za-z0-9._/-]{0,99}$")
     update_quiet_minutes: int = Field(
         60, ge=0, le=720,
         description="No software update while an alarm, a snooze or a nap is on, or when the next alarm (or its light wake) is due within this many minutes.",
@@ -607,6 +634,13 @@ class SystemConfig(StrictModel):
     sudo_binary: str = "sudo"
     allow_shutdown: bool = True
     log_tail_lines: int = Field(200, ge=20, le=2000)
+
+    @field_validator("update_branch")
+    @classmethod
+    def _no_dotdot(cls, v: str) -> str:
+        if ".." in v:
+            raise ValueError("a branch name cannot contain '..'")
+        return v
 
 
 class DiagnosticsConfig(StrictModel):

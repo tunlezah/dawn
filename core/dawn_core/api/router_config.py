@@ -5,7 +5,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import ValidationError
 
-from ..config import DawnConfig
+from ..config import DawnConfig, policy
 from ..config.loader import dump_config
 from ..context import DawnContext
 from .deps import get_ctx
@@ -28,7 +28,8 @@ def get_config(ctx: DawnContext = Depends(get_ctx)) -> dict[str, Any]:
 
 @router.get("/schema")
 def get_schema() -> dict[str, Any]:
-    return DawnConfig.model_json_schema()
+    """The JSON Schema of config.yaml. Settings that are only changed on the clock itself are marked `readOnly`."""
+    return policy.mark_schema(DawnConfig.model_json_schema())
 
 
 @router.get("/yaml")
@@ -43,18 +44,22 @@ def get_defaults() -> dict[str, Any]:
 
 @router.patch("")
 async def patch_config(patch: dict[str, Any], ctx: DawnContext = Depends(get_ctx)) -> dict[str, Any]:
-    """Deep-merge a partial document into the config, validate, write and hot-apply."""
+    """Deep-merge a partial document into the config, validate, write and hot-apply. A change to a setting that
+    belongs to the install (programs, paths, addresses: config/policy.py) is refused with 403."""
     try:
-        new = await ctx.cfg_mgr.update(patch)
+        new = await ctx.cfg_mgr.update(patch, policy=policy.refuse_locked)
     except ValidationError as e:
         raise HTTPException(422, detail=_errors(e)) from e
+    except policy.LockedSetting as e:
+        raise HTTPException(403, detail=str(e)) from e
     return new.model_dump(mode="json")
 
 
 @router.put("")
 async def put_config(doc: dict[str, Any], ctx: DawnContext = Depends(get_ctx)) -> dict[str, Any]:
+    """Replace the whole document. The settings that belong to the install keep the values the clock has."""
     try:
-        new = await ctx.cfg_mgr.replace(doc)
+        new = await ctx.cfg_mgr.replace(doc, policy=policy.keep_locked)
     except ValidationError as e:
         raise HTTPException(422, detail=_errors(e)) from e
     return new.model_dump(mode="json")

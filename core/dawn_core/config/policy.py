@@ -1,0 +1,134 @@
+"""What the HTTP API may do to the configuration.
+
+Every option lives in config.yaml and the control UI can edit the file's values. A few of them are not preferences
+but the install itself: the programs dawn-core runs and their arguments, the files and directories it reads, writes
+and serves, the addresses it listens on and fetches from. Anyone who could change those over HTTP could make
+dawn-core run a program of their choosing or read any file it can, and the API has no login by default. So those
+settings are *locked*: they are read and shown like the rest, and changed only in /etc/dawn/config.yaml on the clock
+(over SSH), which is where the installer and a hand edit put them.
+
+  PATCH /api/config    a locked setting that would change is refused (LockedSetting -> 403). Sending one with the
+                       value it already has is fine, so a client can send back a whole section it read.
+  PUT /api/config,     the locked settings keep the values the clock has now; the rest of the document applies
+  restoring a backup   (a backup from another clock does not bring that clock's paths and programs with it).
+
+A change made in the file itself is never checked here: this is about what arrives over the network.
+"""
+
+from __future__ import annotations
+
+import logging
+from typing import Any
+
+from .schema import DawnConfig
+
+log = logging.getLogger("dawn.config")
+
+WHERE = "/etc/dawn/config.yaml on the clock"
+
+# Dotted paths of leaf settings. Each is here because of what dawn-core does with it:
+LOCKED: tuple[str, ...] = (
+    # where dawn-core keeps its database, sockets and caches
+    "general.data_dir",
+    "general.runtime_dir",
+    # a file it writes to (the backlight) and the page the kiosk opens
+    "display.backlight.sysfs_path",
+    "display.kiosk_url",
+    # a program it runs, that program's arguments, and directories whose files it plays
+    "audio.mpv_binary",
+    "audio.mpv_extra_args",
+    "audio.media_dir",
+    "audio.chime_dir",
+    # a pipe it reads
+    "airplay.metadata_pipe",
+    # the decoder: its program and arguments (through dab.env), the unit it restarts, and the URL whose answers it trusts
+    "dab.welle_url",
+    "dab.welle_binary",
+    "dab.welle_args",
+    "dab.service_name",
+    # a program it runs, and the device and server it reads GPS from
+    "time_sources.chronyc_binary",
+    "time_sources.gps.gpsd_host",
+    "time_sources.gps.gpsd_port",
+    "time_sources.gps.serial_device",
+    # URLs it fetches
+    "weather.base_url",
+    "sim.hub_url",
+    # where it listens and which directory it serves
+    "web.host",
+    "web.port",
+    "web.static_dir",
+    # programs it runs (sudo among them), a git checkout it runs git in, files it reads
+    "system.cpu_temp_path",
+    "system.vcgencmd_binary",
+    "system.update_repo_dir",
+    "system.sudo_binary",
+    "diagnostics.timed_status_file",
+)
+
+
+class LockedSetting(Exception):
+    """A change over HTTP to settings that are only changed on the clock."""
+
+    def __init__(self, paths: list[str]):
+        self.paths = paths
+        what = ", ".join(paths)
+        super().__init__(f"{what} can only be changed in {WHERE}.")
+
+
+def _get(doc: dict[str, Any], path: str) -> Any:
+    node: Any = doc
+    for part in path.split("."):
+        node = node[part]
+    return node
+
+
+def _set(doc: dict[str, Any], path: str, value: Any) -> None:
+    *parents, leaf = path.split(".")
+    node = doc
+    for part in parents:
+        node = node[part]
+    node[leaf] = value
+
+
+def changed_locked(current: DawnConfig, new: DawnConfig) -> list[str]:
+    """The locked settings whose value differs between two (validated) configurations."""
+    a, b = current.model_dump(mode="json"), new.model_dump(mode="json")
+    return [p for p in LOCKED if _get(a, p) != _get(b, p)]
+
+
+def refuse_locked(current: DawnConfig, new: DawnConfig) -> DawnConfig:
+    """For a partial update: `new` as it is, unless it changes a locked setting."""
+    changed = changed_locked(current, new)
+    if changed:
+        raise LockedSetting(changed)
+    return new
+
+
+def keep_locked(current: DawnConfig, new: DawnConfig) -> DawnConfig:
+    """For a whole document (PUT, a backup): `new`, with the locked settings as the clock has them now."""
+    changed = changed_locked(current, new)
+    if not changed:
+        return new
+    a, b = current.model_dump(mode="json"), new.model_dump(mode="json")
+    for p in changed:
+        _set(b, p, _get(a, p))
+    log.warning("kept this clock's own value for: %s (changed only in %s)", ", ".join(changed), WHERE)
+    return DawnConfig.model_validate(b)
+
+
+def mark_schema(schema: dict[str, Any]) -> dict[str, Any]:
+    """Mark the locked settings `readOnly` in the JSON Schema of the configuration (in place), so an editor drawn
+    from the schema shows them without offering to change them."""
+    defs = schema.get("$defs", {})
+
+    def resolve(node: dict[str, Any]) -> dict[str, Any]:
+        ref = node.get("$ref") or next((x["$ref"] for x in node.get("allOf", []) if "$ref" in x), None)
+        return defs[ref.rsplit("/", 1)[-1]] if ref else node
+
+    for path in LOCKED:
+        node = schema
+        for part in path.split("."):
+            node = resolve(node)["properties"][part]
+        node["readOnly"] = True
+    return schema

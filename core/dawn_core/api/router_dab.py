@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Response
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlmodel import select
 
 from ..audio.service import AudioService
@@ -25,7 +25,7 @@ class PlayBody(BaseModel):
 
 
 class ChannelBody(BaseModel):
-    channel: str
+    channel: str = Field(pattern=r"^[0-9A-Za-z]{1,4}$")
 
 
 class PresetBody(BaseModel):

@@ -202,6 +202,7 @@ async def test_a_backup_with_an_old_name_restores(app) -> None:
         b["config"]["general"]["name"] = 'Old "name"'
         r = await c.post("/api/system/restore", json=b)
         assert r.status_code == 200, r.text
+        assert r.json().get("kept", []) == []  # the clock's own backup: nothing of the install differs
         assert (await c.get("/api/config")).json()["general"]["name"] == "Old name"
 
 
@@ -274,3 +275,356 @@ def test_install_sh_hands_the_name_over_as_an_argument(tmp_path: Path) -> None:
     (lab / "config.yaml").write_text("version: 2\n")  # no name at all
     subprocess.run(["bash", "-c", "set -euo pipefail\n" + block], check=True, timeout=30)
     assert (lab / "got").read_text() == "Dawn"
+
+
+# ---- DAWN-03: settings that belong to the install -------------------------------------------------------------------
+def nest(path: str, value):
+    """`a.b.c`, v -> {"a": {"b": {"c": v}}}"""
+    for part in reversed(path.split(".")):
+        value = {part: value}
+    return value
+
+
+def dig(doc: dict, path: str):
+    for part in path.split("."):
+        doc = doc[part]
+    return doc
+
+
+def another(value):
+    """A valid value of the same kind that differs."""
+    if isinstance(value, bool):
+        return not value
+    if isinstance(value, int):
+        return value + 1
+    if isinstance(value, list):
+        return [*value, "-x"]
+    return "/dev/ttyACM9" if value is None else f"{value}x"
+
+
+async def test_installer_only_settings_cannot_be_changed_over_http(app, tmp_config: Path) -> None:
+    from dawn_core.config import policy
+
+    async with client(app) as c:
+        before = (await c.get("/api/config")).json()
+        on_disk = tmp_config.read_text()
+        # the verified example from the review: mpv arguments that start a shell
+        r = await c.patch("/api/config", json={"audio": {"mpv_extra_args": ['--input-commands=run /bin/sh -c "id > /tmp/x"']}})
+        assert r.status_code == 403, r.text
+        assert "audio.mpv_extra_args" in r.json()["detail"] and "/etc/dawn/config.yaml" in r.json()["detail"]
+        for path in policy.LOCKED:
+            r = await c.patch("/api/config", json=nest(path, another(dig(before, path))))
+            assert r.status_code == 403, (path, r.status_code, r.text)
+            assert path in r.json()["detail"]
+        # a locked setting changed together with ordinary ones: nothing of the request is applied
+        r = await c.patch("/api/config", json={"general": {"name": "Kitchen"}, "system": {"sudo_binary": "/tmp/sudo"}})
+        assert r.status_code == 403
+        assert (await c.get("/api/config")).json() == before
+        assert tmp_config.read_text() == on_disk
+
+        # a client may send back what it read: locked settings with their current values, next to a real change
+        r = await c.patch("/api/config", json={"audio": {**before["audio"], "default_volume": before["audio"]["default_volume"] - 1},
+                                               "dab": {"welle_url": before["dab"]["welle_url"]}, "web": {"port": before["web"]["port"]}})
+        assert r.status_code == 200, r.text
+        assert r.json()["audio"]["default_volume"] == before["audio"]["default_volume"] - 1
+
+
+async def test_a_whole_document_or_a_backup_keeps_this_clocks_installer_settings(app, tmp_config: Path) -> None:
+    from dawn_core.config import policy
+
+    async with client(app) as c:
+        before = (await c.get("/api/config")).json()
+        doc = (await c.get("/api/config")).json()
+        for path in policy.LOCKED:
+            parent, leaf = path.rsplit(".", 1)
+            dig(doc, parent)[leaf] = another(dig(before, path))
+        doc["general"]["name"] = "Kitchen"
+        r = await c.put("/api/config", json=doc)
+        assert r.status_code == 200, r.text
+        now = r.json()
+        assert now["general"]["name"] == "Kitchen"  # the rest of the document applies
+        assert [p for p in policy.LOCKED if dig(now, p) != dig(before, p)] == []
+        saved = DawnConfig.model_validate(yaml.safe_load(tmp_config.read_text())).model_dump(mode="json")
+        assert [p for p in policy.LOCKED if dig(saved, p) != dig(before, p)] == []
+
+        backup = (await c.get("/api/system/backup")).json()
+        backup["config"]["audio"]["mpv_binary"] = "/tmp/evil"
+        backup["config"]["system"]["sudo_binary"] = "/tmp/evil"
+        backup["config"]["general"]["data_dir"] = "/tmp/elsewhere"
+        backup["config"]["general"]["name"] = "Hall"
+        r = await c.post("/api/system/restore", json=backup)
+        assert r.status_code == 200, r.text
+        assert r.json()["kept"] == ["general.data_dir", "audio.mpv_binary", "system.sudo_binary"]  # and says which it kept
+        now = (await c.get("/api/config")).json()
+        assert now["general"]["name"] == "Hall"
+        assert [p for p in policy.LOCKED if dig(now, p) != dig(before, p)] == []
+
+
+async def test_the_schema_marks_the_locked_settings_read_only(app) -> None:
+    from dawn_core.config import policy
+
+    async with client(app) as c:
+        schema = (await c.get("/api/config/schema")).json()
+
+    def leaves(node: dict, prefix: str = "") -> dict[str, dict]:
+        ref = node.get("$ref") or next((x["$ref"] for x in node.get("allOf", []) if "$ref" in x), None)
+        target = schema["$defs"][ref.rsplit("/", 1)[-1]] if ref else node
+        if "properties" not in target:
+            return {prefix: node}
+        out: dict[str, dict] = {}
+        for k, sub in target["properties"].items():
+            out |= leaves(sub, f"{prefix}.{k}" if prefix else k)
+        return out
+
+    marked = sorted(p for p, node in leaves(schema).items() if node.get("readOnly"))
+    assert marked == sorted(policy.LOCKED)
+    assert DawnConfig.model_json_schema() == DawnConfig.model_json_schema()  # marking does not leak into the model
+    assert "readOnly" not in str(DawnConfig.model_json_schema())
+
+
+async def test_a_change_in_the_file_on_the_clock_still_applies(app, tmp_config: Path) -> None:
+    """The lock is about what arrives over the network: /etc/dawn/config.yaml edited by hand is the way to change these."""
+    ctx = app.state.ctx
+    doc = yaml.safe_load(tmp_config.read_text())
+    doc.setdefault("audio", {})["mpv_binary"] = "/usr/local/bin/mpv"
+    doc.setdefault("system", {})["vcgencmd_binary"] = "/opt/vc/bin/vcgencmd"
+    tmp_config.write_text(yaml.safe_dump(doc))
+    assert await ctx.cfg_mgr.reload(), ctx.cfg_mgr.last_error
+    assert ctx.config.audio.mpv_binary == "/usr/local/bin/mpv"
+    async with client(app) as c:  # and a later change over HTTP leaves the hand-made one alone
+        r = await c.patch("/api/config", json={"general": {"name": "Study"}})
+        assert r.status_code == 200, r.text
+        assert r.json()["audio"]["mpv_binary"] == "/usr/local/bin/mpv" and r.json()["system"]["vcgencmd_binary"] == "/opt/vc/bin/vcgencmd"
+
+
+def test_decoder_arguments_and_branch_names_are_plain() -> None:
+    def dab(args) -> list[str]:
+        return DawnConfig.model_validate({"dab": {"welle_args": args}}).dab.welle_args
+
+    assert dab(["-w", "8000"]) == ["-w", "8000"]
+    assert dab(["-w 8000", "-C 1 -P"]) == ["-w", "8000", "-C", "1", "-P"]  # split where the shell split them anyway
+    assert dab(["-F", "rtl_tcp,127.0.0.1:1234", "-s", "driver=rtlsdr,serial=00000001", "-D", "/var/lib/dawn/fic.bin"])
+    assert dab([]) == []
+    for bad in (["-w", "8000\nLD_PRELOAD=/var/lib/dawn/x.so"], ["$(id)"], ["`id`"], ["-w;id"], ['"-w"'], ["'x'"], ["*"], ["a\tb"],
+                ["x" * 65], ["-x"] * 33, ["a|b"], ["a&b"], ["${HOME}"], ["a\\b"], ["a>b"], ["~root"], ["café"]):
+        with pytest.raises(ValueError):
+            dab(bad)
+
+    def branch(name: str) -> str:
+        return DawnConfig.model_validate({"system": {"update_branch": name}}).system.update_branch
+
+    for good in ("main", "claude/dawn-security-fixes-b81heb", "release-1.2", "v0.5.0", "_x", "a" * 100):
+        assert branch(good) == good
+    for bad in ("-x", "--upload-pack=touch /tmp/x", "a..b", ".hidden", "/abs", "a b", "", "a" * 101, "a;b", "a\nb", "café"):
+        with pytest.raises(ValueError):
+            branch(bad)
+
+
+async def test_only_a_channel_name_reaches_the_decoders_environment_file(app) -> None:
+    from dawn_core.dab.service import DabService
+
+    ctx = app.state.ctx
+    svc = ctx.svc(DabService)
+    env = ctx.data_dir / "dab.env"
+    async with client(app) as c:
+        r = await c.post("/api/dab/channel", json={"channel": "9A\nLD_PRELOAD=/var/lib/dawn/x.so"})
+        assert r.status_code == 422, r.text
+    for hostile in ("9A\nLD_PRELOAD=/var/lib/dawn/x.so", "9A LD_PRELOAD=x", "", "9A\r", "١A"):  # e.g. out of a restored database
+        svc.channel = hostile
+        svc._write_env()
+        lines = env.read_text().splitlines()
+        assert len(lines) == 2 and lines[0] == f"DAWN_DAB_CHANNEL={ctx.config.dab.default_channel}" and lines[1].startswith("DAWN_WELLE_ARGS="), lines
+    svc.channel = "12b"
+    svc._write_env()
+    assert env.read_text().splitlines()[0] == "DAWN_DAB_CHANNEL=12B"
+
+
+# ---- DAWN-04: the updater's file is the dawn user's, the updater is root's --------------------------------------------
+def run_updater(tmp_path: Path, file_text: str | None, *args: str, link: bool = False) -> tuple[subprocess.CompletedProcess[str], Path]:
+    """The real dawn-update, as its unit runs it, up to the point where it would enter the checkout (there is none).
+    Returns the run and a marker that code smuggled in through the file would create."""
+    marker = tmp_path / "ran-as-root"
+    hook = tmp_path / "hook.sh"
+    hook.write_text(f"touch {marker}\n")
+    envf = tmp_path / "update.env"
+    envf.unlink(missing_ok=True)
+    if file_text is not None:
+        text = file_text.replace("@HOOK@", str(hook)).replace("@MARKER@", str(marker))
+        if link:
+            (tmp_path / "real.env").write_text(text)
+            envf.symlink_to(tmp_path / "real.env")
+        else:
+            envf.write_text(text)
+    result = tmp_path / "result.json"
+    result.unlink(missing_ok=True)
+    env = {"PATH": os.environ["PATH"], "DAWN_DIR": str(tmp_path / "no-checkout"), "DAWN_UPDATE_ENV": str(envf),
+           "DAWN_UPDATE_LOG_BY_SYSTEMD": "1", "DAWN_UPDATE_RESULT": str(result)}
+    run = subprocess.run(["bash", str(ROOT / "deploy/bin/dawn-update"), *args], env=env, cwd=tmp_path, capture_output=True, text=True, timeout=30)
+    return run, marker
+
+
+def branch_used(run: subprocess.CompletedProcess[str]) -> str | None:
+    m = re.search(r"^=== dawn-update \S+ branch=(.*) ===$", run.stdout, re.M)
+    return m.group(1) if m else None
+
+
+@needs_shell
+def test_the_update_unit_does_not_load_a_file_the_dawn_user_writes() -> None:
+    unit = [line.strip() for line in (ROOT / "deploy/systemd/dawn-update.service").read_text().splitlines() if not line.lstrip().startswith("#")]
+    assert not [line for line in unit if line.startswith("EnvironmentFile")]
+    assert [line for line in unit if line.startswith("ExecStart=")] == ["ExecStart=/usr/local/bin/dawn-update"]
+    assert subprocess.run(["bash", "-n", str(ROOT / "deploy/bin/dawn-update")], capture_output=True).returncode == 0
+
+
+@needs_shell
+def test_the_updater_takes_a_branch_name_from_its_file_and_nothing_else(tmp_path: Path) -> None:
+    hostile = "BASH_ENV=@HOOK@\nENV=@HOOK@\nLD_PRELOAD=/nonexistent/x.so\nDAWN_REPO=https://attacker.example/dawn.git\nDAWN_DIR=/tmp\nPATH=/tmp\n"
+    run, marker = run_updater(tmp_path, hostile + "DAWN_UPDATE_BRANCH=feature/x-1.2\n")
+    assert branch_used(run) == "feature/x-1.2", run.stdout + run.stderr
+    assert not marker.exists()
+    assert "attacker" not in run.stdout + run.stderr and "x.so" not in run.stdout + run.stderr
+    assert str(tmp_path / "no-checkout") in run.stdout  # DAWN_DIR from the file was not taken either
+
+    # lines that are not exactly DAWN_UPDATE_BRANCH=<branch name> are not a branch: the default is used
+    for text in ("DAWN_UPDATE_BRANCH=--upload-pack=touch @MARKER@\n", "DAWN_UPDATE_BRANCH=-x\n",
+                 "DAWN_UPDATE_BRANCH=$(touch @MARKER@)\n", "DAWN_UPDATE_BRANCH=`touch @MARKER@`\n", "DAWN_UPDATE_BRANCH=main; touch @MARKER@\n",
+                 "DAWN_UPDATE_BRANCH=.hidden\n", "DAWN_UPDATE_BRANCH=/abs\n", " DAWN_UPDATE_BRANCH=dev\n", "DAWN_UPDATE_BRANCH=dev \n",
+                 "DAWN_UPDATE_BRANCH=\"dev\"\n", "export DAWN_UPDATE_BRANCH=dev\n", f"DAWN_UPDATE_BRANCH={'a' * 101}\n", "", "\x00\x01\n", hostile):
+        run, marker = run_updater(tmp_path, text)
+        assert branch_used(run) == "main", (text, run.stdout, run.stderr)
+        assert not marker.exists(), text
+    run, _ = run_updater(tmp_path, "DAWN_UPDATE_BRANCH=a..b\n")  # reads like a name, is not one: no update at all
+    assert run.returncode == 1 and branch_used(run) is None and "refusing the branch name" in run.stdout
+    run, _ = run_updater(tmp_path, None)  # no file at all (a clock that never updated)
+    assert branch_used(run) == "main"
+    run, _ = run_updater(tmp_path, "DAWN_UPDATE_BRANCH=dev\n", link=True)  # a link is not followed
+    assert branch_used(run) == "main"
+    run, _ = run_updater(tmp_path, "DAWN_UPDATE_BRANCH=dev\nDAWN_UPDATE_BRANCH=other\n")
+    assert branch_used(run) == "dev"
+
+    # an argument wins over the file and is held to the same rule
+    run, _ = run_updater(tmp_path, "DAWN_UPDATE_BRANCH=dev\n", "main")
+    assert branch_used(run) == "main"
+    for bad in ("-x", "--upload-pack=touch /tmp/x", "a..b", ".hidden", "/abs", "a b", "a;b", "$(touch @MARKER@)", "a" * 101, "café"):
+        run, marker = run_updater(tmp_path, None, bad.replace("@MARKER@", str(tmp_path / "ran-as-root")))
+        assert run.returncode == 1 and "refusing the branch name" in run.stdout, (bad, run.stdout, run.stderr)
+        assert branch_used(run) is None and not marker.exists()
+        assert '"status": "failed"' in (tmp_path / "result.json").read_text()
+
+
+# ---- DAWN-05: the setup hotspot -----------------------------------------------------------------------------------
+HOTSPOT_CLIENT = ("10.42.0.23", 40000)
+
+
+def quiet_network(app):
+    """The network service with its poll loop stopped, so a test sets the network's state by hand."""
+    from dawn_core.net.service import NetworkService
+
+    net = app.state.ctx.svc(NetworkService)
+    if net._task:
+        net._task.cancel()
+    return net
+
+
+async def test_the_hotspot_password_is_this_clocks_own(app) -> None:
+    from dawn_core.net.service import NetworkService, new_hotspot_password
+
+    ctx = app.state.ctx
+    net = quiet_network(app)
+    assert DawnConfig().network.hotspot.password is None  # no password ships in the defaults any more
+    pw = net.hotspot_password()
+    assert re.fullmatch(r"[a-hjkmnp-z2-9]{4}-[a-hjkmnp-z2-9]{4}-[a-hjkmnp-z2-9]{4}", pw), pw
+    assert pw != "dawnsetup" and net.hotspot_password() == pw
+    assert len({new_hotspot_password() for _ in range(50)}) == 50  # another clock gets another one
+    other = NetworkService(ctx)  # dawn-core restarted: the same password as before, from the database
+    assert other.hotspot_password() == pw
+    await other._hub.aclose()
+
+    await ctx.cfg_mgr.update({"network": {"hotspot": {"password": "dawnsetup"}}})  # what every existing config.yaml says
+    assert net.hotspot_password() == pw
+    await ctx.cfg_mgr.update({"network": {"hotspot": {"password": "our own words"}}})  # a password someone chose is used
+    assert net.hotspot_password() == "our own words"
+    await ctx.cfg_mgr.update({"network": {"hotspot": {"password": None}}})
+    assert net.hotspot_password() == pw
+
+    await net._hotspot(True)  # what the face shows and the QR code says is the password the hotspot has
+    setup = ctx.store.state.face.setup
+    assert setup.password == pw and setup.qr_payload.endswith(f";P:{pw};;")
+    async with client(app) as c:
+        assert pw not in (await c.get("/api/system/backup")).text  # it stays on this clock
+        assert pw not in (await c.get("/api/config")).text
+    await net._hotspot(False)
+
+    async with client(app) as c:  # the demo of the setup screen is a picture, not the real thing
+        await c.post("/api/face/demo", json={"mode": "setup"})
+        assert ctx.store.state.face.setup.password == "demo-only" and pw not in ctx.store.state.face.setup.qr_payload
+        await c.post("/api/face/demo", json={"mode": None})
+
+
+def test_the_wifi_qr_text_escapes_what_phones_expect_escaped() -> None:
+    from dawn_core.net.service import wifi_qr
+
+    assert wifi_qr("Dawn-AB12", "abcd-efgh-jkmn") == "WIFI:T:WPA;S:Dawn-AB12;P:abcd-efgh-jkmn;;"  # as it always was
+    assert wifi_qr("My;Net", 'p:a"s\\s,w') == 'WIFI:T:WPA;S:My\\;Net;P:p\\:a\\"s\\\\s\\,w;;'
+
+
+async def test_from_the_setup_hotspot_only_wifi_can_be_set_up(app, monkeypatch) -> None:
+    ctx = app.state.ctx
+    net = quiet_network(app)
+    st = ctx.store.state.system.network
+    before = ctx.config.model_dump(mode="json")
+    changes = [("PATCH", "/api/config", {"general": {"name": "Mine now"}}), ("PUT", "/api/config", before),
+               ("PUT", "/api/audio/volume", {"volume": 5}), ("POST", "/api/face/wake", None), ("POST", "/api/system/restore", {}),
+               ("POST", "/api/config/reload", None), ("POST", "/api/wifi/connect/", {"ssid": "x"}), ("POST", "/API/wifi/connect", {"ssid": "x"}),
+               ("POST", "//api/wifi/connect", {"ssid": "x"}), ("DELETE", "/api/alarms/1", None), ("POST", "/", None)]
+
+    def hotspot(active: bool, online: bool, ip: str | None) -> None:
+        net.hotspot_active = st.hotspot_active = active
+        st.online, st.ip = online, ip
+
+    async def refused(c: AsyncClient) -> None:
+        for method, path, body in changes:
+            r = await c.request(method, path, json=body)
+            assert r.status_code == 403 and "setup hotspot" in r.json()["detail"], (method, path, r.status_code, r.text)
+        assert ctx.config.model_dump(mode="json") == before
+
+    hotspot(True, False, "10.42.0.1")
+    for addr in (HOTSPOT_CLIENT, ("::ffff:10.42.0.23", 40000), ("10.42.0.254", 1)):
+        async with client(app, addr) as c:
+            assert (await c.get("/api/config")).status_code == 200  # looking is as before
+            assert (await c.get("/api/wifi/networks")).status_code == 200
+            assert (await c.get("/")).status_code == 200
+            await refused(c)
+            for path, body in (("/api/auth/login", {"pin": "0000"}), ("/api/auth/logout", None)):  # signing in still works
+                r = await c.post(path, json=body)
+                assert "setup hotspot" not in r.text, r.text
+    # everyone else is as before while the hotspot is up: the clock's own face, and a wired network
+    for addr in (("127.0.0.1", 40000), LAN, ("10.42.1.23", 40000), ("10.43.0.23", 40000)):
+        async with client(app, addr) as c:
+            r = await c.post("/api/face/wake")
+            assert r.status_code == 200, (addr, r.text)
+
+    # nothing says the hotspot is up (dawn-core restarted while NetworkManager kept it): still the hotspot
+    for state in ((False, False, None), (False, True, "192.168.1.42"), (False, False, "10.42.0.57"), (False, True, "10.42.0.1")):
+        hotspot(*state)
+        async with client(app, HOTSPOT_CLIENT) as c:
+            await refused(c)
+    # ...unless the clock is itself an online member of a network that uses the same addresses
+    hotspot(False, True, "10.42.0.57")
+    async with client(app, HOTSPOT_CLIENT) as c:
+        r = await c.patch("/api/config", json={"general": {"name": "Shared laptop network"}})
+        assert r.status_code == 200, r.text
+        await c.patch("/api/config", json={"general": {"name": before["general"]["name"]}})
+
+    # the one thing the hotspot is for
+    hotspot(True, False, "10.42.0.1")
+    posted: list[dict] = []
+
+    async def hub_post(url, json=None, **kw):  # the simulator's hub is not running here
+        posted.append(json)
+
+    monkeypatch.setattr(net._hub, "post", hub_post)
+    async with client(app, HOTSPOT_CLIENT) as c:
+        r = await c.post("/api/wifi/connect", json={"ssid": "HomeWiFi", "psk": "correct horse"})
+        assert r.status_code == 200 and r.json()["ok"], r.text
+    assert posted and not net.hotspot_active

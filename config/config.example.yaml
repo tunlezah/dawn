@@ -395,7 +395,8 @@ network:
     enabled: true
     # Hotspot SSID (null = <name>-<serial4>).
     ssid: null
-    password: dawnsetup
+    # Hotspot password. null = one made up for this clock, shown on the face with the QR code (as is 'dawnsetup', the password every clock used to share).
+    password: null
     # Seconds without a network before the hotspot starts, on a box with no saved Wi-Fi network.
     wait_for_network_s: 45
     # Seconds without a network before the hotspot starts when a Wi-Fi network is saved (a router rebooting at night is not a reason to go into setup).

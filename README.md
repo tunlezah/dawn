@@ -163,14 +163,18 @@ SDR antenna lead: the SHIM's output is unfiltered ~300 kHz PWM.
    calibration matrix (`/etc/udev/rules.d/98-dawn-touch.rules`), then reboot.
 3. The face reaches standby within about 40 s. Without a network it starts a
    setup hotspot and shows its SSID, password and a Wi-Fi QR code; join it and
-   open `http://10.42.0.1:8080/` to pick a Wi-Fi network. (Once a Wi-Fi network is saved, losing it later does not
-   take over the face; see *Wi-Fi lost* under [Troubleshooting](#troubleshooting).)
+   open `http://10.42.0.1:8080/` to pick a Wi-Fi network. The password is made up by each clock (set your own
+   with `network.hotspot.password`), and from the hotspot the Wi-Fi network is the only thing that can be set:
+   everything else is done in step 4, once the clock is on your network. (Once a Wi-Fi network is saved, losing it
+   later does not take over the face; see *Wi-Fi lost* under [Troubleshooting](#troubleshooting).)
 4. Open `http://dawn.local:8080/` (core listens on port 8080; nothing answers on 80):
    - **Radio → Scan** to find DAB+ ensembles (Australian capital channels first),
      star stations as presets.
    - **Alarms → Add**.
    - **Settings** for location (or let the GPS fill it), holiday state, time
-     zone, name, PIN, backups and updates. *All options* edits any config value.
+     zone, name, PIN, backups and updates. *All options* shows every config value and edits
+     all but the ones that belong to the install (programs, paths and addresses; greyed
+     out). Those are changed in `/etc/dawn/config.yaml` on the clock.
 
 ### Calibrating the volume ceiling
 
