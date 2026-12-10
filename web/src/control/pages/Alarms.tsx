@@ -1,7 +1,7 @@
 import { useEffect, useState as useReactState } from 'react';
 import { useState } from '../../shared/store';
 import { Card, ClockInput, Empty, Row, Sheet, Switch } from '../../shared/components';
-import { api, actions, ApiError, ifMatch } from '../../shared/api';
+import { api, actions, ApiError, errorText, ifMatch } from '../../shared/api';
 import { fmtDayTime } from '../../shared/time';
 import { DAYS, EMPTY_ALARM as EMPTY, STATES, repeatLabel, ringNote, sourceLabel } from '../../shared/alarms';
 import type { AlarmForm } from '../../shared/alarms';
@@ -11,9 +11,13 @@ export function Alarms() {
   const s = useState();
   const [editing, setEditing] = useReactState<(AlarmForm & { id?: number }) | null>(null);
   const [leave, setLeave] = useReactState(s.alarms.on_leave_until ?? '');
+  // why the clock refused what is in the editor (a sound it will not play, a time it cannot read): said in the
+  // editor, which stays open with what was typed
+  const [refused, setRefused] = useReactState<string | null>(null);
   useEffect(() => setLeave(s.alarms.on_leave_until ?? ''), [s.alarms.on_leave_until]);
 
   const openEdit = async (a?: AlarmSummary) => {
+    setRefused(null);
     if (!a) { setEditing({ ...EMPTY }); return; }
     const full = await api.get<AlarmForm & { id: number }>(`/api/alarms/${a.id}`);
     setEditing(full);
@@ -23,20 +27,27 @@ export function Alarms() {
     const { id, version, ...body } = editing as AlarmForm & { id?: number; version?: string; next_at?: string; last_fired_occurrence?: string };
     delete (body as Record<string, unknown>).next_at; delete (body as Record<string, unknown>).last_fired_occurrence;
     try {
-      // If-Match: a change made meanwhile on the clock (or another phone) is not overwritten unseen
-      if (id) await api.put(`/api/alarms/${id}`, body, ifMatch(version)); else await api.post('/api/alarms', body);
-    } catch (e) {
-      if (!(e instanceof ApiError) || e.status !== 412 || !id) throw e;
-      const current = (e.detail as { alarm?: AlarmForm & { id: number; version: string } } | undefined)?.alarm;
-      if (!current) throw e;
-      if (!confirm('This alarm was changed somewhere else (on the clock, or another phone) while you were editing it.\n\nOK: save your version over it.\nCancel: show the new version.')) {
-        setEditing(current);
-        return;
+      try {
+        // If-Match: a change made meanwhile on the clock (or another phone) is not overwritten unseen
+        if (id) await api.put(`/api/alarms/${id}`, body, ifMatch(version)); else await api.post('/api/alarms', body);
+      } catch (e) {
+        if (!(e instanceof ApiError) || e.status !== 412 || !id) throw e;
+        const current = (e.detail as { alarm?: AlarmForm & { id: number; version: string } } | undefined)?.alarm;
+        if (!current) throw e;
+        if (!confirm('This alarm was changed somewhere else (on the clock, or another phone) while you were editing it.\n\nOK: save your version over it.\nCancel: show the new version.')) {
+          setEditing(current);
+          return;
+        }
+        await api.put(`/api/alarms/${id}`, body, ifMatch(current.version));
       }
-      await api.put(`/api/alarms/${id}`, body, ifMatch(current.version));
+    } catch (e) {
+      setRefused(errorText(e));
+      return;
     }
+    setRefused(null);
     setEditing(null);
   };
+  const testRing = (request: Promise<unknown>) => request.then(() => setRefused(null), (e: unknown) => setRefused(errorText(e)));
   const set = <K extends keyof AlarmForm>(k: K, v: AlarmForm[K]) => setEditing((e) => (e ? { ...e, [k]: v } : e));
 
   return (
@@ -126,9 +137,10 @@ export function Alarms() {
               <Row label="Chime fallback after (s)" hint="without audio flowing"><input type="number" min={3} max={120} value={editing.fallback_after_s} onChange={(e) => set('fallback_after_s', Number(e.target.value))} className="w-24" /></Row>
               <Row label="Stop after (min)" hint="from the first ring, snoozes included · an hour at most"><input type="number" min={1} max={60} value={editing.max_ring_minutes} onChange={(e) => set('max_ring_minutes', Math.max(1, Math.min(60, Number(e.target.value) || 60)))} className="w-24" /></Row>
             </details>
+            {refused && <p className="text-sm text-err" role="alert">{refused}</p>}
             <div className="flex gap-2 pt-2">
-              {editing.id && <button className="btn" onClick={() => api.post(`/api/alarms/${editing.id}/test`)}>Test ring</button>}
-              {!editing.id && <button className="btn" onClick={() => api.post('/api/alarms/test', { source: editing.source, label: editing.label, volume: editing.volume, ramp_seconds: 0 })}>Test ring</button>}
+              {editing.id && <button className="btn" onClick={() => testRing(api.post(`/api/alarms/${editing.id}/test`))}>Test ring</button>}
+              {!editing.id && <button className="btn" onClick={() => testRing(api.post('/api/alarms/test', { source: editing.source, label: editing.label, volume: editing.volume, ramp_seconds: 0 }))}>Test ring</button>}
               {editing.id && <button className="btn btn-ghost text-err" onClick={async () => { await api.del(`/api/alarms/${editing.id}`); setEditing(null); }}>Delete</button>}
               <div className="flex-1" />
               <button className="btn btn-primary" onClick={save}>Save</button>

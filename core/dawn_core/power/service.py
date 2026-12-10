@@ -169,7 +169,7 @@ class PowerService(Service):
         if hub is not None:
             # an open control UI (a phone, a laptop) is someone using the clock: its page pings every 15 s
             for info in hub.info.values():
-                if info.get("role") != "face":
+                if info.get("role") not in ("face", "face-remote"):  # a face, wherever it is shown, is not someone at the controls
                     last = max(last, float(info.get("last_seen") or 0.0))
         nxt = st.alarms.next
         next_at = None

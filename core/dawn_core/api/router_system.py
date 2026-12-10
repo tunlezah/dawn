@@ -4,8 +4,9 @@ from typing import Any
 
 from fastapi import APIRouter, Body, Depends, HTTPException
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
+from ..config.loader import explain
 from ..context import DawnContext
 from ..logging_setup import RING
 from ..system import backup, power, update
@@ -24,11 +25,15 @@ async def get_backup(ctx: DawnContext = Depends(get_ctx)) -> JSONResponse:
 
 @router.post("/restore")
 async def post_restore(doc: dict[str, Any] = Body(...), ctx: DawnContext = Depends(get_ctx)) -> dict[str, Any]:
+    kept: list[str] = []  # settings that belong to the install: the backup's values for them are not taken
     try:
-        counts = await backup.restore_backup(ctx, doc)
+        counts = await backup.restore_backup(ctx, doc, kept=kept)
+    except ValidationError as e:
+        # not str(e): pydantic quotes the document it refused, and this clock's PIN has been put into that by then
+        raise HTTPException(422, explain(e)) from e
     except Exception as e:  # noqa: BLE001
         raise HTTPException(422, str(e)) from e
-    return {"ok": True, "restored": counts}
+    return {"ok": True, "restored": counts, "kept": kept}
 
 
 @router.put("/hostname")

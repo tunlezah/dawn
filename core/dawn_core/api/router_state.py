@@ -9,6 +9,7 @@ from ..state.ui import UIState
 from .deps import get_ctx
 
 router = APIRouter(prefix="/api", tags=["state"])
+EVENTS_MAX = 1000
 
 
 @router.get("/state", response_model=UIState)
@@ -18,7 +19,9 @@ def get_state(ctx: DawnContext = Depends(get_ctx)) -> Any:
 
 @router.get("/events")
 def get_events(limit: int = 100, ctx: DawnContext = Depends(get_ctx)) -> list[dict[str, Any]]:
-    return ctx.db.recent_events(limit)
+    # at most EVENTS_MAX: an unbounded (or negative, which SQLite reads as unbounded) limit had dawn-core read and
+    # serialise the whole table for anyone who asked. Clamped, not refused: more than this was never shown anywhere.
+    return ctx.db.recent_events(max(0, min(limit, EVENTS_MAX)))
 
 
 @router.post("/debug/cancel/{name}", include_in_schema=False)

@@ -8,7 +8,8 @@ from typing import Any
 from sqlmodel import delete, select
 
 from .. import __version__
-from ..config import DawnConfig
+from ..config import DawnConfig, policy
+from ..config.loader import tidy_names, tidy_plain
 from ..context import DawnContext
 from ..db.models import KV, AlarmRow, DabEnsembleRow, DabServiceRow, PresetRow
 
@@ -18,7 +19,7 @@ TABLES = {"alarms": AlarmRow, "presets": PresetRow, "dab_services": DabServiceRo
 
 
 def make_backup(ctx: DawnContext) -> dict[str, Any]:
-    out: dict[str, Any] = {"dawn_backup": 1, "version": __version__, "created_at": ctx.store.iso(), "config": ctx.config.model_dump(mode="json"), "db": {}}
+    out: dict[str, Any] = {"dawn_backup": 1, "version": __version__, "created_at": ctx.store.iso(), "config": policy.redact(ctx.config.model_dump(mode="json")), "db": {}}
     with ctx.db.session() as s:
         for name, model in TABLES.items():
             out["db"][name] = [r.model_dump(mode="json") for r in s.exec(select(model)).all()]
@@ -39,10 +40,17 @@ def _check_alarm(r: dict[str, Any]) -> None:
         raise ValueError(f"alarm {r.get('label', r.get('id'))!r} in the backup is not valid: {e}") from e
 
 
-async def restore_backup(ctx: DawnContext, doc: dict[str, Any]) -> dict[str, int]:
+async def restore_backup(ctx: DawnContext, doc: dict[str, Any], *, kept: list[str] | None = None) -> dict[str, int]:
+    """Replace the database tables and the configuration with a backup's. Returns how many rows of each table came
+    back. `kept` (a list to fill in) receives the settings of this clock that the backup did not replace."""
     if doc.get("dawn_backup") != 1:
         raise ValueError("not a Dawn backup document")
-    cfg = DawnConfig.model_validate(doc.get("config") or {})
+    cfg_doc = doc.get("config") or {}
+    if isinstance(cfg_doc, dict):
+        tidy_names(cfg_doc, "backup")  # a backup from before the name rule is restored, not refused
+        tidy_plain(cfg_doc, "backup")  # ...and so is one from before decoder arguments and the branch had to be plain
+        cfg_doc = policy.own_pin(ctx.config, cfg_doc)  # a backup carries no PIN: this clock keeps the one it has
+    cfg = DawnConfig.model_validate(cfg_doc)
     for r in doc.get("db", {}).get("alarms") or []:
         _check_alarm(dict(r))
     counts: dict[str, int] = {}
@@ -60,9 +68,8 @@ async def restore_backup(ctx: DawnContext, doc: dict[str, Any]) -> dict[str, int
             counts[name] = len(rows)
         kv = doc.get("db", {}).get("kv")
         if isinstance(kv, dict):
+            kv = {k: v for k, v in kv.items() if not str(k).startswith("auth.")}  # secrets are this clock's own
             for k, v in kv.items():
-                if k.startswith("auth."):
-                    continue
                 row = s.get(KV, k)
                 if row is None:
                     s.add(KV(key=k, value=str(v)))
@@ -71,7 +78,10 @@ async def restore_backup(ctx: DawnContext, doc: dict[str, Any]) -> dict[str, int
                     s.add(row)
             counts["kv"] = len(kv)
         s.commit()
-    await ctx.cfg_mgr.replace(cfg.model_dump(mode="json"))
+    # a backup is a document from the network like any other: this clock's programs, paths and addresses stay its own
+    if kept is not None:
+        kept.extend(policy.changed_locked(ctx.config, cfg))
+    await ctx.cfg_mgr.replace(cfg.model_dump(mode="json"), policy=policy.keep_locked)
     ctx.db.log_event("restore", **counts)
     # services re-read their data on publish
     from ..alarms.service import AlarmService

@@ -24,6 +24,12 @@ def ENV_FILE(ctx: DawnContext) -> Path:  # noqa: N802 - a path, like the constan
     return ctx.data_dir / "update.env"
 
 
+def branch_file_text(cfg) -> str:  # noqa: ANN001 - a DawnConfig
+    """What dawn-core writes to ENV_FILE: one line, which deploy/bin/dawn-update (root) reads as text for a branch name
+    and nothing else."""
+    return f"DAWN_UPDATE_BRANCH={cfg.system.update_branch}\n"
+
+
 def RESULT_FILE(ctx: DawnContext) -> Path:  # noqa: N802
     return ctx.data_dir / "update-result.json"
 
@@ -130,7 +136,7 @@ async def _run(ctx: DawnContext) -> None:
                 ctx.store.touch()
             return
         try:
-            ENV_FILE(ctx).write_text(f"DAWN_UPDATE_BRANCH={ctx.config.system.update_branch}\n")
+            ENV_FILE(ctx).write_text(branch_file_text(ctx.config))
         except OSError as e:
             raise RuntimeError(f"cannot write {ENV_FILE(ctx)}: {e}") from e
         offset = _log_size()

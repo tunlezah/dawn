@@ -7,6 +7,8 @@ Keep field descriptions short and user-facing: they are shown in the UI.
 
 from __future__ import annotations
 
+import re
+import unicodedata
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -19,6 +21,45 @@ class StrictModel(BaseModel):
 
 
 # --------------------------------------------------------------------------- #
+# Device names
+# --------------------------------------------------------------------------- #
+# The clock's name ends up in shairport-sync's config file (inside a quoted string, written by a root script), in
+# BlueZ and in mDNS. It is free text (accents, emoji, punctuation), minus what those cannot carry: the quote and the
+# backslash that end or escape that string, anything that breaks a line, and anything longer than one DNS label.
+NAME_MAX = 63
+_NAME_BAD_CHARS = frozenset('"\\\ufeff\ufffe\uffff')
+_NAME_BAD_CATEGORIES = frozenset({"Cc", "Cs", "Zl", "Zp"})  # control characters, lone surrogates, line and paragraph separators
+
+
+def _name_char_ok(c: str) -> bool:
+    return c not in _NAME_BAD_CHARS and unicodedata.category(c) not in _NAME_BAD_CATEGORIES
+
+
+def clean_device_name(v: str) -> str:
+    """`v` with everything a name may not hold taken out (for a file or a backup; see config/loader.py tidy_names)."""
+    return "".join(c for c in v if _name_char_ok(c)).strip()[:NAME_MAX].strip()
+
+
+def _device_name(v: object) -> object:
+    if not isinstance(v, str):
+        return v  # not a string: left for pydantic to refuse
+    v = v.strip()
+    if not v:
+        raise ValueError("a name cannot be empty")
+    if len(v) > NAME_MAX:
+        raise ValueError(f"a name is at most {NAME_MAX} characters")
+    if not all(_name_char_ok(c) for c in v):
+        raise ValueError('a name cannot contain ", \\ or control characters')
+    return v
+
+
+def _optional_device_name(v: object) -> object:
+    if isinstance(v, str) and not v.strip():
+        return None  # an empty name has always meant "use general.name"
+    return _device_name(v)
+
+
+# --------------------------------------------------------------------------- #
 # General
 # --------------------------------------------------------------------------- #
 class GeneralConfig(StrictModel):
@@ -28,6 +69,11 @@ class GeneralConfig(StrictModel):
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
     data_dir: str = Field("/var/lib/dawn", description="Writable state directory (SQLite, caches, media).")
     runtime_dir: str = Field("/run/dawn", description="Runtime directory for sockets and the heartbeat file.")
+
+    @field_validator("name", mode="before")
+    @classmethod
+    def _name_ok(cls, v: object) -> object:
+        return _device_name(v)
 
     @field_validator("timezone")
     @classmethod
@@ -309,6 +355,11 @@ class AirPlayConfig(StrictModel):
     metadata_pipe: str = "/tmp/shairport-sync-metadata"
     dbus: bool = Field(True, description="Use the shairport-sync D-Bus interface for pause/resume.")
 
+    @field_validator("name", mode="before")
+    @classmethod
+    def _name_ok(cls, v: object) -> object:
+        return _optional_device_name(v)
+
 
 class BluetoothConfig(StrictModel):
     enabled: bool = True
@@ -317,10 +368,41 @@ class BluetoothConfig(StrictModel):
     discoverable_timeout_s: int = Field(180, ge=30, le=600)
     adapter: str = "hci0"
 
+    @field_validator("name", mode="before")
+    @classmethod
+    def _name_ok(cls, v: object) -> object:
+        return _optional_device_name(v)
+
 
 # --------------------------------------------------------------------------- #
 # DAB+
 # --------------------------------------------------------------------------- #
+WELLE_ARGS_MAX = 32
+_WELLE_ARG = re.compile(r"[A-Za-z0-9_.,:+=/@-]{1,64}")
+BRANCH_PATTERN = r"^[A-Za-z0-9_][A-Za-z0-9._/-]{0,99}$"
+_BRANCH = re.compile(BRANCH_PATTERN)
+
+
+def plain_welle_args(v: list[str]) -> list[str]:
+    """welle-cli arguments as they are kept: each item split at spaces (the shell did that anyway), every argument a
+    plain token. ValueError otherwise. They reach welle-cli through a systemd EnvironmentFile and an unquoted shell
+    expansion (dab.env, dawn-dab.service): a line break there adds a variable to the unit's environment, and quotes,
+    `$` or `*` mean something to systemd or the shell."""
+    args = [tok for a in v for tok in a.split(" ") if tok]
+    if len(args) > WELLE_ARGS_MAX:
+        raise ValueError(f"at most {WELLE_ARGS_MAX} welle-cli arguments")
+    for a in args:
+        if not _WELLE_ARG.fullmatch(a):
+            raise ValueError(f"welle-cli argument {a!r}: only letters, digits and _ . , : + = / @ - are allowed (at most 64 characters)")
+    return args
+
+
+def branch_name_ok(v: str) -> bool:
+    """A git branch name as dawn-core and (as root) dawn-update hand it to git: it never starts like an option and
+    holds no `..`. deploy/bin/dawn-update applies the same rule to what it reads."""
+    return _BRANCH.fullmatch(v) is not None and ".." not in v
+
+
 class DabConfig(StrictModel):
     enabled: bool = True
     welle_url: str = Field("http://127.0.0.1:8000", description="welle-cli web interface base URL.")
@@ -360,6 +442,13 @@ class DabConfig(StrictModel):
     @classmethod
     def _channels_upper(cls, v: list[str]) -> list[str]:
         return [c.upper() for c in v]
+
+    @field_validator("welle_args", mode="before")
+    @classmethod
+    def _plain_args(cls, v: object) -> object:
+        if not isinstance(v, list) or not all(isinstance(a, str) for a in v):
+            return v  # left for pydantic to refuse
+        return plain_welle_args(v)
 
 
 # --------------------------------------------------------------------------- #
@@ -453,7 +542,10 @@ class WeatherConfig(StrictModel):
 class HotspotConfig(StrictModel):
     enabled: bool = True
     ssid: str | None = Field(None, description="Hotspot SSID (null = <name>-<serial4>).")
-    password: str = Field("dawnsetup", min_length=8, max_length=63)
+    password: str | None = Field(
+        None, min_length=8, max_length=63,
+        description="Hotspot password. null = one made up for this clock, shown on the face with the QR code (as is 'dawnsetup', the password every clock used to share).",
+    )
     wait_for_network_s: int = Field(45, ge=5, le=600, description="Seconds without a network before the hotspot starts, on a box with no saved Wi-Fi network.")
     configured_wait_s: int = Field(
         900, ge=10, le=86400,
@@ -472,9 +564,24 @@ class NetworkConfig(StrictModel):
     online_check_interval_s: int = Field(30, ge=5, le=600)
 
 
+PIN_MASK = "********"  # what a set PIN reads as outside the clock (config/policy.py)
+
+
 class AuthConfig(StrictModel):
-    pin: str | None = Field(None, description="Optional PIN for the control UI (null = open on the LAN).")
+    pin: str | None = Field(
+        None,
+        description="Optional PIN for the control UI (null = open on the LAN); in this file, write it in quotes. The web UI and backups never show it: a PIN that is set reads ********. Setting another signs everyone out.",
+    )
     session_hours: int = Field(24 * 30, ge=1)
+
+    @field_validator("pin")
+    @classmethod
+    def _not_the_mask(cls, v: str | None) -> str | None:
+        # the YAML view shows a set PIN as the mask; pasted into the file from there it would be the PIN, and one
+        # anybody can guess
+        if v == PIN_MASK:
+            raise ValueError("this is what a PIN that is set is shown as, not a PIN: write the PIN itself")
+        return v
 
 
 class WebConfig(StrictModel):
@@ -483,7 +590,7 @@ class WebConfig(StrictModel):
     static_dir: str | None = Field(None, description="Built web assets (null = bundled web/dist).")
     cors_origins: list[str] = Field(
         default_factory=list,
-        description="Other web origins allowed to call the API from a browser (e.g. http://laptop.local:5173 for UI development). '*' is ignored: it would let any page on the network change the clock.",
+        description="Other web origins allowed to call the API, open the live connection and show the clock's pages in a frame, from a browser (e.g. http://laptop.local:5173 for UI development, or a dashboard of your own). '*' is ignored: it would let any page on the network change the clock.",
     )
     allowed_hosts: list[str] = Field(
         default_factory=list,
@@ -544,7 +651,9 @@ class SystemConfig(StrictModel):
     cpu_temp_path: str = "/sys/class/thermal/thermal_zone0/temp"
     vcgencmd_binary: str = Field("vcgencmd", description="Reads under-voltage / throttling flags on a Pi.")
     update_repo_dir: str = Field("/opt/dawn", description="Git checkout used by the software updater.")
-    update_branch: str = Field("main", pattern=r"^[A-Za-z0-9._/-]{1,100}$")
+    # a git branch name: it is passed to git (by dawn-core and, as root, by dawn-update), so it never starts like an
+    # option and holds no `..`
+    update_branch: str = Field("main", pattern=BRANCH_PATTERN)
     update_quiet_minutes: int = Field(
         60, ge=0, le=720,
         description="No software update while an alarm, a snooze or a nap is on, or when the next alarm (or its light wake) is due within this many minutes.",
@@ -552,6 +661,13 @@ class SystemConfig(StrictModel):
     sudo_binary: str = "sudo"
     allow_shutdown: bool = True
     log_tail_lines: int = Field(200, ge=20, le=2000)
+
+    @field_validator("update_branch")
+    @classmethod
+    def _no_dotdot(cls, v: str) -> str:
+        if not branch_name_ok(v):
+            raise ValueError("a branch name cannot contain '..'")
+        return v
 
 
 class DiagnosticsConfig(StrictModel):

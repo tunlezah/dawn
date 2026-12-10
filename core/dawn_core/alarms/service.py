@@ -30,6 +30,7 @@ from pydantic import ValidationError
 from sqlmodel import select
 
 from ..audio.service import AudioService
+from ..audio.sources import source_problem
 from ..config import DawnConfig
 from ..context import DawnContext
 from ..db.models import AlarmRow
@@ -694,6 +695,11 @@ class AlarmService(Service):
                 start = "chime" if family != "chime" else "buzzer"
             if no_output:
                 start = "buzzer"  # nothing to play to: the GPIO buzzer and the face at once
+            refused = source_problem(ref)
+            if refused and start == "source":
+                problems.append(refused)
+                pending = False
+                start = "chime"
             if ref.startswith("dab:") and start == "source":
                 dab_problem, hard, under_way = await self._prepare_dab(ref[4:], key)
                 if dab_problem:

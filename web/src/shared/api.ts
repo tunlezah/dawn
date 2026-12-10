@@ -36,6 +36,19 @@ export const api = {
   del: <T = unknown>(p: string, headers?: Record<string, string>) => call<T>('DELETE', p, undefined, headers),
 };
 
+/** What to tell the person when a request was refused: the server's own sentence when it gave one, else which
+ *  fields it did not accept (FastAPI lists them), else the status. */
+export function errorText(e: unknown): string {
+  if (!(e instanceof ApiError)) return e instanceof Error ? e.message : String(e);
+  if (Array.isArray(e.detail)) {
+    const lines = (e.detail as { loc?: unknown[]; msg?: string }[])
+      .filter((d) => d && typeof d.msg === 'string')
+      .map((d) => `${(d.loc ?? []).filter((x) => x !== 'body').join('.')}: ${d.msg}`.replace(/^: /, ''));
+    if (lines.length) return lines.join('; ');
+  }
+  return e.message;
+}
+
 /** If-Match for an alarm's `version`: a change made elsewhere since it was read comes back as a 412, not overwritten. */
 export const ifMatch = (version: string | null | undefined): Record<string, string> | undefined => (version ? { 'if-match': `"${version}"` } : undefined);
 
