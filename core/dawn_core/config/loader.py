@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import datetime
 import logging
 import os
 import secrets
@@ -33,13 +34,13 @@ def config_path() -> Path:
 def _read_yaml(path: Path) -> dict[str, Any]:
     if not path.exists():
         return {}
-    with path.open("r", encoding="utf-8") as f:
-        data = yaml.safe_load(f) or {}
+    text = path.read_text(encoding="utf-8")
+    data = yaml.safe_load(text) or {}
     if not isinstance(data, dict):
         raise ValueError(f"{path}: top level must be a mapping")
     migrate(data)
     tidy_names(data, str(path))
-    tidy_pin(data, str(path))
+    tidy_pin(data, str(path), text)
     return data
 
 
@@ -64,10 +65,30 @@ def _auth_of(data: dict[str, Any]) -> dict[str, Any] | None:
     return auth if isinstance(auth, dict) else None
 
 
-def tidy_pin(data: dict[str, Any], where: str) -> None:
-    """A PIN written in the file without quotes is a number to YAML, and a number is not a valid PIN: validation
-    refused it, and at start-up that put the whole `web` section back to its defaults, PIN included, so the clock
-    came up with none. The digits are the PIN (in place). `pin: no` (false to YAML) is no PIN.
+def _pin_as_written(text: str) -> str | None:
+    """The characters of web.auth.pin as the file has them, when it is one plain value written without quotes."""
+    try:
+        node = yaml.compose(text, Loader=yaml.SafeLoader)
+    except yaml.YAMLError:
+        return None
+    for key in ("web", "auth", "pin"):
+        if not isinstance(node, yaml.MappingNode):
+            return None
+        found = None
+        for k, v in node.value:
+            if isinstance(k, yaml.ScalarNode) and k.value == key:
+                found = v  # written twice, the last one counts: as it does for the loader
+        node = found
+    if isinstance(node, yaml.ScalarNode) and node.style is None:
+        return str(node.value)
+    return None
+
+
+def tidy_pin(data: dict[str, Any], where: str, text: str = "") -> None:
+    """A PIN written in the file without quotes is a number to YAML (or a date, or a time), and that is not a valid
+    PIN: validation refused it, and at start-up that put the whole `web` section back to its defaults, PIN included,
+    so the clock came up with none. The PIN is the characters as the file (`text`) has them, in place: not YAML's
+    reading of them, which is 83 for `0123` and 750 for `12:30`. `pin: no` (false to YAML) is no PIN.
 
     The value is never logged."""
     auth = _auth_of(data)
@@ -76,20 +97,23 @@ def tidy_pin(data: dict[str, Any], where: str) -> None:
     pin = auth.get("pin")
     if pin is False:
         auth["pin"] = None
-    elif isinstance(pin, int) and not isinstance(pin, bool):
-        auth["pin"] = str(pin)
-        log.warning("%s: web.auth.pin is written as a number; its digits are the PIN. Put it in quotes: a number loses its leading zeros.", where)
+    elif isinstance(pin, int | float | datetime.date) and not isinstance(pin, bool):
+        written = _pin_as_written(text)
+        if written:  # else it stays what it is, which validation refuses: no PIN is accepted until it is corrected
+            auth["pin"] = written
+            log.warning("%s: web.auth.pin is written without quotes; the PIN is the characters as they are written there. Put it in quotes.", where)
 
 
-def keep_pin(web: Any) -> tuple[dict[str, Any] | None, str]:
-    """For a `web` section that did not validate: what of its sign-in settings can be kept, and a few words on it.
+def keep_pin(web: Any) -> tuple[dict[str, Any] | None, str, str | None]:
+    """For a `web` section that did not validate: what of its sign-in settings can be kept, a few words on it, and
+    the PIN made up to stand in for the file's when there is one.
 
     The rest of the section goes back to its defaults; the PIN must not go with it, or a slip anywhere under `web:`
     would open a clock its owner had closed. When the PIN itself cannot be read (it is set, and is not text), a PIN
     nobody knows stands in for it: the control page stays closed until the file is corrected."""
     auth = web.get("auth") if isinstance(web, dict) else None
     if not isinstance(auth, dict) or auth.get("pin") in (None, ""):
-        return None, ""
+        return None, "", None
 
     def valid(section: dict[str, Any]) -> bool:
         try:
@@ -100,12 +124,12 @@ def keep_pin(web: Any) -> tuple[dict[str, Any] | None, str]:
 
     for part in (auth, {"pin": auth["pin"]}):
         if valid({"auth": part}):
-            return {"auth": part}, "web (web.auth is kept)"
-    stand_in = {"pin": secrets.token_urlsafe(18)}
-    whole = {**web, "auth": {**auth, **stand_in}}
+            return {"auth": part}, "web (web.auth is kept)", None
+    stand_in = secrets.token_urlsafe(18)
+    whole = {**web, "auth": {**auth, "pin": stand_in}}
     if valid(whole):  # the PIN was all that was wrong with the section
-        return whole, "web.auth.pin (it cannot be read, so no PIN is accepted until it is corrected)"
-    return {"auth": stand_in}, "web (web.auth.pin cannot be read, so no PIN is accepted until it is corrected)"
+        return whole, "web.auth.pin (it cannot be read, so no PIN is accepted until it is corrected)", stand_in
+    return {"auth": {"pin": stand_in}}, "web (web.auth.pin cannot be read, so no PIN is accepted until it is corrected)", stand_in
 
 
 def explain(e: Exception) -> str:
@@ -179,28 +203,42 @@ def load_config(path: Path | None = None) -> DawnConfig:
     return DawnConfig.model_validate(data)
 
 
+PIN_UNREAD = "web.auth.pin cannot be read, so no PIN is accepted until it is corrected in the file"
+
+
 def load_config_lenient(path: Path | None = None) -> tuple[DawnConfig, str | None]:
-    """The config, or as much of it as validates, and what was wrong with it.
+    """The config, or as much of it as validates, and what was wrong with it (see `load_at_start`)."""
+    cfg, error, _unread = load_at_start(path)
+    return cfg, error
+
+
+def load_at_start(path: Path | None = None) -> tuple[DawnConfig, str | None, tuple[str, Any] | None]:
+    """The config, or as much of it as validates, what was wrong with it, and the PIN that could not be read.
 
     A file with one bad value (a hand edit, a key an older version does not know) must not keep dawn-core, and
     with it every alarm, from starting: each top-level section is validated on its own, the ones that fail (and
     unknown keys) are replaced by their defaults, and the error is kept for Diagnostics. A file that cannot be
-    read at all gives the defaults."""
+    read at all gives the defaults.
+
+    The third value is None unless the file sets a PIN that cannot be read: then it is the PIN nobody knows that
+    stands in for it and the value the file has. The stand-in is for this run only and is never written to the file
+    (`ConfigManager._write`)."""
     p = path or config_path()
     try:
-        return load_config(p), None
+        return load_config(p), None, None
     except (ValidationError, ValueError, yaml.YAMLError) as e:
         error = str(e).strip().splitlines()[0] if str(e).strip() else type(e).__name__
     try:
         data = _read_yaml(p)
     except (ValueError, yaml.YAMLError, OSError):
         log.error("%s cannot be read (%s); running with the default configuration", p, error)
-        return DawnConfig(), f"{error}; the whole file is replaced by the defaults"
+        return DawnConfig(), f"{error}; the whole file is replaced by the defaults", None
     good: dict[str, Any] = {}
     # two values that had to become plain are put back alone, not with their whole section
     dropped: list[str] = tidy_plain(data, str(p))
     pin: dict[str, Any] | None = None  # the sign-in settings, when they are all that is kept of `web`
     note = ""
+    stand_in: str | None = None
     for key, value in data.items():
         if key not in DawnConfig.model_fields:
             dropped.append(key)
@@ -211,38 +249,59 @@ def load_config_lenient(path: Path | None = None) -> tuple[DawnConfig, str | Non
         except ValidationError:
             dropped.append(key)
             if key == "web":
-                pin, note = keep_pin(value)
+                pin, note, stand_in = keep_pin(value)
                 if pin is not None:
                     good[key] = pin
     try:
         cfg = DawnConfig.model_validate(good)
     except ValidationError:  # a rule across sections (GPIO pins unique...): the defaults, then
         if pin is None and "web" in good:
-            pin, note = keep_pin(good["web"])
+            pin, note, stand_in = keep_pin(good["web"])
         cfg = DawnConfig.model_validate({"web": pin}) if pin is not None else DawnConfig()  # ...but never without the PIN
         dropped = sorted(set(dropped) | set(good))
     if pin is not None:
         dropped[dropped.index("web")] = note
     what = ", ".join(dropped) or "nothing"
     log.error("%s is invalid (%s); running with the defaults for: %s", p, error, what)
-    return cfg, f"{error}; the defaults are used for: {what}"
+    unread = (stand_in, (_auth_of(data) or {}).get("pin")) if stand_in is not None else None
+    return cfg, f"{error}; the defaults are used for: {what}", unread
+
+
+class _Dumper(yaml.SafeDumper):
+    pass
+
+
+def _represent_str(dumper: yaml.SafeDumper, value: str) -> yaml.ScalarNode:
+    # U+0085, U+2028 and U+2029 are line breaks to YAML. PyYAML writes them as they are inside single quotes and
+    # reads them back as a space or a newline: a PIN or a password holding one was another after the next restart.
+    # In double quotes they are written as escapes.
+    style = '"' if any(c in value for c in "\x85\u2028\u2029") else None
+    return dumper.represent_scalar("tag:yaml.org,2002:str", value, style=style)
+
+
+_Dumper.add_representer(str, _represent_str)
 
 
 def dump_doc(doc: dict[str, Any]) -> str:
     # width: no value is folded onto a second line. install.sh reads general.name with grep, one line at a time,
     # and a name full of quotes is longer in YAML than its 63 characters.
-    return yaml.safe_dump(doc, sort_keys=False, allow_unicode=True, width=4096)
+    return yaml.dump(doc, Dumper=_Dumper, sort_keys=False, allow_unicode=True, width=4096)
 
 
 def dump_config(cfg: DawnConfig) -> str:
     return dump_doc(cfg.model_dump(mode="json"))
 
 
-def write_config(cfg: DawnConfig, path: Path | None = None) -> Path:
+def write_config(cfg: DawnConfig, path: Path | None = None, *, unread_pin: Any = None) -> Path:
+    """Write the config file. `unread_pin`: what the file has for web.auth.pin when that could not be read and
+    `cfg` holds a stand-in for it; the file keeps it."""
     p = path or config_path()
     p.parent.mkdir(parents=True, exist_ok=True)
     tmp = p.with_suffix(p.suffix + ".tmp")
-    text = dump_config(cfg)
+    doc = cfg.model_dump(mode="json")
+    if unread_pin is not None:
+        doc["web"]["auth"]["pin"] = unread_pin
+    text = dump_doc(doc)
     try:
         mode: int | None = stat.S_IMODE(p.stat().st_mode)
     except OSError:
@@ -279,7 +338,8 @@ class ConfigManager:
         self.poll_s = poll_s
         # a file that fails validation does not stop dawn-core: the sections that validate are used, the others
         # fall back to their defaults, and `last_error` says so until the file is fixed
-        self.config, self.last_error = load_config_lenient(self.path)
+        # `_unread_pin`: the file sets a PIN that cannot be read; (the PIN standing in for it, what the file has)
+        self.config, self.last_error, self._unread_pin = load_at_start(self.path)
         self._save_migrated()
         self._mtime = self._stat()
         self._listeners: list[Listener] = []
@@ -348,11 +408,26 @@ class ConfigManager:
             self._report(self.last_error)
             return False
         self.last_error = None
+        self._unread_pin = None
         old, self.config = self.config, new
         log.info("config reloaded from %s", self.path)
         self._report(None)
         await self._notify(old, new)
         return True
+
+    def _write(self, new: DawnConfig) -> str | None:
+        """Write `new` to the file. Returns what is still wrong with the file after that (None: nothing).
+
+        A PIN that stands in for one the file has but that cannot be read is never written: it would replace the
+        owner's PIN, for good, with one nobody knows, on the first unrelated save (the equaliser, the screen
+        brightness). The file keeps what it has until a PIN is set or the file is corrected."""
+        held = self._unread_pin
+        if held is not None and new.web.auth.pin == held[0]:
+            write_config(new, self.path, unread_pin=held[1])
+            return PIN_UNREAD
+        self._unread_pin = None
+        write_config(new, self.path)
+        return None
 
     async def _notify(self, old: DawnConfig, new: DawnConfig) -> None:
         for fn in list(self._listeners):
@@ -370,11 +445,11 @@ class ConfigManager:
         new = DawnConfig.model_validate(merged)
         if policy is not None:
             new = policy(self.config, new)
-        write_config(new, self.path)
+        error = self._write(new)
         self._mtime = self._stat()
         old, self.config = self.config, new
-        self.last_error = None  # written from the validated config: whatever was wrong in the file is gone
-        self._report(None)
+        self.last_error = error  # written from the validated config: whatever else was wrong in the file is gone
+        self._report(error)
         await self._notify(old, new)
         return new
 
@@ -382,11 +457,11 @@ class ConfigManager:
         new = DawnConfig.model_validate(data)
         if policy is not None:
             new = policy(self.config, new)
-        write_config(new, self.path)
+        error = self._write(new)
         self._mtime = self._stat()
         old, self.config = self.config, new
-        self.last_error = None
-        self._report(None)
+        self.last_error = error
+        self._report(error)
         await self._notify(old, new)
         return new
 

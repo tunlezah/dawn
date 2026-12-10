@@ -49,9 +49,11 @@ under *Known limits* and *Not in this release*.
 - **A mistake in the file does not open the clock.** A section of `config.yaml` that fails validation at start-up
   runs on its defaults; for `web` that included the PIN, so one slip under `web:` (or a PIN written without quotes,
   which YAML reads as a number) started the clock with no PIN. The sign-in settings are now kept when the rest of the
-  section is not, an unquoted PIN is read as its digits, and a PIN that cannot be read at all closes the control page
-  until the file is corrected. Restoring a backup, or a `PUT` that does not mention the PIN, never removes it.
-  `config.yaml` keeps the permissions it has when dawn-core rewrites it.
+  section is not, an unquoted PIN is the characters as they are written (`0123` is 0123, not the 83 YAML reads in
+  it), and a PIN that cannot be read at all closes the control page until the file is corrected; the file keeps what
+  its owner wrote until then, whatever else is saved. Restoring a backup, or a `PUT` that does not mention the PIN,
+  never removes it. `config.yaml` keeps the permissions it has when dawn-core rewrites it, and text holding one of the
+  three characters YAML takes for line breaks (U+0085, U+2028, U+2029) is read back as it was written.
 - **A reverse proxy on the box is not the kiosk** (DAWN-08). The kiosk needs no PIN because it connects from
   127.0.0.1; so does everything `tailscale serve`, Caddy or nginx on the clock passes on, for anyone. A request from
   127.0.0.1 that carries a proxy's headers (`X-Forwarded-*`, `Forwarded`, `X-Real-IP`, `Via`, `Tailscale-*`,

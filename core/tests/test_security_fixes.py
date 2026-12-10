@@ -1430,10 +1430,18 @@ async def test_the_hotspot_is_told_by_where_a_request_arrived(app) -> None:
         assert not await may_change(server), server
         state(False, True, "10.42.0.57")
         assert await may_change(server), server
-    # and none of this is about anyone outside the range
+    # and none of this is about anyone outside the range...
     state(True, False, "10.42.0.1")
-    for server in ("10.42.0.1", "192.168.1.42", "dawn.local"):
+    for server in ("192.168.1.42", "dawn.local"):
         assert await may_change(server, LAN) and await may_change(server, KIOSK)
+    # ...unless it arrived on the hotspot's own address: a device there can give itself any address it likes, and the
+    # range is only what the hotspot hands out. A program on the clock itself is not such a device.
+    for s in (*unknown, (True, False, "10.42.0.1")):
+        state(*s)
+        for addr in (LAN, ("192.168.1.50", 40000), ("169.254.7.7", 40000), ("100.64.0.9", 40000)):
+            assert not await may_change("10.42.0.1", addr), (s, addr)
+            assert not await may_change("[::ffff:10.42.0.1]", addr), (s, addr)
+        assert await may_change("10.42.0.1", KIOSK), s
 
 
 async def test_pin_guesses_from_the_hotspot_share_one_allowance(app) -> None:
@@ -1497,17 +1505,98 @@ def test_a_pin_written_as_a_number_is_still_a_pin(tmp_path: Path, caplog) -> Non
     cfg, error = load_config_lenient(p)
     assert error is None and cfg.web.auth.pin == "4821" and cfg.web.port == 8090 and cfg.web.auth.session_hours == 12
     assert load_config(p).web.auth.pin == "4821"  # and a hand edit while dawn-core runs is taken the same way
-    assert "web.auth.pin is written as a number" in caplog.text and "4821" not in caplog.text
-    # what YAML makes of other spellings: the PIN is some digits (the owner is asked for one, and reads why in the log)
-    for text, pin in (("0123", "83"), ("1_000", "1000"), ("'0123'", "0123"), ('"4821"', "4821"), ("0999", "0999"), ("abc", "abc")):
+    assert "web.auth.pin is written without quotes" in caplog.text and "4821" not in caplog.text
+    # the PIN is the characters written, not what YAML reads in them: 0123 is 83 to YAML (octal), 12:30 is 750 (base
+    # 60), 0x1F is 31, and 2026-12-10 is a date. The owner types what the file says.
+    as_written = ("0123", "1_000", "12:30", "0x1F", "+12", "1.50", "2026-12-10", "2026-12-10 07:30:00", "0999", "abc", "007")
+    for text in as_written:
+        write_web(p, f"  auth:\n    pin: {text}\n")
+        cfg, error = load_config_lenient(p)
+        assert error is None and cfg.web.auth.pin == text, (text, cfg.web.auth.pin)
+        p.write_text(f"version: 2\nweb: {{auth: {{pin: {text}}}}}\n")  # written the short way
+        assert load_config(p).web.auth.pin == text, text
+    for text, pin in (("'0123'", "0123"), ('"4821"', "4821"), ("0123   # the door code", "0123")):
         write_web(p, f"  auth:\n    pin: {text}\n")
         cfg, error = load_config_lenient(p)
         assert error is None and cfg.web.auth.pin == pin, text
+    write_web(p, "  auth:\n    pin: 1111\n    pin: 0123\n")  # written twice: the last one, as for every other key
+    assert load_config(p).web.auth.pin == "0123"
+    write_web(p, '  auth:\n    pin: !!int "0123"\n')  # not a plain value: not read as a PIN, and not no PIN either
+    cfg, error = load_config_lenient(p)
+    assert error and cfg.web.auth.pin not in (None, "", "83", "123", "0123")
     # no PIN, however it is said
     for text in ("null", "~", "", "no", "false", "off", "''"):
         write_web(p, f"  auth:\n    pin: {text}\n")
         cfg, error = load_config_lenient(p)
         assert error is None and not cfg.web.auth.pin, text
+
+
+async def test_a_pin_nobody_knows_is_never_saved(tmp_path: Path) -> None:
+    """A PIN in the file that cannot be read is replaced, for this run, by one nobody knows: the control page stays
+    closed until the file is corrected. The next save of anything else (the equaliser, the brightness) wrote the
+    whole configuration, that PIN with it: the owner's own was gone from the file for good."""
+    from dawn_core.config.loader import PIN_UNREAD
+
+    p = tmp_path / "config.yaml"
+    for written, value in (("[1, 2]", [1, 2]), ("yes", True), ("'********'", "********"), ("{a: 1}", {"a": 1})):
+        write_web(p, f"  port: 8090\n  auth:\n    pin: {written}\n    session_hours: 12\n")
+        mgr = ConfigManager(p)
+        stand_in = mgr.config.web.auth.pin
+        assert stand_in and stand_in != value and mgr.last_error, written
+        told: list[str | None] = []
+        mgr.on_error(told.append)
+
+        def in_file() -> dict:
+            assert stand_in not in p.read_text()
+            return yaml.safe_load(p.read_text())
+
+        await mgr.update({"display": {"ambient_after_s": 5}})
+        assert in_file()["web"]["auth"] == {"pin": value, "session_hours": 12} and in_file()["display"]["ambient_after_s"] == 5
+        assert mgr.config.web.auth.pin == stand_in  # still closed
+        assert mgr.last_error == PIN_UNREAD and told == [PIN_UNREAD]  # and Diagnostics still says why
+        # a whole configuration (a restore, a PUT) is written the same way
+        doc = mgr.config.model_dump(mode="json")
+        doc["display"]["ambient_after_s"] = 7
+        await mgr.replace(doc)
+        assert in_file()["web"]["auth"]["pin"] == value and in_file()["display"]["ambient_after_s"] == 7
+        assert mgr.last_error == PIN_UNREAD
+        # the next start finds what the owner wrote: still closed, nothing else lost
+        again = ConfigManager(p)
+        assert again.config.web.auth.pin not in (None, "", stand_in, value) and again.last_error
+        assert again.config.display.ambient_after_s == 7 and again.config.web.port == 8090
+        # a PIN that is set replaces it, and nothing is wrong with the file any more
+        await mgr.update({"web": {"auth": {"pin": "2468"}}})
+        assert in_file()["web"]["auth"]["pin"] == "2468" and mgr.last_error is None and told[-1] is None
+        await mgr.update({"display": {"ambient_after_s": 9}})
+        assert in_file()["web"]["auth"]["pin"] == "2468" and ConfigManager(p).config.web.auth.pin == "2468"
+
+    # corrected by hand while dawn-core runs: that PIN is the one saved from then on
+    write_web(p, "  auth:\n    pin: [1, 2]\n")
+    mgr = ConfigManager(p)
+    stand_in = mgr.config.web.auth.pin
+    write_web(p, "  auth:\n    pin: '1357'\n")
+    assert await mgr.reload() and mgr.config.web.auth.pin == "1357"
+    await mgr.update({"display": {"ambient_after_s": 5}})
+    assert yaml.safe_load(p.read_text())["web"]["auth"]["pin"] == "1357" and mgr.last_error is None
+
+
+def test_what_is_written_to_the_file_is_what_is_read_back(tmp_path: Path) -> None:
+    """U+0085, U+2028 and U+2029 are line breaks to YAML; written inside single quotes they came back as a space or
+    a newline. A PIN holding one was a different PIN after a restart, and a hotspot password made of them came back
+    too short, which put the whole `network` section on its defaults."""
+    from dawn_core.config.loader import dump_doc, load_config, load_config_lenient, write_config
+
+    odd = ("12\x8534", "a\u2028b", "a\u2029b", "\x85", "x\x85\n y", "\x85 \x85", " lead", "trail ", "'", '"', "a: b", "#x", "- x",
+           "multi\nline", "tab\there", "back\\slash", "é😀", "")
+    for s in odd:
+        doc = {"k": s, s or "empty": [s, {"in": s}]}
+        assert yaml.safe_load(dump_doc(doc)) == doc, repr(s)
+    cfg = DawnConfig.model_validate({"web": {"auth": {"pin": "12\x8534"}}, "network": {"hotspot": {"password": "\x85" * 8, "ssid": "a\u2028b"}}})
+    p = tmp_path / "config.yaml"
+    write_config(cfg, p)
+    back, error = load_config_lenient(p)
+    assert error is None and back == cfg and load_config(p).web.auth.pin == "12\x8534"
+    assert back.network.hotspot.password == "\x85" * 8
 
 
 def test_a_mistake_under_web_does_not_take_the_pin_away(tmp_path: Path, caplog) -> None:
@@ -1529,7 +1618,7 @@ def test_a_mistake_under_web_does_not_take_the_pin_away(tmp_path: Path, caplog) 
         assert cfg.web.auth.pin == PIN and cfg.web.auth.session_hours == 24 * 30 and error and PIN not in error, slip
     # a PIN that is set and cannot be read: nobody gets in from elsewhere until the file is corrected, and nothing says
     # what the stand-in is
-    for text in ("[4, 8, 2, 1]", "{a: 1}", "yes", "12.5"):
+    for text in ("[4, 8, 2, 1]", "{a: 1}", "yes", "true", "On"):
         write_web(p, f"  port: 8090\n  auth:\n    pin: {text}\n")
         cfg, error = load_config_lenient(p)
         assert cfg.web.auth.pin and len(cfg.web.auth.pin) >= 20, text

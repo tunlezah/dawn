@@ -75,16 +75,22 @@ def from_hotspot(ctx: DawnContext, client: str, server: str | None = None) -> bo
     the address of the clock it arrived on, when the web server says (uvicorn does; behind a proxy on the box that
     is 127.0.0.1, which tells nothing).
 
-    An address in the hotspot's range says yes while the hotspot is up, and whenever the request arrived on the
-    hotspot's own address: that also covers the minutes after dawn-core restarted while NetworkManager kept the
-    hotspot up. The exception is a clock that is itself an ordinary member of a network using that range (a laptop
+    A request that arrived on the hotspot's own address is from the hotspot, whatever address its sender has (a
+    device there can give itself one outside the range the hotspot hands out); that also covers the minutes after
+    dawn-core restarted while NetworkManager kept the hotspot up. Otherwise an address in the hotspot's range says
+    yes while the hotspot is up. The exception is a clock that is itself an ordinary member of a network using that range (a laptop
     sharing its connection through NetworkManager hands out 10.42.0.x too): there those addresses are the home
     network, the clock is reached on its own address in it, and that must go on working when the internet is down
     and the clock no longer counts as online. Anything still unclear counts as the hotspot."""
+    if _addr(server) == _addr(HOTSPOT_IP):
+        # whatever address the device gave itself: the range is only what the hotspot hands out. A loopback address
+        # is a program on the clock itself, which the network cannot be
+        ip = _addr(client)
+        return not (ip is not None and ip.is_loopback)
     if not _in_hotspot_net(client):
         return False
     net = ctx.store.state.system.network
-    if net.hotspot_active or _addr(server) == _addr(HOTSPOT_IP):
+    if net.hotspot_active:
         return True
     if _in_hotspot_net(server):
         return False  # it arrived on the clock's own address in such a network
