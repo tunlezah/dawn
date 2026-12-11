@@ -7,6 +7,8 @@ import time
 from dataclasses import dataclass, field
 from typing import Any
 
+from .ublox import Receiver
+
 
 @dataclass
 class SimState:
@@ -18,6 +20,10 @@ class SimState:
     gps_sats: int = 9
     gps_signal: float = 38.0  # dBHz of the strongest satellite; the rest fall off from it
     gps_present: bool = True  # the USB receiver is plugged in
+    gps_model: str = "u-blox 7"  # or "u-blox 8": changing it is swapping the dongle (a replug)
+    gps_tp5_nak: bool = False  # the receiver refuses every CFG-TP5 set (ACK-NAK)
+    gpsd_readonly: bool = False  # gpsd started with -b: it refuses to write to the receiver
+    receiver: Receiver = field(default_factory=Receiver)  # CFG-TP5 (its LED) and MON-VER, see ublox.py
     wifi_dbm: float = -58.0
     units_down: list[str] = field(default_factory=list)  # systemd units the sim reports as failed
     dab_sync: bool = True  # decoder has sync on a tuned channel
@@ -64,6 +70,11 @@ class SimState:
             "dab_snr": self.dab_snr,
             "gps_signal": self.gps_signal,
             "gps_present": self.gps_present,
+            "gps_model": self.gps_model,
+            "gps_tp5_nak": self.gps_tp5_nak,
+            "gpsd_readonly": self.gpsd_readonly,
+            "gps_led": self.gps_led(),
+            "gps_tp5": self.receiver.describe(),
             "wifi_dbm": self.wifi_dbm,
             "units_down": self.units_down,
             "sdr_present": self.sdr_present,
@@ -76,6 +87,12 @@ class SimState:
             "chrony_active": self.chrony_active,
             "channel": self.channel,
         }
+
+    def gps_led(self) -> str:
+        """The receiver's LED as someone in the room would see it: blinking, dark, or unplugged."""
+        if not self.gps_present:
+            return "unplugged"
+        return self.receiver.led(fix=self.gps_fix)
 
 
 STATE = SimState()

@@ -189,6 +189,20 @@ http://localhost:8099/.
   - device: edit an alarm and, without saving, ring a test; snooze with the knob, stop with a 2 s hold: the edit is
     still open. `sudo systemctl restart dawn-core`: the alarms are as saved.
 
+- [x] **The GPS dongle's LED is dark: switched off when the receiver is first seen, again after a replug, back on
+  with `timepulse_led: on`, and time sync is untouched.**
+  - sim/tests: `core/tests/test_ubx.py` (frame bytes and Fletcher checksums for the CFG-TP5 set and poll, MON-VER,
+    ACK/NAK), `core/tests/test_gps_led.py` (against the simulator's receiver model: off, the original saved once
+    and only from a lit receiver, per kind; NAK and the retry with the other version byte; no answer; ACKed but
+    unchanged; on restoring it byte for byte; on with nothing saved; through the fake gpsd's `?DEVICE` hexdata and
+    raw watch, gpsd `-b`, waiting for gpsd's own set-up, replug and reconnect; on the serial port Dawn has open;
+    the sim / none / serial / auto routes; backoff; hot reload without a new GPS client; the state and the
+    `gps.led` check; the whole loop at startup, after a replug and on a config change), Playwright
+    "status: the GPS receiver LED…". On the hub: *GPS LED* reads dark; *GPS plugged → off*, then *on*: blinking,
+    then dark within seconds; *GPS refuses CFG-TP5 (NAK)* or *gpsd read-only (-b)* show on *Status → GPS →
+    Receiver LED*; *GPS receiver* switches between the u-blox 7 and 8 models (a replug).
+  - device: see the reference hardware list below.
+
 ## On-device checks: reference hardware
 
 For the final build (Pi 4, Waveshare 43H DSI, Audio Amp SHIM + PC68-4, VEML6030, Adafruit
@@ -239,6 +253,19 @@ these need the hardware.
 - [ ] **dawn-timed reaches chrony.**
   - *Diagnostics → Time sync → DAB → chrony*: FIG 0/10 received, shared memory 2 attached
     (not a dry run), and chrony lists DAB as a source (`chronyc sources`).
+- [ ] **The GPS dongle's LED stays dark, and GPS still keeps time.**
+  - boot with the receiver plugged in and wait for a fix (*Status → GPS* shows 3D fix): the LED stays dark. *Status
+    → GPS → Receiver LED* reads "Off · LED dark"; `journalctl -u dawn-core | grep dawn.gps.led` shows the receiver
+    (u-blox 7 or 8, how it was identified) and "time pulse disabled … (CFG-TP5 version 0)" (1 on a u-blox 8).
+  - `chronyc sources` still lists `#? GPS` / `#- GPS` / `#+ GPS` with a non-zero reach (SHM 0 usable, not `x` or
+    `?`), and the face's GPS dot still shows.
+  - optional, read the receiver itself: `ubxtool -P 14 -p CFG-TP5` (`-P 18` for a u-blox 8; ubxtool is in
+    gpsd-clients and goes through gpsd): the `flags` value has bit 0 (active) clear, e.g. `0xf6`, and both pulse
+    lengths are 0. `/var/lib/dawn/gps-timepulse.json` holds the receiver's own setting.
+  - unplug the dongle, wait 5 s, plug it back in: it blinks again from its factory setting once it has a fix, and is
+    dark again within 30 s (*Status → GPS → Receiver LED* back to "Off").
+  - set `time_sources.gps.timepulse_led: on` (*Settings → All options*, or `config.yaml`): within a few seconds the
+    LED blinks again once a second, with no restart; set it back to `off` and it goes dark.
 - [ ] **Sleep mode is dim enough in a dark bedroom, and the burn-in measures are invisible.**
   - lights off at night: the sleep clock is readable but does not light the room; the backlight
     floor is the panel's real minimum (measure once). In the day, the pixel orbit is not
@@ -266,6 +293,7 @@ these need the hardware.
 | Diagnostics: every check, the time chains, history, actions, API | `test_diagnostics.py` |
 | Time sources: chrony selectdata/ntpdata/sourcestats/activity, gpsd SKY/TOFF, NMEA GSV/GSA | `test_timesync.py` |
 | DAB: upstream mux.json (labels, fct0 sync, errors, TII), welle args, gain index | `test_dab.py` |
+| GPS receiver LED: UBX framing and checksums, CFG-TP5 poll and set, ACK/NAK and the version retry, the saved original, gpsd and serial routes, waiting for gpsd, replug and reconnect, hot reload, status and diagnostics | `test_ubx.py`, `test_gps_led.py`, Playwright "status: the GPS receiver LED…" |
 | Alarm management on the face: alarm versions and If-Match, `face.alarms_open`, the encoder routed to the face, persistence, edits during a ring | `test_face_alarms.py` |
 | Alarm management on the face: the editor's logic; touch, encoder, sync with the web page, conflicts, a ring on top, core away | `web/e2e/alarms.unit.spec.ts`, `web/e2e/alarms.face.spec.ts` |
 | UI smoke (face + control) against the simulator | `web/e2e/*.spec.ts` |

@@ -1,5 +1,5 @@
 import { test, expect } from '@playwright/test';
-import { BASE, SLEEP_DEFAULTS, config, hub, post, reset, state, waitFor } from './helpers';
+import { BASE, SLEEP_DEFAULTS, config, hub, hubState, post, reset, state, waitFor } from './helpers';
 
 test.beforeEach(async () => { await reset(); });
 
@@ -240,5 +240,59 @@ test('display: sleep mode can be turned on, sent to sleep and woken from the web
   } finally {
     await post('/api/display/sleep', { on: false });
     await config({ display: { sleep: SLEEP_DEFAULTS } });
+  }
+});
+
+test('status: the GPS receiver LED is off by default, "on" brings it back, a replug is dark again, a NAK is shown', async ({ page }) => {
+  test.setTimeout(150_000);
+  const hubLed = async () => (await hubState()).gps_led;
+  const replug = async () => {
+    // out long enough for gpsd (and Dawn) to see it go, as any real unplug is
+    await hub({ gps_present: false });
+    await waitFor((s) => ['absent', 'pending'].includes(s.time_sources.gps.led.result), 10_000);
+    await hub({ gps_present: true });
+  };
+  try {
+    await config({ time_sources: { gps: { timepulse_led: 'off' } } });
+    await replug(); // from the receiver's factory setting, so its own is kept for "on"
+    await expect.poll(hubLed, { timeout: 30_000 }).toBe('dark');
+    await waitFor((s) => s.time_sources.gps.led.result === 'applied' && s.time_sources.gps.led.led === 'dark', 20_000);
+    await page.goto('/status');
+    const row = page.getByTestId('status-gps-led');
+    await expect(row).toHaveAttribute('data-result', 'applied');
+    await expect(row).toContainText('Off');
+    await expect(page.getByText(/time pulse disabled|time pulse is disabled/).first()).toBeVisible();
+    // time sync untouched: the GPS still has its fix and still feeds chrony
+    let s = await state();
+    expect(s.time_sources.gps.fix).toBeGreaterThanOrEqual(2);
+
+    // on: the receiver's own setting back, without restarting anything
+    await config({ time_sources: { gps: { timepulse_led: 'on' } } });
+    await expect.poll(hubLed, { timeout: 20_000 }).toBe('blinking');
+    await expect(row).toContainText('On (restored)');
+
+    // off again, then a replug: blinking from its factory setting, dark again within 30 s
+    await config({ time_sources: { gps: { timepulse_led: 'off' } } });
+    await expect.poll(hubLed, { timeout: 20_000 }).toBe('dark');
+    await replug();
+    await expect.poll(hubLed, { timeout: 5_000 }).toBe('blinking');
+    const t0 = Date.now();
+    await expect.poll(hubLed, { timeout: 30_000 }).toBe('dark');
+    expect(Date.now() - t0).toBeLessThan(30_000);
+    s = await state();
+    expect(s.time_sources.gps.presence).toBe('present');
+
+    // a receiver that refuses CFG-TP5: shown as refused, the LED left as it was
+    await hub({ gps_tp5_nak: true });
+    await replug();
+    await waitFor((x) => x.time_sources.gps.led.result === 'nak', 30_000);
+    await expect(row).toHaveAttribute('data-result', 'nak');
+    await expect(row).toContainText('Refused (NAK)');
+    expect(await hubLed()).toBe('blinking');
+  } finally {
+    await hub({ gps_tp5_nak: false });
+    await config({ time_sources: { gps: { timepulse_led: 'off' } } });
+    await replug(); // a new receiver: applied at once, not after the NAK backoff
+    await waitFor((x) => x.time_sources.gps.led.result === 'applied', 30_000);
   }
 });

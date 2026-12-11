@@ -535,6 +535,43 @@ each section. Every entry says what was decided and why, so it can be revisited.
   the backgrounds and at least 19 CIEDE2000 from each palette's amber `--warn`, so it is never read as a warning, and
   never colour alone (the ring shape, the ○ icon and the words "Not fitted"). The time chain collapses to one quiet
   `off` row ("Not in use: no GPS module"), so only the GPS tab shows the yellow.
+- **The GPS dongle's LED is switched off with UBX-CFG-TP5 (0.7.0).** On the u-blox 7 / 8 USB dongles (VK-162,
+  VK-172) the LED is the receiver's TIMEPULSE output: nothing until locked to GPS time, then 100 ms every second, all
+  night, next to a bed. Dawn uses none of it (no PPS over USB; time is NMEA through gpsd into SHM 0), so
+  `time_sources.gps.timepulse_led: off` (the default) sends CFG-TP5 for timepulse 0 with `active` cleared and both
+  pulse lengths 0, keeping every other field as the receiver reported it. The time pulse is a separate output: NMEA,
+  the message set, the rate, chrony and SHM 0 are untouched. `on` sends back the setting read before Dawn first
+  changed it; `leave` sends nothing.
+- **Through gpsd, never around it.** With gpsd running, the bytes go through its `?DEVICE={"path":..,"hexdata":..}`
+  command (gpsd 3.22 and later; refused only with `-b`, which the shipped `/etc/default/gpsd` does not use, and the
+  refusal says to remove it) and the answers come back on a second, short-lived connection watching with `"raw":1`
+  (UBX packets as hex lines). The client's own watch is left alone: a fresh `?WATCH` would reset `pps` to false and
+  stop TOFF. Dawn never opens the tty gpsd owns. With the serial reader, the bytes go out on the port Dawn already
+  has open and the answers are picked out between the NMEA sentences. No privilege is involved either way (gpsd
+  does not check who sends hexdata; the dawn user is in `dialout`), so no sudoers, polkit or installer change.
+- **Applied after gpsd's own set-up, and again whenever the receiver reappears.** gpsd writes its own UBX
+  configuration when it identifies a u-blox, so Dawn waits until the device is identified and gpsd has been quiet
+  for 3 s (at most 15 s after activation). The dongles have no flash and no backup battery, so they forget the
+  setting at every power-up: a new `activated` time from gpsd (replug, USB reset), a new connection to gpsd (gpsd
+  restarted) or a reopened serial port starts a new "device" and the setting is applied again. A config change is
+  applied at once without restarting the GPS client. One background task does it all (with a liveness beat), so
+  startup, the alarm engine and the face never wait on it.
+- **The version byte comes from the receiver.** CFG-TP5's byte 1 is `version` 0x01 on protocol 16 and later
+  (u-blox 8 / M8), 0x00 on protocol 15, and reserved (0) on the u-blox 7 (protocol 14). Dawn reuses the value in
+  the receiver's own answer to a CFG-TP5 poll; without one, 0x01 from protocol 16, else 0x00; on ACK-NAK it tries
+  the other value once. The generation comes from the USB id (1546:01a7 u-blox 7, 01a8 u-blox 8), else gpsd's
+  `subtype` (MON-VER's hardware version, 00070000 / 00080000), else Dawn's own MON-VER poll, and is logged.
+- **The original is kept per kind of receiver, and only a lit one.** Before the first change the poll answer is
+  saved to `/var/lib/dawn/gps-timepulse.json`, keyed "u-blox 7" / "u-blox 8" (every dongle of a kind starts from
+  the same factory setting, but a u-blox 7's is not a u-blox 8's), and only if its time pulse is active, so a
+  receiver Dawn darkened before (with its data directory lost) is never saved as its own original. `on` with
+  nothing saved logs that unplugging restores the default and sends nothing.
+- **Checked, retried, never fatal.** After an ACK the setting is read back and compared; a NAK, no answer or a
+  mismatch is retried after 10 s, 30 s, 1, 2, 5, then every 10 minutes. ACK-NAK on both version bytes is "nak", a
+  receiver that answers no CFG-TP5 and is not a known u-blox is "not supported" (nothing sent). What happened is in
+  the state (`time_sources.gps.led`: setting, result, detail, LED dark / blinking, receiver), on *Status → GPS*
+  and as the `gps.led` check under *Diagnostics → GPS*, as a side issue: a refusal is a warning, never part of the
+  time chain, and the face shows nothing new.
 
 ## Weather and control UI
 

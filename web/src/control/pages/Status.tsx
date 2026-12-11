@@ -1,7 +1,7 @@
 import { useEffect, useState as useReactState } from 'react';
 import { useState } from '../../shared/store';
 import { Card, Dot, Row } from '../../shared/components';
-import { gpsChipClass, gpsLook } from '../../shared/gps';
+import { gpsChipClass, gpsLedLook, gpsLook } from '../../shared/gps';
 import { api } from '../../shared/api';
 import { fmtDuration, fmtShort } from '../../shared/time';
 
@@ -16,6 +16,7 @@ export function Status() {
   useEffect(() => { if (!auto) return; const id = setInterval(load, 3000); return () => clearInterval(id); }, [auto]);
   const ts = s.time_sources;
   const gps = gpsLook(ts.gps);
+  const led = gpsLedLook(ts.gps.led);
   const sys = s.system;
 
   return (
@@ -52,6 +53,13 @@ export function Status() {
             <Row label="Device" hint={ts.gps.device ?? '–'} />
             {ts.gps.time && <Row label="GPS time" hint={ts.gps.time} />}
           </>
+        )}
+        {ts.gps.led && (
+          <Row stack label="Receiver LED" hint={[ts.gps.led.receiver, ts.gps.led.detail].filter(Boolean).join(' · ') || undefined}>
+            <span className="flex items-center gap-1.5 text-sm text-muted" data-testid="status-gps-led" data-result={ts.gps.led.result} data-led={ts.gps.led.led}>
+              <Dot state={led.dot} />{led.label}{ts.gps.led.led !== 'unknown' && <span className="text-faint">· LED {ts.gps.led.led}</span>}
+            </span>
+          </Row>
         )}
       </Card>
 
