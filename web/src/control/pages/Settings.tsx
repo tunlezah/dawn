@@ -35,7 +35,7 @@ export function Settings() {
   useEffect(() => { reload(); }, []);
   const patch = async (p: Record<string, unknown>) => { try { await api.patch('/api/config', p); await reload(); setMsg('Saved'); setTimeout(() => setMsg(null), 1500); } catch (e) { setMsg(e instanceof ApiError ? `Error: ${JSON.stringify(e.detail)}` : String(e)); } };
   const scanWifi = async () => { setWifiBusy(true); setWifiErr(null); try { setWifi(await api.get<WifiNet[]>('/api/wifi/networks')); } catch (e) { setWifiErr(e instanceof ApiError && e.status === 404 ? 'Wi-Fi management is not available in this build.' : String(e)); } finally { setWifiBusy(false); } };
-  const restore = async (file: File) => { const text = await file.text(); try { await api.post('/api/system/restore', JSON.parse(text)); setMsg('Restored. Services apply the new settings now.'); reload(); } catch (e) { setMsg(`Restore failed: ${e instanceof ApiError ? e.message : String(e)}`); } };
+  const restore = async (file: File) => { const text = await file.text(); try { const r = await api.post<{ kept?: string[] }>('/api/system/restore', JSON.parse(text)); setMsg(r.kept?.length ? `Restored. This clock kept its own ${r.kept.join(', ')}: those are changed in /etc/dawn/config.yaml on the clock.` : 'Restored. Services apply the new settings now.'); reload(); } catch (e) { setMsg(`Restore failed: ${e instanceof ApiError ? e.message : String(e)}`); } };
 
   // With an alarm due within a day the API answers 409 until it is confirmed: ask, naming the alarm
   const shutDown = async () => {

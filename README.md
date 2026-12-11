@@ -163,14 +163,18 @@ SDR antenna lead: the SHIM's output is unfiltered ~300 kHz PWM.
    calibration matrix (`/etc/udev/rules.d/98-dawn-touch.rules`), then reboot.
 3. The face reaches standby within about 40 s. Without a network it starts a
    setup hotspot and shows its SSID, password and a Wi-Fi QR code; join it and
-   open `http://10.42.0.1:8080/` to pick a Wi-Fi network. (Once a Wi-Fi network is saved, losing it later does not
-   take over the face; see *Wi-Fi lost* under [Troubleshooting](#troubleshooting).)
+   open `http://10.42.0.1:8080/` to pick a Wi-Fi network. The password is made up by each clock (set your own
+   with `network.hotspot.password`), and from the hotspot the Wi-Fi network is the only thing that can be set:
+   everything else is done in step 4, once the clock is on your network. (Once a Wi-Fi network is saved, losing it
+   later does not take over the face; see *Wi-Fi lost* under [Troubleshooting](#troubleshooting).)
 4. Open `http://dawn.local:8080/` (core listens on port 8080; nothing answers on 80):
    - **Radio → Scan** to find DAB+ ensembles (Australian capital channels first),
      star stations as presets.
    - **Alarms → Add**.
    - **Settings** for location (or let the GPS fill it), holiday state, time
-     zone, name, PIN, backups and updates. *All options* edits any config value.
+     zone, name, PIN, backups and updates. *All options* shows every config value and edits
+     all but the ones that belong to the install (programs, paths and addresses; greyed
+     out). Those are changed in `/etc/dawn/config.yaml` on the clock.
 
 ### Calibrating the volume ceiling
 
@@ -450,7 +454,10 @@ after 15 s → backup tone (no mpv) after 8 s more; alarms get their own mpv ins
 `/api/config/schema`). The full commented reference is
 [`config/config.example.yaml`](config/config.example.yaml). Runtime state
 (alarms, presets, scan results, volume, brightness mode) lives in
-`/var/lib/dawn/dawn.db`. Backup/restore of both as one JSON: *Settings*.
+`/var/lib/dawn/dawn.db`. Backup/restore of both as one JSON: *Settings*. A backup holds neither the PIN nor the
+hotspot password the clock made for itself (one you chose in `network.hotspot.password` is a setting like any other,
+and is in it), and restoring one leaves the PIN and the settings that belong to the install (programs, paths and
+addresses) as they are on the clock it is restored to.
 
 REST API docs: `http://dawn.local:8080/api/docs`. Everything the UIs do goes through it.
 
@@ -503,6 +510,13 @@ set the tuner gain, poll the time sources, play a test tone):
 | Watchdog reboots | `journalctl -b -1 -u dawn-core` (the journal is kept across reboots: `journalctl -b -1` shows the night that ended in one); the heartbeat is `/run/dawn/heartbeat` |
 | "Not shut down: the … alarm at … would not ring" | an alarm or nap is due within a day: Settings asks to confirm; on a Pi 5 the RTC switches the clock on 10 minutes before it |
 | A script or tool gets 403 "needs the X-Dawn-Client header" | changes to the API need `-H 'X-Dawn-Client: 1'` (against cross-site requests); reads do not |
+| A setting is greyed out in *All options*, or the API answers 403 "belongs to the install" | programs, their arguments, unit names, directories and addresses are changed in `/etc/dawn/config.yaml` on the clock only (dawn-core picks the change up within seconds), not over the network: with them, anyone who could reach the API could run a program on the clock |
+| From the setup hotspot: 403 "only Wi-Fi can be set up" | by design: join your Wi-Fi network there, then open the clock's page from that network for everything else |
+| Asked for the PIN again | a new PIN signs every session out; so did the update to 0.6.0, once. Behind a reverse proxy on the clock (`tailscale serve`, Caddy, nginx) the PIN is always asked: only the kiosk itself is let in without it |
+| A reverse proxy or tunnel on the clock lets people in without the PIN | the clock tells a proxy from its own screen by the headers a proxy adds (`X-Forwarded-For` and the like; `tailscale serve` and Caddy add them). One that adds nothing is taken for the screen: for nginx add `proxy_set_header X-Forwarded-For $remote_addr;`, and do not put a plain TCP forward (`socat`, `ssh -L`, `tailscale serve --tcp`) in front of a clock that relies on its PIN |
+| The PIN in `config.yaml` is not the one that works, or no PIN works | write it in quotes (`pin: "0420"`). Without them the PIN is the characters as they are written, and dawn-core's log asks for the quotes. A PIN that cannot be read at all (a list, `yes`), or a file that cannot be read at all and sets a PIN, closes the control page until the file is corrected; `journalctl -u dawn-core` and Diagnostics say so |
+| A page cannot open the WebSocket (closed with code 4403) or show the clock in a frame: a dashboard of your own, or the clock's page behind a proxy that changes the `Host` header (nginx does unless told `proxy_set_header Host $host;`) | list the page's origin in `web.cors_origins`, e.g. `https://panel.home.arpa`; `journalctl -u dawn-core` names the origin that was refused. A script or Home Assistant's own integration sends no `Origin` and is not affected |
+| A stream is refused: "not a stream address"; an alarm rings its chime instead of a file; a preset is skipped | `url:` sources are `http`, `https`, `rtsp`, `rtmp` and `mms` addresses. A local file is played as a playlist: put it in `audio.media_dir` and choose it there |
 | The control UI answers 421 "not a name of this clock" | it was opened by a name the clock does not know (DNS rebinding protection): use its address, `<hostname>.local`, or add the name to `web.allowed_hosts` |
 | The face says "06:30 · will start on the chime: …" at night | the evening check found the alarm's source not working (no DAB signal, no output): fix it before sleeping, or the alarm starts on the chime |
 | An alarm or nap seemed to ring at the wrong time | the event list under *Diagnostics → System* (and *Time sync*): a `clock_step` event says the system clock jumped (and by how much) just before; `nap_ring_failed` says a nap's ring had to be retried |

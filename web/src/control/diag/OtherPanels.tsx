@@ -100,7 +100,7 @@ export function DevicesPanel({ facts, checks, ...c }: Common & { facts: SystemFa
                   ['Brightness', `${s.display.brightness}% · ${s.display.mode}${s.display.night ? ' · night palette' : ''}`],
                   ['Light sensor', s.display.sensor_found ? `${s.display.sensor ?? 'found'} · ${s.display.lux !== null ? `${fmtNum(s.display.lux, 1)} lx` : '–'}` : 'not found'],
                   ['Face', `showing ${s.display.face_mode}`],
-                  ['Connected screens', s.display.clients.length ? s.display.clients.map((k) => `${k.role === 'face' ? 'the face' : k.role === 'control' ? 'a control page' : 'a browser'} from ${k.remote ?? '?'}, since ${new Intl.DateTimeFormat('en-AU', { timeZone: c.tz, hour: '2-digit', minute: '2-digit', hour12: !c.h24 }).format(new Date(k.connected_at))}`).join('; ') : 'none'],
+                  ['Connected screens', s.display.clients.length ? s.display.clients.map((k) => `${k.role === 'face' ? 'the face' : k.role === 'face-remote' ? 'a face page on another device' : k.role === 'control' ? 'a control page' : 'a browser'} from ${k.remote ?? '?'}, since ${new Intl.DateTimeFormat('en-AU', { timeZone: c.tz, hour: '2-digit', minute: '2-digit', hour12: !c.h24 }).format(new Date(k.connected_at))}`).join('; ') : 'none'],
                 ]} />
                 {!offered.has('display.restart_face') && <ActionButton id="display.restart_face" label="Restart the face kiosk" onDone={c.onChanged} />}
               </div>

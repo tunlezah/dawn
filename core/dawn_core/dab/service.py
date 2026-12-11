@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import time
 from collections import deque
 from contextlib import suppress
@@ -28,6 +29,7 @@ from .welle import MuxInfo, ServiceInfo, WelleClient, norm_sid, welle_args
 log = logging.getLogger("dawn.dab")
 
 DROP_AFTER_S = 60.0  # sync lost this long (after it had been there) is a dropout worth an event
+CHANNEL = re.compile(r"[0-9A-Za-z]{1,4}")  # 5A..13F and the L-band names; what may be written to dab.env
 GOOD_SNR_DB = 6.0  # a scanned ensemble at least this strong: a channel where no sync means the decoder is stuck
 PREP_NOSYNC_S = 30.0  # alarm preparation: no sync on a good channel for this long (two checks) restarts the decoder
 PREP_RESTART_SETTLE_S = 60.0  # ...and for this long after the restart "not answering" or "no sync" is a step under way
@@ -246,8 +248,11 @@ class DabService(Service):
             for note in notes:
                 log.warning("dab.welle_args: %s", note)
             self.arg_notes = notes
+        # dab.env is an EnvironmentFile: a channel with a line break in it (from the API, or from the database after
+        # a restore) would add variables to the decoder's environment. Only a channel name is written.
+        channel = next((c.upper() for c in (self.channel, cfg.default_channel) if isinstance(c, str) and CHANNEL.fullmatch(c)), "9A")
         try:
-            (self.ctx.data_dir / "dab.env").write_text(f"DAWN_DAB_CHANNEL={self.channel}\nDAWN_WELLE_ARGS={' '.join(args)}\n")
+            (self.ctx.data_dir / "dab.env").write_text(f"DAWN_DAB_CHANNEL={channel}\nDAWN_WELLE_ARGS={' '.join(args)}\n")
         except OSError as e:
             log.warning("cannot write dab.env: %s", e)
 
@@ -395,7 +400,8 @@ class DabService(Service):
         got = await self.client.slide(sid)
         if got:
             data, ctype = got
-            self.logos.store(sid, data, ctype)
+            if self.logos.store(sid, data, ctype) is None:
+                return  # not a service id: nothing was stored
             self._slide_seen[sid] = lastchange
             with self.ctx.db.session() as s:
                 for row in s.exec(select(DabServiceRow).where(DabServiceRow.sid == sid)).all():

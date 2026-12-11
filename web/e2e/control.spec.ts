@@ -31,6 +31,48 @@ test('alarms: add, see it listed, skip next, delete', async ({ page }) => {
   await fetch(`${BASE}/api/alarms/${mine.id}`, { method: 'DELETE', headers: { 'x-dawn-client': '1' } });
 });
 
+test('alarms and radio: a sound the clock will not play is refused with the reason, and what was typed stays', async ({ page }) => {
+  const H = { 'x-dawn-client': '1' };
+  const alarms = async () => (await (await fetch(BASE + '/api/alarms')).json()) as any[];
+  const presets = async () => (await (await fetch(BASE + '/api/presets')).json()) as any[];
+  for (const a of await alarms()) if (a.label === 'PW refused') await fetch(`${BASE}/api/alarms/${a.id}`, { method: 'DELETE', headers: H });
+  for (const x of await presets()) if (String(x.source).includes('pw-stream')) await fetch(`${BASE}/api/presets/${x.id}`, { method: 'DELETE', headers: H });
+
+  await page.goto('/alarms');
+  await page.getByRole('button', { name: '+ Add' }).click();
+  await page.getByPlaceholder('Label').fill('PW refused');
+  await page.locator('select', { has: page.locator('option[value="__custom"]') }).selectOption('__custom');
+  const source = page.getByPlaceholder('url:https://… or playlist:Name');
+  await source.fill('url:file:///etc/hostname');
+  await page.getByRole('button', { name: 'Save' }).click();
+  await expect(page.getByRole('alert')).toContainText('cannot be played');
+  await expect(source).toHaveValue('url:file:///etc/hostname'); // the editor is still open
+  expect((await alarms()).some((a) => a.label === 'PW refused')).toBe(false);
+  await source.fill('url:https://radio.example/pw-stream');
+  await page.getByRole('button', { name: 'Save' }).click();
+  await expect(page.getByText('PW refused', { exact: true })).toBeVisible();
+  await expect(page.getByRole('alert')).toHaveCount(0);
+  const mine = (await alarms()).find((a) => a.label === 'PW refused');
+  expect(mine.source).toBe('url:https://radio.example/pw-stream');
+  await fetch(`${BASE}/api/alarms/${mine.id}`, { method: 'DELETE', headers: H });
+
+  await page.goto('/radio');
+  const add = page.getByPlaceholder('Add a stream URL as a preset…');
+  const addButton = page.locator('form', { has: add }).getByRole('button');
+  await add.fill('udp://239.0.0.1:1234');
+  await addButton.click();
+  await expect(page.getByRole('alert')).toContainText('cannot be played');
+  await expect(add).toHaveValue('udp://239.0.0.1:1234');
+  expect((await presets()).some((x) => String(x.source).includes('239.0.0.1'))).toBe(false);
+  await add.fill('https://radio.example/pw-stream');
+  await addButton.click();
+  await expect(add).toHaveValue('');
+  await expect(page.getByRole('alert')).toHaveCount(0);
+  const preset = (await presets()).find((x) => x.source === 'url:https://radio.example/pw-stream');
+  expect(preset).toBeTruthy();
+  await fetch(`${BASE}/api/presets/${preset.id}`, { method: 'DELETE', headers: H });
+});
+
 test('radio: stations are listed with logos and play works', async ({ page }) => {
   await page.goto('/radio');
   const svc = await (await fetch(BASE + '/api/dab/services')).json();

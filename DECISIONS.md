@@ -535,7 +535,7 @@ each section. Every entry says what was decided and why, so it can be revisited.
   the backgrounds and at least 19 CIEDE2000 from each palette's amber `--warn`, so it is never read as a warning, and
   never colour alone (the ring shape, the ○ icon and the words "Not fitted"). The time chain collapses to one quiet
   `off` row ("Not in use: no GPS module"), so only the GPS tab shows the yellow.
-- **The GPS dongle's LED is switched off with UBX-CFG-TP5 (0.6.0).** On the u-blox 7 / 8 USB dongles (VK-162,
+- **The GPS dongle's LED is switched off with UBX-CFG-TP5 (0.7.0).** On the u-blox 7 / 8 USB dongles (VK-162,
   VK-172) the LED is the receiver's TIMEPULSE output: nothing until locked to GPS time, then 100 ms every second, all
   night, next to a bed. Dawn uses none of it (no PPS over USB; time is NMEA through gpsd into SHM 0), so
   `time_sources.gps.timepulse_led: off` (the default) sends CFG-TP5 for timepulse 0 with `active` cleared and both
@@ -895,3 +895,89 @@ each section. Every entry says what was decided and why, so it can be revisited.
   button, night palette, DAB now-playing, alarm/timer/radio/settings pages.
 - **Screenshots are generated, not hand-made** (`web/scripts/screenshots.mjs`)
   so the renders in `docs/screenshots/` stay in step with the UI.
+
+## Security review (0.6.0)
+
+Decisions taken while fixing the findings of the December 2026 review (DAWN-01 to DAWN-22; `CHANGELOG.md` lists what
+changed).
+
+- **Settings that reach a program, a path or an address are the installer's, not the API's.** The config API is how
+  the UI edits everything, and with no login by default "everything" included `audio.mpv_binary` and
+  `system.sudo_binary`. Validating each value (is this path an mpv?) cannot be done well; the list of such settings
+  is short and they are set once, at install time. So they are *locked* (`config/policy.py`): shown, greyed out, and
+  changed only in `/etc/dawn/config.yaml`, which needs a shell on the clock. `PATCH` refuses a change to one (403, and
+  nothing of the request is applied: half a change is worse than none); `PUT` and restore keep the clock's values and
+  say which, because a backup from another clock is the normal case there, not an attack. A change in the file is
+  never checked: the file is the trusted side.
+- **What reaches a shell or root is plain by rule, not by quoting.** Device names (no `"`, `\`, control characters),
+  decoder arguments (plain tokens), the DAB channel and the update branch are validated where they enter, and the
+  scripts that use them (`dawn-airplay-name`, `dawn-update`) check again and treat them as data (no `sed` program
+  built from a name, no `EnvironmentFile` or `source` of a file the `dawn` user writes). Both ends, because the
+  scripts run as root and must not depend on dawn-core having been honest.
+- **An old file is read, not refused.** A name, decoder arguments or a branch from before these rules would fail
+  validation, and a section that fails at start-up runs on its defaults (for `general` the time zone, for `dab` the
+  channel). Names are cleaned when the file is read; the other two go back to their defaults at start-up and on
+  restore, and Diagnostics says so. A hand edit that breaks them while dawn-core runs is refused like any other.
+- **The hotspot's password is per clock, and the hotspot is for Wi-Fi only.** The published default let anyone in
+  radio range in (and a clock can be pushed into setup by jamming its Wi-Fi). The password is now random (12 of 31
+  unambiguous characters, about 59 bits), made at first use, kept in the database under `auth.` (so never in a
+  backup) and shown where it always was: on the face. `dawnsetup` in an existing file counts as "not chosen". The
+  second half is defence in depth: a hotspot client may read, sign in and set the Wi-Fi network; nothing else. It is
+  told by address (NetworkManager's 10.42.0.0/24) together with where the request arrived (the hotspot's own
+  10.42.0.1) and whether the hotspot is up, so that a clock which is an ordinary member of such a network (a laptop
+  sharing its connection) is not locked. Whoever has the password can still move the clock to a network of theirs:
+  the password is the control, the guard only limits what a few minutes on the hotspot are good for.
+- **The WebSocket checks `Origin` against the request's own `Host`; no `Origin` is let in.** A browser sends it on
+  every WebSocket handshake and a page cannot forge it, so checking it closes cross-site reading of the state. The
+  first version accepted any of the clock's names; those include `localhost` and the hotspot's 10.42.0.1, which in a
+  visitor's browser are the visitor's own machine and whatever hotspot it has joined, and another port on the clock's
+  name is another program. Same host and port as the request (already checked to be a name of the clock) is what
+  "a page this clock served" means; a proxy that changes `Host` therefore needs its public origin in
+  `web.cors_origins`, and the refusal is logged so its owner finds out. Clients that are not browsers (Home
+  Assistant, a script) send no `Origin`: refusing them would break integrations and stop no attacker, who can use
+  such a client anyway from the network.
+- **"Local" is the loopback address without a proxy's headers, and that is known to be incomplete.** The kiosk needs
+  no PIN because it is on the box. A reverse proxy on the box also connects from 127.0.0.1, for everyone it serves.
+  Proxies that announce themselves (`X-Forwarded-*`, `Forwarded`, `X-Real-IP`, `Via`, `Tailscale-*`...) are told
+  apart; Chromium sends none of those. A forwarder that adds nothing (nginx with a bare `proxy_pass`, a TCP forward)
+  is not, and cannot be by looking at the request. The complete fix is for the kiosk to prove itself (a token handed
+  to Chromium, or a listener of its own); it changes how the kiosk starts and wants testing on a clock, so it is
+  documented as a limit (README, Troubleshooting) and left as a decision.
+- **The PIN is masked, not hashed.** Where the configuration leaves the clock a set PIN reads `********`, and
+  `********` coming back means "unchanged", so the UI round-trips without knowing it; the mask itself is refused as
+  a PIN, because the YAML view shows it and it would be pasted into the file from there. The file still holds the PIN
+  in plain text: hashing needs a migration and a different Settings flow. Sessions are signed with a secret and the
+  PIN, and the secret is replaced when the PIN changes: "change the PIN" is the way to sign everyone out without a
+  session table, and it has to stay true when the old PIN is set again.
+- **A broken file fails closed for the PIN, and only for the PIN.** A section that fails validation at start-up runs
+  on its defaults so that one typo cannot keep the alarms from starting. The default for the PIN is "none", which
+  turned a typo under `web:` into an open clock. The sign-in settings are salvaged first; a PIN that is set but
+  cannot be read (a list, `yes`) is replaced for that run by one nobody knows, and the journal says so: the owner
+  edited the file over SSH and can correct it there, and the clock's own screen never needs the PIN. That stand-in
+  is never written to the file: a save of anything else would have replaced the owner's PIN with it for good, so the
+  file keeps what it has. A PIN written without quotes is the characters in the file, not YAML's number for them
+  (`0123` is 83 to YAML). A PIN set in a section that is written twice counts even when the last copy has none. A
+  file that cannot be parsed at all still gives the defaults; when a line under `auth:` in it sets a `pin:` (other
+  settings are called `pin` too, the GPIO ones), the control page is closed with a stand-in and no save touches the
+  file, because there is no PIN of the owner's to write back. With no such line the clock is as open as it was: the
+  owner of a clock without a PIN must not be shut out of the web UI by a typo.
+- **Restore and `PUT` do not remove a PIN by leaving it out.** A backup carries no PIN, so "no PIN in the document"
+  cannot mean "remove it" there; for `PUT` an explicit `pin: null` does, a missing key does not.
+- **Streams by scheme, playlists by name, neither by resolving.** `url:` sources are limited to network schemes
+  because mpv opens anything. Playlist names are checked lexically (not absolute, no `..`) and not resolved: a link
+  inside the media directory to music kept elsewhere is the owner's doing and keeps working. An `.m3u` in the media
+  directory is the owner's file too, and its entries are played as written. Addresses on the clock itself or the
+  home network are not refused: a stream from a server in the house is the common case. A refused address is told
+  when it is saved, in Diagnostics before the alarm is due, and by the chime when it rings; stored rows are never
+  rewritten or refused wholesale, because an alarm that still rings on the chime beats a restore that fails.
+- **Anti-framing by default, with the list the owner already has.** Nothing of Dawn's is meant to be framed by
+  another site, but a dashboard with the clock in it is a real use. `web.cors_origins` already names the origins
+  trusted to call the API; they may frame as well. No new setting.
+- **welle-cli's page is fenced by systemd, not by welle-cli.** It has no option to listen on loopback only;
+  `IPAddressDeny=any` + `IPAddressAllow=localhost` on its unit does that from outside. An SDR reached over `rtl_tcp`
+  needs its address allowed in a drop-in.
+- **Left for later, on purpose.** The checkout root installs from is owned by `dawn` (DAWN-04b), so code execution as
+  `dawn` is still root at the next update; fixing that changes who owns `/opt/dawn` and how the web bundle is built,
+  and wants testing on a clock. The same goes for the Bluetooth pairing window (DAWN-10), `nmcli` reading the Wi-Fi
+  password from stdin (DAWN-15), pinned downloads (DAWN-16), chrony's SHM permissions (DAWN-17), the AirPlay pipe
+  (DAWN-18), sandboxing dawn-core (DAWN-19), the polkit rule (DAWN-20) and a PIN asked for at install (DAWN-21).

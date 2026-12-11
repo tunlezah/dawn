@@ -45,19 +45,34 @@ def monogram_svg(sid: str, label: str, size: int = 256) -> str:
     )
 
 
+_SID = re.compile(r"[0-9a-f]{1,8}")  # a service id as norm_sid() writes it
+
+
 class LogoCache:
+    """One image per service, named after the service id. The id comes from welle-cli (and from the URL of a logo
+    request): only a real id becomes a file name, so nothing is written, listed or deleted outside the cache."""
+
     def __init__(self, data_dir: Path):
         self.dir = data_dir / "logos"
         self.dir.mkdir(parents=True, exist_ok=True)
 
+    @staticmethod
+    def valid(sid: str) -> bool:
+        return isinstance(sid, str) and _SID.fullmatch(sid) is not None
+
     def path_for(self, sid: str) -> Path | None:
+        if not self.valid(sid):
+            return None
         for ext in ("png", "jpg", "webp", "gif"):
             p = self.dir / f"{sid}.{ext}"
             if p.exists():
                 return p
         return None
 
-    def store(self, sid: str, data: bytes, content_type: str) -> Path:
+    def store(self, sid: str, data: bytes, content_type: str) -> Path | None:
+        if not self.valid(sid):
+            log.warning("not storing a slide for %r: not a service id", sid[:40] if isinstance(sid, str) else sid)
+            return None
         ext = _EXT.get(content_type.split(";")[0].strip().lower(), "jpg")
         for old in self.dir.glob(f"{sid}.*"):
             if old.suffix != f".{ext}":

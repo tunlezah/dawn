@@ -1,7 +1,7 @@
 import { useMemo, useState as useReactState } from 'react';
 import { useState } from '../../shared/store';
 import { Card, Empty, Row, Spinner, Dot } from '../../shared/components';
-import { actions, api } from '../../shared/api';
+import { actions, api, errorText } from '../../shared/api';
 import type { DabService, Preset } from '../../shared/types';
 
 function SignalBars({ value }: { value: number | null }) {
@@ -14,6 +14,9 @@ export function Radio() {
   const [filter, setFilter] = useReactState('');
   const [dragId, setDragId] = useReactState<number | null>(null);
   const [addUrl, setAddUrl] = useReactState('');
+  // why the clock refused a preset (an address it will not play): said under the list, and what was typed stays
+  const [refused, setRefused] = useReactState<string | null>(null);
+  const said = (request: Promise<unknown>) => request.then(() => { setRefused(null); return true; }, (e: unknown) => { setRefused(errorText(e)); return false; });
   const np = s.now_playing;
   const scan = s.dab.scan;
 
@@ -78,17 +81,18 @@ export function Radio() {
               <span className="text-faint cursor-grab select-none" title="drag to reorder">⋮⋮</span>
               <span className="text-xs text-muted w-4 tnum">{i + 1}</span>
               {p.logo_url ? <img src={p.logo_url} alt="" className="w-9 h-9 rounded-lg object-cover bg-elev-2" /> : <span className="w-9 h-9 rounded-lg bg-elev-2 flex items-center justify-center">📻</span>}
-              <button className="flex-1 text-left truncate" onClick={() => actions.play(p.source)}>{p.label}<span className="block text-xs text-faint truncate">{p.source}</span></button>
+              <button className="flex-1 text-left truncate" onClick={() => said(actions.play(p.source))}>{p.label}<span className="block text-xs text-faint truncate">{p.source}</span></button>
               <button className="btn btn-ghost btn-sm" aria-label="Move up" onClick={() => move(p, -1)} disabled={i === 0}>↑</button>
               <button className="btn btn-ghost btn-sm" aria-label="Move down" onClick={() => move(p, 1)} disabled={i === s.presets.length - 1}>↓</button>
               <button className="btn btn-ghost btn-sm" aria-label="Remove preset" onClick={() => api.del(`/api/presets/${p.id}`)}>✕</button>
             </li>
           ))}
         </ul>
-        <form className="flex gap-2 mt-3" onSubmit={(e) => { e.preventDefault(); if (addUrl) { api.post('/api/presets', { label: addUrl.replace(/^https?:\/\//, '').slice(0, 40), source: `url:${addUrl}` }); setAddUrl(''); } }}>
+        <form className="flex gap-2 mt-3" onSubmit={async (e) => { e.preventDefault(); if (addUrl && await said(api.post('/api/presets', { label: addUrl.replace(/^https?:\/\//, '').slice(0, 40), source: `url:${addUrl}` }))) setAddUrl(''); }}>
           <input type="url" placeholder="Add a stream URL as a preset…" value={addUrl} onChange={(e) => setAddUrl(e.target.value)} />
           <button className="btn btn-sm">Add</button>
         </form>
+        {refused && <p className="text-sm text-err mt-2" role="alert">{refused}</p>}
       </Card>
 
       <Card title="Stations" action={

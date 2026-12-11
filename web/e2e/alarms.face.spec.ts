@@ -225,6 +225,7 @@ test('changed elsewhere while open on the face: shown, and the face asks before 
   expect(list[0]).toMatchObject({ id: a.id, time: '07:15' });
   // deleted elsewhere while open: saved as a new alarm only if asked
   await row(page, 'Shared').getByRole('button', { name: /Edit Shared/ }).tap();
+  await expect(page.getByTestId('am-editor')).toBeVisible(); // it is open, not still being read: deleted before that is "could not load"
   await fetch(`${BASE}/api/alarms/${a.id}`, { method: 'DELETE', headers: { 'x-dawn-client': '1' } });
   await expect(page.getByTestId('am-stale')).toContainText('deleted on another device');
   await page.getByRole('button', { name: 'Save', exact: true }).tap();

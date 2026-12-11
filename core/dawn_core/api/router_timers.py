@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException
 
 from ..alarms.schemas import TimerIn
 from ..alarms.timers import TimerService
@@ -18,7 +18,10 @@ def timers(ctx: DawnContext = Depends(get_ctx)) -> TimerService:
 
 @router.post("/sleep")
 async def start_sleep(body: TimerIn, t: TimerService = Depends(timers)) -> dict[str, Any]:
-    await t.start_sleep(body.minutes)
+    try:
+        await t.start_sleep(body.minutes)
+    except (ValueError, FileNotFoundError) as e:  # nothing is playing, and what played last cannot be played now
+        raise HTTPException(400, f"Nothing to play for the sleep timer: {e}") from e
     return {"ok": True}
 
 

@@ -3,10 +3,11 @@ from __future__ import annotations
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Response
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlmodel import select
 
 from ..audio.service import AudioService
+from ..audio.sources import source_problem
 from ..context import DawnContext
 from ..dab.service import DabService, TunerBusy
 from ..dab.welle import norm_sid
@@ -25,7 +26,7 @@ class PlayBody(BaseModel):
 
 
 class ChannelBody(BaseModel):
-    channel: str
+    channel: str = Field(pattern=r"^[0-9A-Za-z]{1,4}$")
 
 
 class PresetBody(BaseModel):
@@ -114,6 +115,9 @@ async def list_presets(ctx: DawnContext = Depends(get_ctx)) -> list[dict[str, An
 
 @router.post("/presets")
 async def add_preset(body: PresetBody, ctx: DawnContext = Depends(get_ctx)) -> dict[str, Any]:
+    problem = source_problem(body.source)
+    if problem:
+        raise HTTPException(422, f"This preset cannot be played: {problem}")
     with ctx.db.session() as s:
         n = len(s.exec(select(PresetRow)).all())
         row = PresetRow(label=body.label, source=body.source, position=n)
@@ -151,6 +155,9 @@ async def update_preset(pid: int, body: PresetBody, ctx: DawnContext = Depends(g
         row = s.get(PresetRow, pid)
         if not row:
             raise HTTPException(404)
+        problem = source_problem(body.source) if body.source != row.source else None  # renaming one keeps what it plays
+        if problem:
+            raise HTTPException(422, f"This preset cannot be played: {problem}")
         row.label, row.source = body.label, body.source
         s.add(row)
         s.commit()

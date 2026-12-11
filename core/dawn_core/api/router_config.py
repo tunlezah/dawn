@@ -5,8 +5,8 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import ValidationError
 
-from ..config import DawnConfig
-from ..config.loader import dump_config
+from ..config import DawnConfig, policy
+from ..config.loader import dump_doc
 from ..context import DawnContext
 from .deps import get_ctx
 
@@ -21,19 +21,25 @@ def _errors(e: ValidationError) -> list[dict[str, Any]]:
     return out
 
 
+def shown(cfg: DawnConfig) -> dict[str, Any]:
+    """The configuration as the API gives it out: everything, except that a PIN reads `********`."""
+    return policy.redact(cfg.model_dump(mode="json"))
+
+
 @router.get("")
 def get_config(ctx: DawnContext = Depends(get_ctx)) -> dict[str, Any]:
-    return ctx.config.model_dump(mode="json")
+    return shown(ctx.config)
 
 
 @router.get("/schema")
 def get_schema() -> dict[str, Any]:
-    return DawnConfig.model_json_schema()
+    """The JSON Schema of config.yaml. Settings that are only changed on the clock itself are marked `readOnly`."""
+    return policy.mark_schema(DawnConfig.model_json_schema())
 
 
 @router.get("/yaml")
 def get_yaml(ctx: DawnContext = Depends(get_ctx)) -> dict[str, str]:
-    return {"path": str(ctx.cfg_mgr.path), "yaml": dump_config(ctx.config)}
+    return {"path": str(ctx.cfg_mgr.path), "yaml": dump_doc(shown(ctx.config))}
 
 
 @router.get("/defaults")
@@ -43,21 +49,25 @@ def get_defaults() -> dict[str, Any]:
 
 @router.patch("")
 async def patch_config(patch: dict[str, Any], ctx: DawnContext = Depends(get_ctx)) -> dict[str, Any]:
-    """Deep-merge a partial document into the config, validate, write and hot-apply."""
+    """Deep-merge a partial document into the config, validate, write and hot-apply. A change to a setting that
+    belongs to the install (programs, paths, addresses: config/policy.py) is refused with 403."""
     try:
-        new = await ctx.cfg_mgr.update(patch)
+        new = await ctx.cfg_mgr.update(policy.unmask(ctx.config, patch), policy=policy.refuse_locked)
     except ValidationError as e:
         raise HTTPException(422, detail=_errors(e)) from e
-    return new.model_dump(mode="json")
+    except policy.LockedSetting as e:
+        raise HTTPException(403, detail=str(e)) from e
+    return shown(new)
 
 
 @router.put("")
 async def put_config(doc: dict[str, Any], ctx: DawnContext = Depends(get_ctx)) -> dict[str, Any]:
+    """Replace the whole document. The settings that belong to the install keep the values the clock has."""
     try:
-        new = await ctx.cfg_mgr.replace(doc)
+        new = await ctx.cfg_mgr.replace(policy.absent_pin(ctx.config, policy.unmask(ctx.config, doc)), policy=policy.keep_locked)
     except ValidationError as e:
         raise HTTPException(422, detail=_errors(e)) from e
-    return new.model_dump(mode="json")
+    return shown(new)
 
 
 @router.post("/reload")
