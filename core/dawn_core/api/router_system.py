@@ -139,20 +139,25 @@ JOURNAL_CMD = ("journalctl", "-u", "dawn-core", "-u", "dawn-dab", "-u", "dawn-ti
 
 
 JOURNAL_CACHE_S = 5.0
+JOURNAL_WAIT_S = 5.0
 _journal_last: tuple[float, list[str]] = (float("-inf"), [])
 _journal_lock: asyncio.Lock | None = None
+# journalctl runs that took longer than JOURNAL_WAIT_S, still being read to their end (see _journal)
+_journal_late: set[asyncio.Task[None]] = set()
 
 
 async def _journal_cached(sudo: str) -> list[str]:
     """The journal's last 2000 lines for the three units, asked for at most once in JOURNAL_CACHE_S: each ask starts
     sudo and journalctl as root, and sudo writes a few lines of its own into dawn-core's journal. A page that polls,
-    or a client that keeps asking, gets the same answer; requests that arrive together share one run."""
+    or a client that keeps asking, gets the same answer; requests that arrive together share one run. While a run
+    that took too long is still going, no other is started beside it: a journal slow to read (a large one on a slow
+    SD card) would otherwise gather one more root journalctl every few seconds."""
     global _journal_last, _journal_lock
     if _journal_lock is None:
         _journal_lock = asyncio.Lock()
     async with _journal_lock:
         at, out = _journal_last
-        if time.monotonic() - at < JOURNAL_CACHE_S:
+        if time.monotonic() - at < JOURNAL_CACHE_S or _journal_late:
             return out
         out = await _journal([sudo, "-n", *JOURNAL_CMD]) or await _journal(list(JOURNAL_CMD))
         _journal_last = (time.monotonic(), out)
@@ -160,16 +165,29 @@ async def _journal_cached(sudo: str) -> list[str]:
 
 
 async def _journal(cmd: list[str]) -> list[str]:
-    """The lines a journalctl command prints; none when it cannot run, fails, or takes more than 5 s."""
+    """The lines a journalctl command prints; none when it cannot run, fails, or takes more than JOURNAL_WAIT_S."""
 
     try:
         proc = await asyncio.create_subprocess_exec(*cmd, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
     except OSError:
         return []
     try:
-        out, _ = await asyncio.wait_for(proc.communicate(), 5)
+        out, _ = await asyncio.wait_for(proc.communicate(), JOURNAL_WAIT_S)
     except TimeoutError:
-        with suppress(OSError):  # gone already; or sudo, which runs as root and may not take a signal from dawn
+        with suppress(OSError):  # gone already; or sudo, which runs as root and does not take a signal from dawn
             proc.kill()
+        # What it still prints is read, and dropped, until it ends: left unread, it would stop on a full pipe and never
+        # end, and sudo's journalctl is root's, so dawn could not stop it either.
+        late = asyncio.create_task(_read_to_end(proc))
+        _journal_late.add(late)
+        late.add_done_callback(_journal_late.discard)
         return []
     return out.decode(errors="ignore").splitlines() if proc.returncode == 0 and out.strip() else []
+
+
+async def _read_to_end(proc: asyncio.subprocess.Process) -> None:
+    with suppress(Exception):
+        if proc.stdout is not None:
+            while await proc.stdout.read(1 << 16):
+                pass
+        await proc.wait()

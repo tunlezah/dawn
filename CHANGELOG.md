@@ -108,6 +108,9 @@ install writes nothing and restarts no sound.
   `/var/lib/dawn` is a mount of its own and says so when it is not.
 - A test of the evening check failed when the tests ran between 21:30 and 23:30 Sydney time.
 - *Diagnostics → DAB radio → Built from* lists the SDR library and welle-cli only.
+- The installer starts its work from `/`, with its own path made absolute: commands it runs as the `dawn` user keep
+  the working directory, and started from root's home (which `dawn` may not enter) some of them failed.
+- Only a clear "up to date" keeps the web UI as it is: `sudo` failing was taken for "up to date" too.
 
 ### Security
 A review of this release looked at what the `dawn` user (the web server's account), a device on the network, or a
@@ -134,11 +137,14 @@ value in `config.yaml` could make the root-run installer and updater do. What it
   of it, and `put` refuses any destination the `dawn` user can write to; a file that is as it should be still gets
   its owner and mode back on every run.
 - The files a rollback restores are listed in a directory only root writes, and a path in the list is used only
-  if it is absolute, written the one plain way (no `..`, `.`, `//`, control characters) and not under a directory
-  the `dawn` user can write to; boot files are kept under their whole path. `RTLSDR_REF` and the other refs must be
-  plain names (one starting with `-` would reach git as an option).
+  if it is in `/etc` (not `/etc/dawn`), `/usr/local/bin` or `/boot`, where only root writes, and written the one
+  plain way (no `..`, `.`, `//`, control characters); boot files are kept under their whole path. The installer's
+  `put` takes the same three places only. `RTLSDR_REF` and the other refs must be plain names (one starting with `-`
+  would reach git as an option).
 - The new `sudo` rule for the journal is one exact command with no argument the caller chooses, and dawn-core runs
-  it at most once in 5 s however often the Logs page is asked.
+  it at most once in 5 s however often the Logs page is asked. A run that takes longer than dawn-core waits is read
+  to its end, and no other starts beside it: dawn cannot stop sudo's `journalctl` (it is root's), and left unread
+  it stopped on a full pipe for good, one more every few seconds on a journal slow to read.
 
 Not changed, and the largest risk that remains: root runs `/opt/dawn/deploy/install.sh` (by hand and from *Update
 now*), and the `dawn` user owns `/opt/dawn`, as it always has. Code running as `dawn` can therefore change what root

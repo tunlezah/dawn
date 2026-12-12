@@ -105,18 +105,17 @@ web_port() {
   echo "$p"
 }
 
-# path_ok <path>: one that may be copied, put back and removed as root: absolute and written the one plain way, and
-# nowhere the dawn user can write. The same rule as managed_path_ok in deploy/install-lib.sh (the tests hold the two
-# to each other); the lists are written by root in root's directory, so this is a second lock, not the first.
+# path_ok <path>: one that may be copied, put back and removed as root: in /etc (not /etc/dawn), /usr/local/bin or
+# /boot, where only root writes, and written the one plain way. The same rule as managed_path_ok in
+# deploy/install-lib.sh (the tests hold the two to each other); the lists are written by root in root's directory, so
+# this is a second lock, not the first.
 path_ok() {
-  case "$1" in /*) ;; *) return 1;; esac
   case "$1" in
     *..*|*//*|*/./*|*/.|*/|*[[:cntrl:]]*) return 1;;
-    /etc/dawn|/etc/dawn/*|/var/lib/dawn|/var/lib/dawn/*|/opt/dawn|/opt/dawn/*|/var/cache/dawn|/var/cache/dawn/*) return 1;;
-    /home|/home/*|/root|/root/*|/tmp|/tmp/*|/var/tmp|/var/tmp/*|/run|/run/*|/var/run|/var/run/*) return 1;;
-    /dev|/dev/*|/proc|/proc/*|/sys|/sys/*) return 1;;
+    /etc/dawn|/etc/dawn/*) return 1;;
+    /etc/?*|/usr/local/bin/?*|/boot/?*) return 0;;
   esac
-  return 0
+  return 1
 }
 # snapshot: a copy of every system file install.sh manages, as it is before the new install.sh runs. The files on
 # the boot partition (FAT: no owners or modes to restore) are copied one by one, under their whole path (/boot and

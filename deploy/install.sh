@@ -71,10 +71,13 @@ NPM_CACHE=/var/cache/dawn/npm PIP_CACHE=/var/cache/dawn/pip
 HEALTH_WAIT_S="${DAWN_HEALTH_WAIT_S:-120}"
 FAILURE_NOTE=/run/dawn-install.failure  # one line on why the last run failed: dawn-update shows it in the web UI
 
-SELF="${BASH_SOURCE[0]}"
+SELF="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
 HERE="$(cd "$(dirname "$SELF")/.." && pwd)"
 # shellcheck source=deploy/install-lib.sh
 . "$HERE/deploy/install-lib.sh" || { echo "deploy/install-lib.sh is missing beside $SELF: copy the whole repository, not this one file" >&2; exit 1; }
+# Out of the directory it was started from: the commands run as the dawn user (sudo -u keeps the working directory)
+# would otherwise start in one that user may not enter (root's home, say), and some (find) then fail.
+cd /
 
 usage() { sed -n '2,/^set -/{s/^# \{0,1\}//p}' "$SELF"; }
 bad_usage() { echo "$1 (see: $SELF --help)" >&2; exit 2; }
@@ -683,8 +686,9 @@ WEB="$DAWN_DIR/web"
 # moving files there would follow links the dawn user put there). Anything but a clear "up to date" builds.
 web_needs_build() {
   local rc=0
-  as_dawn timeout 120 bash -c '. "$1" && web_stale "$2"' web_stale "$DAWN_DIR/deploy/install-lib.sh" "$WEB" || rc=$?
-  [ "$rc" -ne 1 ]
+  # 11, and only 11, is "up to date": sudo, timeout and a missing install-lib.sh fail with codes of their own (1 among them)
+  as_dawn timeout 120 bash -c '. "$1" || exit 3; if web_stale "$2"; then exit 10; fi; exit 11' web_stale "$DAWN_DIR/deploy/install-lib.sh" "$WEB" || rc=$?
+  [ "$rc" -ne 11 ]
 }
 WEB_FIX="build it on another computer and send it over (make deploy HOST=<this Pi>), or put right what the build complained about above (no network for npm: ping -c1 registry.npmjs.org; killed for lack of memory on a small board: dmesg | grep -i 'out of memory') and run this again"
 if [ "$NO_WEB" -eq 1 ]; then

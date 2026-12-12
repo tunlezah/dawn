@@ -190,19 +190,16 @@ web_stale() {
 # Files Dawn installs
 # ---------------------------------------------------------------------------
 # managed_path_ok <path>: a path the installer may write as root, record, and the updater may put back or remove as
-# root on a rollback: an absolute one written the one plain way (no "..", ".", "//", trailing "/" or control
-# characters: the deny list below compares text), outside everything the dawn user can write to and the kernel's own
-# trees. /var/run is /run. deploy/bin/dawn-update has the same rule (path_ok): the tests hold them to each other.
+# root on a rollback: one in /etc (but not /etc/dawn, the dawn user's), /usr/local/bin or /boot, where only root
+# writes, and written the one plain way (no "..", ".", "//", trailing "/" or control characters: the rule compares
+# text). Every file install.sh installs is in one of the three; anywhere else is refused, rather than a list of places
+# to keep out of, which could never be whole (/var/lock, a crontab, a mail spool...). deploy/bin/dawn-update has the
+# same rule (path_ok): the tests hold them to each other, and to every file install.sh installs.
 managed_path_ok() {
   case "$1" in
-    /*) ;;
-    *) return 1;;
-  esac
-  case "$1" in
     *..*|*//*|*/./*|*/.|*/|*[[:cntrl:]]*) return 1;;
-    /etc/dawn|/etc/dawn/*|/var/lib/dawn|/var/lib/dawn/*|/opt/dawn|/opt/dawn/*|/var/cache/dawn|/var/cache/dawn/*) return 1;;
-    /home|/home/*|/root|/root/*|/tmp|/tmp/*|/var/tmp|/var/tmp/*|/run|/run/*|/var/run|/var/run/*) return 1;;
-    /dev|/dev/*|/proc|/proc/*|/sys|/sys/*) return 1;;
+    /etc/dawn|/etc/dawn/*) return 1;;
+    /etc/?*|/usr/local/bin/?*|/boot/?*) return 0;;
   esac
-  return 0
+  return 1
 }

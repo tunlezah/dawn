@@ -8,6 +8,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -334,6 +335,41 @@ def test_a_release_that_only_changes_the_version_does_not_rebuild_the_web_ui(tmp
     assert lib("web_stale", str(web)).returncode == 1
 
 
+def web_needs_build(web: Path, as_dawn: str = '"$@"', dawn_dir: Path = ROOT) -> bool:
+    """install.sh's web_needs_build, with as_dawn standing in for `sudo -u dawn`."""
+    text = INSTALL.read_text()
+    fn = re.search(r"^web_needs_build\(\) \{\n.*?^\}\n", text, re.S | re.M).group(0)
+    script = f"as_dawn() {{ {as_dawn}; }}\n{fn}web_needs_build"
+    r = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=60, env={**os.environ, "DAWN_DIR": str(dawn_dir), "WEB": str(web)})
+    assert r.returncode in (0, 1), r.stderr
+    return r.returncode == 0
+
+
+def test_only_a_clear_up_to_date_keeps_the_web_ui_as_it_is(tmp_path: Path) -> None:
+    """web_stale ran as the dawn user under sudo, and its "up to date" (1) was also sudo's own failure, so a bundle
+    that needed building could be kept. Now only 11 means up to date; anything else builds."""
+    web = make_web(tmp_path)
+    assert web_needs_build(web)                                         # nothing built
+    build(web)
+    assert not web_needs_build(web)                                     # up to date
+    assert web_needs_build(web, as_dawn="return 1")                     # sudo failed
+    assert web_needs_build(web, as_dawn='timeout 0.01 sleep 5')         # timed out
+    assert web_needs_build(web, dawn_dir=tmp_path / "nowhere")          # no install-lib.sh to judge with
+
+
+def test_the_installer_leaves_the_directory_it_was_started_in() -> None:
+    """Commands run as the dawn user keep the working directory: started from root's home, which dawn may not enter,
+    find failed. The installer moves to / first, its own path made absolute so that --help, its messages and the
+    run under the lock still find it."""
+    r = subprocess.run(["bash", "deploy/install.sh", "--frobnicate"], cwd=ROOT, capture_output=True, text=True, timeout=30)
+    shown = re.search(r"\(see: (\S+) --help\)", r.stderr)
+    assert r.returncode == 2 and shown and Path(shown.group(1)).is_absolute() and Path(shown.group(1)).resolve() == INSTALL
+    r = subprocess.run(["bash", "install.sh", "--help"], cwd=DEPLOY, capture_output=True, text=True, timeout=30)
+    assert r.returncode == 0 and r.stdout.startswith("Dawn installer")
+    text = INSTALL.read_text()
+    assert text.index('. "$HERE/deploy/install-lib.sh"') < text.index("\ncd /\n") < text.index('parse_args "$@"\n') < text.index("flock -n -o")
+
+
 def test_the_real_lock_file_hashes_the_same_whatever_the_version() -> None:
     web = ROOT / "web"
     a = out("web_deps_hash", str(web)).strip()
@@ -344,13 +380,17 @@ def test_the_real_lock_file_hashes_the_same_whatever_the_version() -> None:
 
 
 # ---- what the updater may put back as root ---------------------------------------------------
-PATHS_OK = ["/etc/systemd/system/dawn-core.service", "/usr/local/bin/dawn-update", "/etc/sudoers.d/dawn", "/boot/firmware/config.txt", "/etc/chrony/chrony.conf"]
+PATHS_OK = ["/etc/systemd/system/dawn-core.service", "/usr/local/bin/dawn-update", "/etc/sudoers.d/dawn", "/boot/firmware/config.txt", "/etc/chrony/chrony.conf",
+            "/boot/config.txt", "/boot/firmware/cmdline.txt", "/etc/udev/rules.d/99-dawn.rules"]
 PATHS_BAD = ["", "etc/passwd", "/etc/../etc/shadow", "/etc/dawn/config.yaml", "/etc/dawn", "/var/lib/dawn/dawn.db", "/opt/dawn/deploy/install.sh",
              "/home/dawn/.bashrc", "/tmp/x", "/var/tmp/x", "/run/x", "/var/cache/dawn/pip/x",
              # the same places written another way (the security review of 0.9.0: the rule compares text)
              "/var/run/user/996/x", "/etc//dawn/config.yaml", "/etc/./dawn/audio-output", "/var/lib//dawn/update-result.json",
              "/etc/dawn/", "/etc/dawn/.", "/var/lib/dawn/.", "/", "/etc/", "/etc/x\nb", "/etc/x\tb", "/etc/x\x1b[0m",
-             "/dev/shm/x", "/proc/self/environ", "/sys/kernel/x", "/root/.ssh/authorized_keys", "/home"]
+             "/dev/shm/x", "/proc/self/environ", "/sys/kernel/x", "/root/.ssh/authorized_keys", "/home",
+             # ...and places a list of places to keep out of had missed (its second review): only /etc, /usr/local/bin and /boot
+             "/var/lock/x", "/var/spool/cron/crontabs/dawn", "/var/mail/dawn", "/var/lib/systemd/linger/dawn", "/usr/lib/systemd/system/x.service",
+             "/usr/local/sbin/x", "/usr/local/share/dawn/managed-files", "/opt/x", "/srv/x", "/mnt/x/y", "/etc", "/boot", "/usr/local/bin"]
 
 
 def test_only_root_owned_places_are_recorded_and_restored() -> None:
@@ -468,6 +508,32 @@ def test_put_writes_only_where_dawn_cannot() -> None:
     body = re.search(r"^put\(\) \{\n.*?^\}\n", text, re.S | re.M).group(0)
     assert body.index('managed_path_ok "$dst" || die') < body.index("MANAGED+=") < body.index("install -D")
     assert 'chown root:root "$dst"' in body
+
+
+def test_every_file_install_sh_installs_is_one_the_updater_may_put_back() -> None:
+    """managed_path_ok takes /etc (not /etc/dawn), /usr/local/bin and /boot only. Every place put, put_gen, put_text
+    and write_boot_file install to, and every one added to MANAGED by hand, is in them: one elsewhere would stop the
+    install (put refuses it), and is caught here first."""
+    text = INSTALL.read_text()
+    assert "local cur=/etc/chrony/chrony.conf " in text
+    assert 'BOOTCFG=/boot/firmware/config.txt; [ -f "$BOOTCFG" ] || BOOTCFG=/boot/config.txt' in text
+    assert 'CMDLINE=/boot/firmware/cmdline.txt; [ -f "$CMDLINE" ] || CMDLINE=/boot/cmdline.txt' in text
+    values = {"$cur": ["/etc/chrony/chrony.conf"], "$BOOTCFG": ["/boot/firmware/config.txt", "/boot/config.txt"],
+              "$CMDLINE": ["/boot/firmware/cmdline.txt", "/boot/cmdline.txt"], "$b": ["dawn-update"], "$u": ["dawn-core"]}
+    found: list[str] = []
+    for _, line in code_lines(text):
+        for pattern in (r"^\s*put\s+\S+\s+\S+\s+(\S+)", r"^\s*put_(?:gen|text)\s+\S+\s+(\S+)", r"\bwrite_boot_file\s+(\S+)", r"\bMANAGED\+=\((\S+)\)"):
+            if m := re.search(pattern, line):
+                found.append(m.group(1).strip('"'))
+    found = [d for d in found if d not in ("$dst", "$f")]  # put's and write_boot_file's own
+    assert len(found) >= 25, found
+    for dst in found:
+        paths = [dst]
+        for var, vals in values.items():
+            paths = [p.replace(var, v) for p in paths for v in vals] if any(var in p for p in paths) else paths
+        for p in paths:
+            assert "$" not in p, f"{dst}: a destination with a variable this test does not know"
+            assert lib("managed_path_ok", p).returncode == 0, p
 
 
 def test_the_small_files_in_dawns_places_are_read_and_written_as_dawn(tmp_path: Path) -> None:
@@ -613,6 +679,60 @@ async def test_the_journal_is_asked_once_in_a_while_and_by_one_request_at_a_time
     assert await router_system._journal_cached("sudo") == ["line 1"] and len(calls) == 1  # within the 5 s
     monkeypatch.setattr(router_system, "_journal_last", (float("-inf"), []))  # ...and once they have passed
     assert await router_system._journal_cached("sudo") == ["line 2"] and len(calls) == 2
+
+
+async def test_a_journalctl_that_takes_too_long_is_read_to_its_end_and_not_left_stuck(monkeypatch) -> None:
+    """The security review of 0.9.0: on a timeout dawn-core cannot kill sudo's journalctl (it is root's), and when
+    nothing read its output any more it stopped on the full pipe for good. Here a child that cannot be killed (as
+    sudo's) answers late with more than the pipe and asyncio's buffer hold: it must still end."""
+    import asyncio
+    import signal
+
+    started: list[asyncio.subprocess.Process] = []
+    real_exec = asyncio.create_subprocess_exec
+
+    async def exec_(*args, **kw):
+        started.append(await real_exec(*args, **kw))
+        return started[-1]
+
+    def no_kill(self) -> None:
+        raise PermissionError(1, "Operation not permitted")
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", exec_)
+    monkeypatch.setattr(asyncio.subprocess.Process, "kill", no_kill)
+    monkeypatch.setattr(router_system, "JOURNAL_WAIT_S", 0.3)
+    monkeypatch.setattr(router_system, "_journal_late", set())
+    late = [sys.executable, "-c", "import sys, time; time.sleep(1); sys.stdout.write('x' * 1_000_000); sys.stdout.flush()"]
+    try:
+        assert await router_system._journal(late) == []
+        assert len(started) == 1 and len(router_system._journal_late) == 1
+        assert await asyncio.wait_for(started[0].wait(), 15) == 0  # it ends: it used to stay blocked on the pipe for ever
+        await asyncio.wait_for(asyncio.gather(*router_system._journal_late), 5)
+        assert not router_system._journal_late
+    finally:
+        for p in started:
+            if p.returncode is None:
+                os.kill(p.pid, signal.SIGKILL)
+
+
+async def test_no_journalctl_is_started_beside_one_that_has_not_ended(monkeypatch) -> None:
+    """...and while such a run is still going, none is started beside it: the last answer is given again."""
+    import asyncio
+
+    calls: list[list[str]] = []
+
+    async def fake(cmd: list[str]) -> list[str]:
+        calls.append(cmd)
+        return ["new"]
+
+    going = asyncio.create_task(asyncio.sleep(30))
+    monkeypatch.setattr(router_system, "_journal", fake)
+    monkeypatch.setattr(router_system, "_journal_late", {going})
+    monkeypatch.setattr(router_system, "_journal_last", (float("-inf"), ["old"]))
+    assert await router_system._journal_cached("sudo") == ["old"] and calls == []
+    going.cancel()
+    router_system._journal_late.clear()
+    assert await router_system._journal_cached("sudo") == ["new"] and len(calls) == 1
 
 
 async def test_without_the_sudo_rule_journalctl_is_asked_directly(monkeypatch) -> None:
