@@ -20,7 +20,7 @@ StandardError=journal
 UtmpIdentifier=tty1
 Environment=XDG_RUNTIME_DIR=/run/user/@UID@
 Environment=XDG_SESSION_TYPE=wayland
-Environment=DAWN_FACE_URL=http://127.0.0.1:8080/face
+# the page and the port come from config.yaml (display.kiosk_url, web.port): /usr/local/bin/dawn-face reads them
 ExecStart=/usr/local/bin/dawn-face
 Restart=always
 RestartSec=3

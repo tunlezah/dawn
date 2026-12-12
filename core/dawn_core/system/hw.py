@@ -113,6 +113,19 @@ V4_PRODUCT = "Blog V4"
 USB_DEVICES = "/sys/bus/usb/devices"
 
 
+UBLOX_VID = "1546"
+
+
+def gps_on_usb(root: str = USB_DEVICES) -> bool:
+    """A u-blox receiver on USB (vendor 1546), from sysfs alone. A bare /dev/ttyACM0 proves nothing: any CDC device
+    makes one. (diagnostics/host.py asks this for the GPS's presence; the function went missing in 0.2.9 and the
+    import error was swallowed, so a receiver on USB was never seen there and /dev/gps0 never looked at.)"""
+    for dev in glob.glob(os.path.join(root, "*")):
+        if (_read(os.path.join(dev, "idVendor")) or "").strip() == UBLOX_VID:
+            return True
+    return False
+
+
 def sdr_name(vidpid: str, manufacturer: str = "", product: str = "") -> str:
     """A readable name for the stick from its USB strings alone (opening it would race welle-cli for it)."""
     m, p = manufacturer.strip(), product.strip()

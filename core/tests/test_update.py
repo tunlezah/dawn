@@ -6,7 +6,9 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import signal
 import subprocess
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -85,14 +87,15 @@ async def test_check_reports_unrelated_history(github: Path, tmp_path: Path, mon
 
 
 # ---- the dawn-update script ------------------------------------------------------
-def run_dawn_update(install: Path, tmp_path: Path, repo_url: Path, *, health: str = "follow") -> subprocess.CompletedProcess[str]:
-    """dawn-update with sudo, systemctl and curl stubbed: systemctl records each call (in order) in calls.log, and
-    curl answers /api/health with the version in the checkout ("follow"), an old version ("stale") or nothing ("down")."""
+def run_dawn_update(install: Path, tmp_path: Path, repo_url: Path, *, health: str = "follow", face: str = "enabled") -> subprocess.CompletedProcess[str]:
+    """dawn-update with sudo, systemctl and curl stubbed: systemctl records each call that does something (in order)
+    in calls.log and answers `is-enabled` with `face`, and curl answers /api/health with the version in the checkout
+    ("follow"), an old version ("stale") or nothing ("down")."""
     stubs = tmp_path / "stubs"
     stubs.mkdir(exist_ok=True)
     calls = tmp_path / "calls.log"
     (stubs / "sudo").write_text('#!/bin/sh\n[ "$1" = "-u" ] && shift 2\nexec "$@"\n')  # run as ourselves
-    (stubs / "systemctl").write_text(f'#!/bin/sh\necho "systemctl $*"\necho "$*" >>"{calls}"\n')
+    (stubs / "systemctl").write_text(f'#!/bin/sh\nif [ "$1" = is-enabled ]; then echo "{face}"; exit 0; fi\necho "systemctl $*"\necho "$*" >>"{calls}"\n')
     (stubs / "curl").write_text(
         "#!/bin/sh\n"
         f'case "{health}" in down) exit 7;; stale) echo \'{{"alarms_alive": true, "version": "0.0.1"}}\'; exit 0;; esac\n'
@@ -101,8 +104,14 @@ def run_dawn_update(install: Path, tmp_path: Path, repo_url: Path, *, health: st
     )
     for f in ("sudo", "systemctl", "curl"):
         (stubs / f).chmod(0o755)
+    # every path the script touches outside the checkout is under tmp_path: run as root, its defaults are the real
+    # /usr/local/share/dawn, /var/backups and / itself
+    (tmp_path / "root").mkdir(exist_ok=True)
     env = {**os.environ, **GIT_ENV, "PATH": f"{stubs}:{os.environ['PATH']}", "DAWN_DIR": str(install), "DAWN_REPO": str(repo_url),
-           "DAWN_UPDATE_LOG": str(tmp_path / "update.log"), "DAWN_HEALTH_WAIT_S": "2", "DAWN_UPDATE_RESULT": str(tmp_path / "result.json")}
+           "DAWN_UPDATE_LOG": str(tmp_path / "update.log"), "DAWN_HEALTH_WAIT_S": "2", "DAWN_UPDATE_RESULT": str(tmp_path / "result.json"),
+           "DAWN_SHARE": str(tmp_path / "share"), "DAWN_UPDATE_SNAPSHOT_DIR": str(tmp_path / "snapshot"), "DAWN_FS_ROOT": str(tmp_path / "root"),
+           "DAWN_INSTALL_FAILURE": str(tmp_path / "install.failure"), "DAWN_UPDATE_ENV": str(tmp_path / "update.env"),
+           "DAWN_INSTALL_LOCK_FILE": str(tmp_path / "install.lock")}
     return subprocess.run(["bash", str(ROOT / "deploy/bin/dawn-update"), "main"], env=env, capture_output=True, text=True, timeout=60)
 
 
@@ -124,6 +133,24 @@ def test_dawn_update_fast_forwards_and_reinstalls(github: Path, tmp_path: Path) 
     assert systemctl_calls(tmp_path) == ["restart dawn-timed dawn-dab", "restart dawn-core", "restart dawn-face"]
     res = json.loads((tmp_path / "result.json").read_text())
     assert res["status"] == "ok" and res["version"] == "0.2.0"
+
+
+def test_the_result_is_never_written_through_a_link(github: Path, tmp_path: Path) -> None:
+    """The result file is in the dawn user's directory and dawn-update runs as root: a link the dawn user put at its
+    name (to /etc/ld.so.preload, say, with a version of its choosing in the checkout) must be replaced, not followed."""
+    install = tmp_path / "opt-dawn"
+    subprocess.run(["git", "clone", "-q", str(tmp_path / "github.git"), str(install)], check=True)
+    target = tmp_path / "root-only-file"
+    target.write_text("root's\n")
+    target.chmod(0o600)
+    (tmp_path / "result.json").symlink_to(target)
+    push_new_version(github, "0.2.0")
+    r = run_dawn_update(install, tmp_path, tmp_path / "github.git")
+    assert r.returncode == 0, r.stdout
+    assert target.read_text() == "root's\n" and (target.stat().st_mode & 0o777) == 0o600  # neither written nor chmodded
+    assert not (tmp_path / "result.json").is_symlink() and json.loads((tmp_path / "result.json").read_text())["status"] == "ok"
+    assert ((tmp_path / "result.json").stat().st_mode & 0o777) == 0o644  # dawn-core reads it
+    assert not list(tmp_path.glob(".update-result.*"))  # nothing left beside it
 
 
 def test_dawn_update_adds_a_missing_remote(github: Path, tmp_path: Path) -> None:
@@ -190,6 +217,147 @@ def test_dawn_update_rolls_back_when_the_install_fails(github: Path, tmp_path: P
     assert r.returncode != 0 and "install.sh failed" in r.stdout and "ROLLED BACK" in r.stdout
     assert git(install, "rev-parse", "HEAD") == before
     assert "restart dawn-timed dawn-dab" in systemctl_calls(tmp_path)  # what was running is restarted on the old code
+
+
+# ---- a rollback puts the system files back ----------------------------------------
+UNIT, FACE, BOOT, EXTRA, CONFIG = ("etc/systemd/system/dawn-core.service", "usr/local/bin/dawn-face", "boot/firmware/config.txt",
+                                   "etc/systemd/system/dawn-extra.service", "etc/dawn/config.yaml")
+# what a new release's install.sh does to the machine before it fails: replaces files, adds one, and says which
+NEW_INSTALL = """#!/bin/sh
+echo "install.sh $*"
+R="$DAWN_FS_ROOT"
+for f in %s %s %s %s; do echo "new" >"$R/$f"; done
+echo "new unit" >"$R/%s"
+printf '/%s\\n' >"$DAWN_SHARE/created-by-last-install"
+%s
+""" % (UNIT, FACE, BOOT, CONFIG, EXTRA, EXTRA, "{end}")
+
+
+def machine(tmp_path: Path, manifest: list[str] | None = None) -> Path:
+    """A root directory standing in for /, with the files an earlier install put there and the list of them."""
+    root = tmp_path / "root"
+    for f, text in ((UNIT, "old unit"), (FACE, "old face"), (BOOT, "old boot"), (CONFIG, "old config")):
+        (root / f).parent.mkdir(parents=True, exist_ok=True)
+        (root / f).write_text(text + "\n")
+    (root / FACE).chmod(0o755)
+    (tmp_path / "share").mkdir(exist_ok=True)
+    if manifest is not None:
+        (tmp_path / "share/managed-files").write_text("".join(f"{m}\n" for m in manifest))
+    return root
+
+
+def test_a_rollback_puts_back_the_system_files_the_failed_install_replaced(github: Path, tmp_path: Path) -> None:
+    """Before, a rollback restored the code, the web UI and the Python packages, and left the new release's units,
+    sudoers and /usr/local/bin scripts in place under the old code."""
+    install = tmp_path / "opt-dawn"
+    subprocess.run(["git", "clone", "-q", str(tmp_path / "github.git"), str(install)], check=True)
+    root = machine(tmp_path, [f"/{UNIT}", f"/{FACE}", f"/{BOOT}", f"/{CONFIG}", "/etc/gone.conf", "relative/path", "/etc/../etc/passwd"])
+    (github / "deploy/install.sh").write_text(NEW_INSTALL.format(end='echo "the web UI did not build" >"$DAWN_INSTALL_FAILURE"; exit 1'))
+    push_new_version(github, "0.2.0")
+    r = run_dawn_update(install, tmp_path, tmp_path / "github.git")
+    assert r.returncode != 0 and "ROLLED BACK" in r.stdout, r.stdout
+    assert "kept a copy of 3 system files" in r.stdout and "restored the system files" in r.stdout and f"restored /{BOOT}" in r.stdout
+    assert (root / UNIT).read_text() == "old unit\n" and (root / FACE).read_text() == "old face\n" and (root / BOOT).read_text() == "old boot\n"
+    assert os.stat(root / FACE).st_mode & 0o777 == 0o755
+    assert not (root / EXTRA).exists()  # what the failed install added is gone
+    # the dawn user's own file is in nobody's copy: root never writes it back
+    assert (root / CONFIG).read_text() == "new\n"
+    assert "daemon-reload" in systemctl_calls(tmp_path)
+    res = json.loads((tmp_path / "result.json").read_text())
+    assert res["status"] == "rolled_back" and res["message"] == "install.sh failed: the web UI did not build"  # why, where the owner sees it
+
+
+def test_a_rollback_after_an_unhealthy_start_restores_them_too(github: Path, tmp_path: Path) -> None:
+    install = tmp_path / "opt-dawn"
+    subprocess.run(["git", "clone", "-q", str(tmp_path / "github.git"), str(install)], check=True)
+    root = machine(tmp_path, [f"/{UNIT}", f"/{FACE}", f"/{BOOT}"])
+    (github / "deploy/install.sh").write_text(NEW_INSTALL.format(end="exit 0"))
+    push_new_version(github, "0.2.0")
+    r = run_dawn_update(install, tmp_path, tmp_path / "github.git", health="down")
+    assert r.returncode != 0 and "did not report healthy" in r.stdout and "ROLLED BACK" in r.stdout
+    assert (root / UNIT).read_text() == "old unit\n" and (root / BOOT).read_text() == "old boot\n" and not (root / EXTRA).exists()
+    calls = systemctl_calls(tmp_path)
+    assert calls.index("daemon-reload") < len(calls) - 1 - calls[::-1].index("restart dawn-core")  # the old units are loaded before the restart
+
+
+def test_an_update_that_works_keeps_what_it_installed(github: Path, tmp_path: Path) -> None:
+    install = tmp_path / "opt-dawn"
+    subprocess.run(["git", "clone", "-q", str(tmp_path / "github.git"), str(install)], check=True)
+    root = machine(tmp_path, [f"/{UNIT}", f"/{FACE}", f"/{BOOT}"])
+    (github / "deploy/install.sh").write_text(NEW_INSTALL.format(end="exit 0"))
+    push_new_version(github, "0.2.0")
+    r = run_dawn_update(install, tmp_path, tmp_path / "github.git")
+    assert r.returncode == 0 and "ROLLED BACK" not in r.stdout, r.stdout
+    assert (root / UNIT).read_text() == "new\n" and (root / EXTRA).read_text() == "new unit\n"
+
+
+def test_a_list_of_new_files_from_an_earlier_run_is_never_acted_on(github: Path, tmp_path: Path) -> None:
+    """created-by-last-install names what one run added. Were an older list still there when a later install failed
+    early, the rollback would delete the files of an install that had worked."""
+    install = tmp_path / "opt-dawn"
+    subprocess.run(["git", "clone", "-q", str(tmp_path / "github.git"), str(install)], check=True)
+    root = machine(tmp_path, [f"/{UNIT}", f"/{FACE}"])
+    (tmp_path / "share/created-by-last-install").write_text(f"/{UNIT}\n/{FACE}\n")  # left by the first install: it made them
+    (github / "deploy/install.sh").write_text('#!/bin/sh\necho "install.sh $*"\nexit 1\n')  # fails before it writes anything
+    push_new_version(github, "0.2.0")
+    r = run_dawn_update(install, tmp_path, tmp_path / "github.git")
+    assert r.returncode != 0 and "ROLLED BACK" in r.stdout
+    assert (root / UNIT).read_text() == "old unit\n" and (root / FACE).read_text() == "old face\n"
+
+
+def test_without_a_list_of_installed_files_the_rollback_is_the_one_from_before(github: Path, tmp_path: Path) -> None:
+    install = tmp_path / "opt-dawn"
+    subprocess.run(["git", "clone", "-q", str(tmp_path / "github.git"), str(install)], check=True)
+    root = machine(tmp_path, None)
+    before = git(install, "rev-parse", "HEAD")
+    (github / "deploy/install.sh").write_text(NEW_INSTALL.format(end="exit 1"))
+    push_new_version(github, "0.2.0")
+    r = run_dawn_update(install, tmp_path, tmp_path / "github.git")
+    assert r.returncode != 0 and "no list of installed system files yet" in r.stdout and "ROLLED BACK" in r.stdout
+    assert git(install, "rev-parse", "HEAD") == before and "restored the system files" not in r.stdout
+    assert (root / UNIT).read_text() == "new\n" and (root / EXTRA).exists()  # nothing is deleted on a guess
+
+
+@pytest.mark.skipif(shutil.which("flock") is None, reason="needs flock")
+def test_dawn_update_waits_its_turn_behind_an_install_run_by_hand(github: Path, tmp_path: Path) -> None:
+    install = tmp_path / "opt-dawn"
+    subprocess.run(["git", "clone", "-q", str(tmp_path / "github.git"), str(install)], check=True)
+    before = git(install, "rev-parse", "HEAD")
+    push_new_version(github, "0.2.0")
+    # an install.sh, as far as the lock goes (in a group of its own: the sleep holds the lock as well as flock)
+    holder = subprocess.Popen(["flock", str(tmp_path / "install.lock"), "sleep", "30"], start_new_session=True)
+    try:
+        for _ in range(50):
+            if (tmp_path / "install.lock").exists():
+                break
+            time.sleep(0.1)
+        r = run_dawn_update(install, tmp_path, tmp_path / "github.git")
+    finally:
+        os.killpg(holder.pid, signal.SIGKILL)
+        holder.wait()
+    assert r.returncode != 0 and "an install is running" in r.stdout and "install.sh --update" not in r.stdout
+    assert git(install, "rev-parse", "HEAD") == before and systemctl_calls(tmp_path) == []  # nothing was moved, nothing restarted
+    assert json.loads((tmp_path / "result.json").read_text())["message"] == "an install is already running"
+    r = run_dawn_update(install, tmp_path, tmp_path / "github.git")  # and when it has finished
+    assert r.returncode == 0 and "(version 0.2.0)" in r.stdout, r.stdout
+
+
+def test_dawn_update_does_not_start_the_kiosk_of_a_clock_without_a_panel(github: Path, tmp_path: Path) -> None:
+    """install.sh --display none leaves dawn-face installed but not enabled: neither an update nor a rollback starts it."""
+    install = tmp_path / "opt-dawn"
+    subprocess.run(["git", "clone", "-q", str(tmp_path / "github.git"), str(install)], check=True)
+    push_new_version(github, "0.2.0")
+    r = run_dawn_update(install, tmp_path, tmp_path / "github.git", face="disabled")
+    assert r.returncode == 0 and "dawn-face is not enabled" in r.stdout, r.stdout
+    assert systemctl_calls(tmp_path) == ["restart dawn-timed dawn-dab", "restart dawn-core"]
+    (tmp_path / "calls.log").unlink()
+    push_new_version(github, "0.3.0")
+    r = run_dawn_update(install, tmp_path, tmp_path / "github.git", health="stale", face="disabled")  # ...and rolled back
+    assert r.returncode != 0 and "ROLLED BACK" in r.stdout and not any("dawn-face" in c for c in systemctl_calls(tmp_path))
+    (tmp_path / "calls.log").unlink()
+    # a unit systemd says anything else about (enabled, static, an error) is restarted as it always was
+    r = run_dawn_update(install, tmp_path, tmp_path / "github.git", face="enabled-runtime")
+    assert r.returncode == 0 and systemctl_calls(tmp_path)[-1] == "restart dawn-face", r.stdout
 
 
 def test_dawn_update_when_already_up_to_date_restarts_nothing(github: Path, tmp_path: Path) -> None:

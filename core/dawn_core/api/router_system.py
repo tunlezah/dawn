@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import asyncio
+import time
+from contextlib import suppress
 from typing import Any
 
 from fastapi import APIRouter, Body, Depends, HTTPException
@@ -118,20 +121,55 @@ async def reboot(ctx: DawnContext = Depends(get_ctx)) -> dict[str, Any]:
 
 @router.get("/logs")
 async def logs(lines: int = 200, ctx: DawnContext = Depends(get_ctx)) -> dict[str, Any]:
-    """Recent log lines: journald on the Pi (dawn-core unit), the in-memory ring buffer otherwise."""
+    """Recent log lines: journald on the Pi (dawn-core, dawn-dab and dawn-timed), the in-memory ring buffer otherwise."""
     lines = max(10, min(lines, ctx.config.system.log_tail_lines))
     if not ctx.sim:
-        try:
-            import asyncio
-
-            proc = await asyncio.create_subprocess_exec("journalctl", "-u", "dawn-core", "-u", "dawn-dab", "-u", "dawn-timed", "-n", str(lines), "--no-pager", "-o", "short-iso", stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
-            try:
-                out, _ = await asyncio.wait_for(proc.communicate(), 5)
-            except TimeoutError:
-                proc.kill()
-                raise
-            if proc.returncode == 0 and out.strip():
-                return {"source": "journald", "lines": out.decode(errors="ignore").splitlines()[-lines:]}
-        except (TimeoutError, OSError, ProcessLookupError):
-            pass
+        # On the Pi dawn is a system account: its units' lines are in the system journal, which it cannot read, and
+        # plain journalctl answered with nothing (so this page only ever showed dawn-core's own memory). The one sudo
+        # rule for it (deploy/sudoers/dawn, DAWN_LOGS) has exactly these arguments. Without that rule (a developer's
+        # machine, an install whose sudoers is older) journalctl is asked directly, as before.
+        out = await _journal_cached(ctx.config.system.sudo_binary)
+        if out:
+            return {"source": "journald", "lines": out[-lines:]}
     return {"source": "memory", "lines": [f"{r['ts']} {r['level']:<7} {r['logger']}: {r['msg']}" for r in RING.records[-lines:]]}
+
+
+# the argument list of the sudo rule DAWN_LOGS, word for word; 2000 is the most system.log_tail_lines can be
+JOURNAL_CMD = ("journalctl", "-u", "dawn-core", "-u", "dawn-dab", "-u", "dawn-timed", "-n", "2000", "--no-pager", "-o", "short-iso")
+
+
+JOURNAL_CACHE_S = 5.0
+_journal_last: tuple[float, list[str]] = (float("-inf"), [])
+_journal_lock: asyncio.Lock | None = None
+
+
+async def _journal_cached(sudo: str) -> list[str]:
+    """The journal's last 2000 lines for the three units, asked for at most once in JOURNAL_CACHE_S: each ask starts
+    sudo and journalctl as root, and sudo writes a few lines of its own into dawn-core's journal. A page that polls,
+    or a client that keeps asking, gets the same answer; requests that arrive together share one run."""
+    global _journal_last, _journal_lock
+    if _journal_lock is None:
+        _journal_lock = asyncio.Lock()
+    async with _journal_lock:
+        at, out = _journal_last
+        if time.monotonic() - at < JOURNAL_CACHE_S:
+            return out
+        out = await _journal([sudo, "-n", *JOURNAL_CMD]) or await _journal(list(JOURNAL_CMD))
+        _journal_last = (time.monotonic(), out)
+        return out
+
+
+async def _journal(cmd: list[str]) -> list[str]:
+    """The lines a journalctl command prints; none when it cannot run, fails, or takes more than 5 s."""
+
+    try:
+        proc = await asyncio.create_subprocess_exec(*cmd, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+    except OSError:
+        return []
+    try:
+        out, _ = await asyncio.wait_for(proc.communicate(), 5)
+    except TimeoutError:
+        with suppress(OSError):  # gone already; or sudo, which runs as root and may not take a signal from dawn
+            proc.kill()
+        return []
+    return out.decode(errors="ignore").splitlines() if proc.returncode == 0 and out.strip() else []

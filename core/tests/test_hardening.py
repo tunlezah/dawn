@@ -178,6 +178,7 @@ async def test_the_engine_runs_it_once_and_drops_it_after_the_alarm(app, monkeyp
     monkeypatch.setattr(evening, "run", fake_run)
     now = ctx.store.now().replace(hour=21, minute=40, second=0, microsecond=0)
     ctx.store.state.alarms.next = NextAlarm(id=1, label="Work", at=(now + timedelta(hours=9)).isoformat(), in_seconds=9 * 3600)
+    a._evening_on = None  # the engine's own tick has done today's already when the tests run in the evening, Sydney time
     a._maybe_evening_check(now)
     await asyncio.wait([a._evening_task], timeout=2)
     assert ctx.store.state.alarms.evening_check.ok is True and len(calls) == 1

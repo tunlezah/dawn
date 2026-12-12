@@ -11,19 +11,31 @@
 #
 # Restart order: dawn-timed and dawn-dab, then dawn-core (and wait until /api/health reports the new version with its
 # alarm engine alive), then dawn-face last so the kiosk loads the new web bundle. Any failure after the merge puts
-# the old commit, the old web bundle and the old Python packages back, restarts dawn-core and the face, logs
-# "ROLLED BACK" and writes /var/lib/dawn/update-result.json, which dawn-core shows at its next start.
+# the old commit, the old web bundle, the old Python packages and the old system files back, restarts dawn-core and
+# the face, logs "ROLLED BACK" and writes /var/lib/dawn/update-result.json, which dawn-core shows at its next start.
+#
+# The system files are the ones install.sh puts outside /opt/dawn (units, sudoers, /usr/local/bin, configuration
+# under /etc, the boot configuration): it lists them in /usr/local/share/dawn/managed-files, a copy of each is taken
+# here before the new install.sh runs, and a rollback puts the copies back and removes what that run added
+# (created-by-last-install). Before this, a rollback left the new version's units and sudoers under the old code.
 set -uo pipefail
 DAWN_DIR="${DAWN_DIR:-/opt/dawn}"
 LOG="${DAWN_UPDATE_LOG:-/var/log/dawn-update.log}"
 BRANCH="${1:-}"
 BRANCH_FILE="${DAWN_UPDATE_ENV:-/var/lib/dawn/update.env}"
 DAWN_REPO="${DAWN_REPO:-https://github.com/tunlezah/dawn.git}"
-HEALTH_URL="${DAWN_HEALTH_URL:-http://127.0.0.1:8080/api/health}"
+HEALTH_URL="${DAWN_HEALTH_URL:-}"  # default: dawn-core's own port (web.port), see web_port
 HEALTH_WAIT_S="${DAWN_HEALTH_WAIT_S:-120}"
 RESULT="${DAWN_UPDATE_RESULT:-/var/lib/dawn/update-result.json}"
 PIP_CACHE="${PIP_CACHE:-/var/cache/dawn/pip}"
-BEFORE="" AFTER="" WANT=""
+SHARE="${DAWN_SHARE:-/usr/local/share/dawn}"
+MANIFEST="$SHARE/managed-files"
+CREATED_LIST="$SHARE/created-by-last-install"
+SNAP_DIR="${DAWN_UPDATE_SNAPSHOT_DIR:-/var/backups/dawn-update}"  # root's alone (0700)
+FS_ROOT="${DAWN_FS_ROOT:-}"  # the tests put a directory here in place of /
+INSTALL_FAILURE="${DAWN_INSTALL_FAILURE:-/run/dawn-install.failure}"  # install.sh's one line on why it failed
+INSTALL_LOCK="${DAWN_INSTALL_LOCK_FILE:-/run/dawn-install/lock}"  # held by a running install.sh (root's directory)
+BEFORE="" AFTER="" WANT="" SNAP_OK=0
 
 # Under systemd the unit appends stdout to the log itself; run by hand (or by the tests) the script does it
 if [ -z "${DAWN_UPDATE_LOG_BY_SYSTEMD:-}" ]; then
@@ -33,13 +45,28 @@ fi
 
 version_of() { sed -n 's/^__version__ = "\(.*\)"/\1/p' "$DAWN_DIR/core/dawn_core/__init__.py" 2>/dev/null; }
 
+# The result goes into the dawn user's directory, where this (root) must never open a name: a link the dawn user put
+# at it would be written through, into any file. So it is written under a new name of its own (O_EXCL: never an
+# existing file or link) and renamed over the old one, which replaces a link and never follows it.
 write_result() {  # write_result <status> <message>
   mkdir -p "$(dirname "$RESULT")" 2>/dev/null || true
   python3 - "$RESULT" "$1" "$2" "$BEFORE" "$AFTER" "$WANT" <<'PY' || true
-import json, sys, time
+import json, os, sys, tempfile, time
 path, status, message, before, after, version = sys.argv[1:7]
-json.dump({"status": status, "message": message, "from": before, "to": after, "version": version,
-           "at": time.strftime("%Y-%m-%dT%H:%M:%S%z")}, open(path, "w"))
+doc = {"status": status, "message": message, "from": before, "to": after, "version": version,
+       "at": time.strftime("%Y-%m-%dT%H:%M:%S%z")}
+fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path) or ".", prefix=".update-result.")
+try:
+    os.fchmod(fd, 0o644)  # through the descriptor: the name could be swapped for a link by now
+    with os.fdopen(fd, "w") as f:
+        json.dump(doc, f)
+    os.replace(tmp, path)
+except OSError as e:
+    print(f"WARNING: the result could not be written to {path}: {e}")
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
 PY
 }
 
@@ -49,6 +76,16 @@ healthy() {
   body="$(curl -sf --max-time 3 "$HEALTH_URL" 2>/dev/null)" || return 1
   python3 -c 'import json,sys; h=json.loads(sys.argv[1]); sys.exit(0 if h.get("alarms_alive") is True and (not sys.argv[2] or h.get("version")==sys.argv[2]) else 1)' "$body" "$1"
 }
+# The kiosk, unless this clock has none: installed with --display none (or display.panel: none), dawn-face is there
+# but not enabled, and an update must not start it. Any other answer, or none, restarts it as before.
+restart_face() {
+  if [ "$(systemctl is-enabled dawn-face 2>/dev/null)" = disabled ]; then
+    echo "dawn-face is not enabled (a clock without a panel): left alone"
+  else
+    systemctl restart dawn-face || true
+  fi
+}
+
 wait_healthy() {  # wait_healthy <version>
   local i
   for i in $(seq 1 "$HEALTH_WAIT_S"); do
@@ -58,6 +95,85 @@ wait_healthy() {  # wait_healthy <version>
   return 1
 }
 
+# web_port: the port dawn-core listens on, as it reads it from config.yaml; 8080 when it cannot be asked. The answer
+# is used as a number and nothing else.
+web_port() {
+  local p
+  p="$(sudo -u dawn timeout 30 "$DAWN_DIR/.venv/bin/python" -I -m dawn_core.config.get web.port 2>/dev/null | head -n 1)" || p=""
+  case "$p" in ''|*[!0-9]*) p=8080;; esac
+  [ "${#p}" -le 5 ] || p=8080
+  echo "$p"
+}
+
+# path_ok <path>: one that may be copied, put back and removed as root: absolute and written the one plain way, and
+# nowhere the dawn user can write. The same rule as managed_path_ok in deploy/install-lib.sh (the tests hold the two
+# to each other); the lists are written by root in root's directory, so this is a second lock, not the first.
+path_ok() {
+  case "$1" in /*) ;; *) return 1;; esac
+  case "$1" in
+    *..*|*//*|*/./*|*/.|*/|*[[:cntrl:]]*) return 1;;
+    /etc/dawn|/etc/dawn/*|/var/lib/dawn|/var/lib/dawn/*|/opt/dawn|/opt/dawn/*|/var/cache/dawn|/var/cache/dawn/*) return 1;;
+    /home|/home/*|/root|/root/*|/tmp|/tmp/*|/var/tmp|/var/tmp/*|/run|/run/*|/var/run|/var/run/*) return 1;;
+    /dev|/dev/*|/proc|/proc/*|/sys|/sys/*) return 1;;
+  esac
+  return 0
+}
+# snapshot: a copy of every system file install.sh manages, as it is before the new install.sh runs. The files on
+# the boot partition (FAT: no owners or modes to restore) are copied one by one, under their whole path (/boot and
+# /boot/firmware both have a config.txt), the rest goes into a tar.
+snapshot() {
+  local list p n=0
+  SNAP_OK=0
+  if [ ! -r "$MANIFEST" ]; then
+    echo "no list of installed system files yet (it is written by install.sh from 0.9 on): a rollback of this update restores the code, the web UI and the Python packages only"
+    return 0
+  fi
+  rm -rf "$SNAP_DIR"
+  mkdir -p "$SNAP_DIR/boot" && chmod 700 "$SNAP_DIR" || { echo "WARNING: $SNAP_DIR could not be made; a rollback will not restore the system files"; return 0; }
+  list="$SNAP_DIR/files"
+  : >"$list"
+  while IFS= read -r p; do
+    path_ok "$p" || continue
+    [ -f "$FS_ROOT$p" ] && [ ! -L "$FS_ROOT$p" ] || continue
+    case "$p" in
+      /boot/*) mkdir -p "$(dirname "$SNAP_DIR/boot$p")" && cp -f "$FS_ROOT$p" "$SNAP_DIR/boot$p" && printf '%s\n' "$p" >>"$SNAP_DIR/boot.list";;
+      *) printf '%s\n' "${p#/}" >>"$list";;
+    esac
+    n=$((n + 1))
+  done <"$MANIFEST"
+  if tar -C "${FS_ROOT:-/}" -cpf "$SNAP_DIR/system-files.tar" --verbatim-files-from -T "$list"; then
+    SNAP_OK=1
+    echo "kept a copy of $n system files in case of a rollback"
+  else
+    echo "WARNING: the system files could not be copied; a rollback will not restore them"
+  fi
+}
+# restore_system_files: what the failed install added goes, what it replaced comes back
+restore_system_files() {
+  local p
+  [ "$SNAP_OK" -eq 1 ] || return 0
+  if [ -f "$CREATED_LIST" ] && [ ! -L "$CREATED_LIST" ]; then
+    while IFS= read -r p; do
+      if path_ok "$p" && { [ -f "$FS_ROOT$p" ] || [ -L "$FS_ROOT$p" ]; }; then rm -f -- "$FS_ROOT$p"; fi
+    done <"$CREATED_LIST"
+  fi
+  # --unlink-first: a file is replaced, never written into (this very script is one of them, and bash is reading it)
+  if tar -C "${FS_ROOT:-/}" --unlink-first -xpf "$SNAP_DIR/system-files.tar"; then
+    echo "restored the system files from before the update (units, sudoers, /usr/local/bin, configuration under /etc)"
+  else
+    echo "WARNING: not every system file could be restored (tar's messages are above)"
+  fi
+  if [ -f "$SNAP_DIR/boot.list" ]; then
+    while IFS= read -r p; do
+      path_ok "$p" || continue
+      [ -f "$SNAP_DIR/boot$p" ] || continue
+      cmp -s "$SNAP_DIR/boot$p" "$FS_ROOT$p" || { cp -f "$SNAP_DIR/boot$p" "$FS_ROOT$p" && echo "restored $p"; }
+    done <"$SNAP_DIR/boot.list"
+  fi
+  systemctl daemon-reload || true
+  udevadm control --reload-rules 2>/dev/null || true
+}
+
 rollback() {
   echo "update failed: $1"
   echo "rolling back to $BEFORE"
@@ -65,8 +181,10 @@ rollback() {
   sudo -u dawn git reset -q --hard "$BEFORE" || git reset -q --hard "$BEFORE"
   if [ -d web/dist.old ]; then
     # this run swapped a new bundle in (dist.old was removed at the start): put the one from before back
-    rm -rf web/dist && mv web/dist.old web/dist && echo "restored the previous web UI"
+    # -T: were web/dist a link to a directory by now (web/ is the dawn user's), mv would move the bundle into it
+    rm -rf web/dist && mv -T web/dist.old web/dist && echo "restored the previous web UI"
   fi
+  restore_system_files
   if [ -x "$DAWN_DIR/.venv/bin/pip" ]; then
     sudo -u dawn env PIP_CACHE_DIR="$PIP_CACHE" "$DAWN_DIR/.venv/bin/pip" install -q -e "$DAWN_DIR/core" -e "$DAWN_DIR/dawn-timed" \
       || echo "WARNING: reinstalling the Python packages failed"
@@ -74,7 +192,7 @@ rollback() {
   systemctl restart dawn-timed dawn-dab || true
   systemctl restart dawn-core || true
   if wait_healthy ""; then echo "dawn-core is back on $BEFORE"; else echo "WARNING: dawn-core did not report healthy after the rollback"; fi
-  systemctl restart dawn-face || true
+  restart_face
   write_result rolled_back "$1"
   echo "=== ROLLED BACK to $BEFORE $(date -Is) ==="
   exit 1
@@ -103,13 +221,23 @@ fi
 
 echo "=== dawn-update $(date -Is) branch=$BRANCH ==="
 cd "$DAWN_DIR" || { echo "no $DAWN_DIR"; write_result failed "no $DAWN_DIR"; exit 1; }
-git config --system --add safe.directory "$DAWN_DIR" 2>/dev/null || true
+# An install.sh somebody is running by hand holds this lock. Found out now, nothing has been changed; found out by
+# this update's own install.sh, the code would already have moved and been rolled back under the other install.
+# (75 is flock's answer for "held"; anything else, a lock file that cannot be opened for one, is not that.)
+flock -n -E 75 "$INSTALL_LOCK" true 2>/dev/null
+if [ $? -eq 75 ]; then
+  echo "an install is running on this machine (deploy/install.sh, started by hand?): update again when it has finished"
+  write_result failed "an install is already running"
+  exit 1
+fi
+git config --system --get-all safe.directory 2>/dev/null | grep -qxF "$DAWN_DIR" || git config --system --add safe.directory "$DAWN_DIR" 2>/dev/null || true
 [ -d .git ] || { echo "$DAWN_DIR is not a git checkout; reinstall from a clone of $DAWN_REPO"; write_result failed "not a git checkout"; exit 1; }
 if ! git remote get-url origin >/dev/null 2>&1; then
   sudo -u dawn git remote add origin "$DAWN_REPO" && echo "added git remote origin -> $DAWN_REPO"
 fi
 sudo -u dawn git fetch --quiet origin "$BRANCH" || { echo "git fetch failed (network, or no access to $(git remote get-url origin))"; write_result failed "git fetch failed"; exit 1; }
 BEFORE="$(git rev-parse --short HEAD)"
+PORT_BEFORE="$(web_port)"  # asked of the version that is running: the same port is checked after the update and after a rollback
 if [ -z "$(git merge-base HEAD "origin/$BRANCH" 2>/dev/null)" ]; then
   echo "$DAWN_DIR has its own history, unrelated to origin/$BRANCH, so it cannot be fast-forwarded."
   echo "If it has no local work worth keeping, point it at $BRANCH once (as root), then update again:"
@@ -134,7 +262,15 @@ if [ "$BEFORE" = "$AFTER" ]; then
 fi
 
 # from here on, any failure rolls back
-"$DAWN_DIR/deploy/install.sh" --update --no-build --no-restart || rollback "install.sh failed"
+[ -n "$HEALTH_URL" ] || HEALTH_URL="http://127.0.0.1:$PORT_BEFORE/api/health"
+snapshot
+rm -f "$CREATED_LIST" "$INSTALL_FAILURE"  # each is this run's or nobody's
+if ! "$DAWN_DIR/deploy/install.sh" --update --no-build --no-restart; then
+  # install.sh leaves one line on what stopped it (the whole of it is above, and in /var/log/dawn-install.log)
+  WHY=""
+  if [ -f "$INSTALL_FAILURE" ] && [ ! -L "$INSTALL_FAILURE" ]; then WHY="$(head -c 300 "$INSTALL_FAILURE" | tr -d '\000-\037' )"; fi
+  rollback "install.sh failed${WHY:+: $WHY}"
+fi
 echo "restarting services"
 systemctl restart dawn-timed dawn-dab || true
 systemctl restart dawn-core || rollback "dawn-core would not restart"
@@ -142,6 +278,6 @@ echo "waiting up to ${HEALTH_WAIT_S} s for dawn-core $WANT to report healthy"
 wait_healthy "$WANT" || rollback "dawn-core did not report healthy with version $WANT within ${HEALTH_WAIT_S} s"
 echo "dawn-core $WANT is healthy"
 # the face last: the kiosk loads the new bundle from the dawn-core that serves it
-systemctl restart dawn-face || true
+restart_face
 write_result ok "updated to $WANT"
 echo "=== done $(date -Is) ==="

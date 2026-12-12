@@ -263,7 +263,10 @@ def checks(f: dict[str, Any]) -> list[Check]:
         add("presets", "Presets", "warn", "Not in the last scan: " + ", ".join(f["presets_unknown"]) + ".", "Rescan or remove them on the Radio page.")
     if f.get("builds"):
         b = f["builds"]
-        add("builds", "Built from", "info", "; ".join(f"{k} {v.get('ref', '?')} ({v.get('commit', '?')})" for k, v in sorted(b.items()) if isinstance(v, dict)) + ".")
+        # versions.json also records what AirPlay was built from (nqptp, shairport-sync); this page is the radio's
+        mine = {k: v for k, v in b.items() if k in ("rtlsdr", "welle") and isinstance(v, dict)}
+        if mine:
+            add("builds", "Built from", "info", "; ".join(f"{k} {v.get('ref', '?')} ({v.get('commit', '?')})" for k, v in sorted(mine.items())) + ".")
     if f["fallbacks_24h"] or f["restarts_24h"] or f.get("supervisor_restarts_24h") or f.get("drops_24h"):
         parts = []
         if f["fallbacks_24h"]:

@@ -1,13 +1,30 @@
 #!/usr/bin/env bash
 # Dawn kiosk: cage (Wayland) + Chromium fullscreen on the face URL. Runs as user dawn on tty1.
 set -u
-URL="${DAWN_FACE_URL:-http://127.0.0.1:8080/face}"
+DAWN_DIR="${DAWN_DIR:-/opt/dawn}"
+# The page to open and dawn-core's port, as dawn-core itself reads them from config.yaml (display.kiosk_url and
+# web.port; neither can be changed from the web page). They used to be fixed here and in the unit, so a Dawn moved
+# to another port had a kiosk waiting on 8080 for a face that was not there. DAWN_FACE_URL overrides the page.
+PORT=8080 URL=""
+if CFG="$(timeout 30 "$DAWN_DIR/.venv/bin/python" -I -m dawn_core.config.get display.kiosk_url web.port 2>/dev/null)"; then
+  URL="$(printf '%s\n' "$CFG" | sed -n 1p)"
+  P="$(printf '%s\n' "$CFG" | sed -n 2p)"
+  case "$P" in ''|*[!0-9]*) ;; *) PORT="$P";; esac
+fi
+URL="${DAWN_FACE_URL:-$URL}"
+# the page as shipped follows web.port; and only a web address is handed to the browser (never a word it would
+# read as one of its own options)
+case "$URL" in
+  http://127.0.0.1:8080/face|"") URL="http://127.0.0.1:$PORT/face";;
+  http://*|https://*) ;;
+  *) echo "display.kiosk_url is not an http(s) address; opening the face"; URL="http://127.0.0.1:$PORT/face";;
+esac
 MODEL="$(tr -d '\0' </proc/device-tree/model 2>/dev/null || true)"
 BROWSER="$(command -v chromium || command -v chromium-browser || true)"
 [ -n "$BROWSER" ] || { echo "no chromium found"; sleep 10; exit 1; }
 
 # wait for core (the face reconnects on its own afterwards)
-for _ in $(seq 1 60); do curl -sf "${URL%/face}/api/health" >/dev/null 2>&1 && break; sleep 1; done
+for _ in $(seq 1 60); do curl -sf "http://127.0.0.1:$PORT/api/health" >/dev/null 2>&1 && break; sleep 1; done
 
 FLAGS=(
   --kiosk --noerrdialogs --disable-infobars --no-first-run --disable-session-crashed-bubble

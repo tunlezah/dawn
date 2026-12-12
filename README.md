@@ -205,8 +205,25 @@ does is listed under [Controls](#controls).
    installs gpsd/chrony/PipeWire/BlueZ/cage/Chromium, creates the `dawn` user
    and enables the `dawn-core`, `dawn-dab`, `dawn-timed` and `dawn-face` units.
    It is idempotent; re-run it any time; a run without `--audio` keeps the output chosen by an
-   earlier install (`/etc/dawn/audio-output`). Options: `--display`, `--audio`, `--data-device`, `--data-image-mb`,
-   `--readonly`, `--update`, `--no-build`, `--rebuild`, `--no-web`, `--no-restart`.
+   earlier install (`/etc/dawn/audio-output`), and `--display` is remembered the same way. Options: `--display`
+   (a panel's name, `none` for a clock without one, `auto`), `--audio`, `--data-device`, `--format-data-device`,
+   `--data-image-mb`, `--readonly`, `--update`, `--no-build`, `--rebuild`, `--no-web`, `--no-restart`,
+   `--allow-login-user`; `install.sh --help` explains each.
+
+   The last lines of a run say how it ended: **installed**; **installed, with warnings** (each warning says what
+   does not work and how to put it right); or **FAILED**, with what failed, the usual causes and the command to run
+   again. Running it again is always safe and goes on from what is already done. Before it says *installed* it
+   waits for dawn-core to answer on its port with the alarm engine running, and checks the other services. The
+   whole run is in `/var/log/dawn-install.log`.
+
+   Dawn runs as its own account, `dawn`, which the installer creates. If the SD card was written with a login user
+   called `dawn` (Raspberry Pi Imager asks for a user name), use another name there: the first install refuses a
+   `dawn` account that somebody logs in with, because the web server would run with that account's sudo rights
+   (`--allow-login-user` installs anyway).
+
+   `--data-device /dev/…` puts `/var/lib/dawn` on a partition of its own: an empty one is formatted and the data
+   already there is moved onto it, one that holds ext4 is used as it is, and one that holds anything else is refused
+   unless `--format-data-device` says to erase it.
 
    With the SHIM (default, `--audio shim`) the `config.txt` block gets `dtparam=audio=off`,
    `dtoverlay=hifiberry-dac` and `gpio=25=op,dh`; the mono filter chain
@@ -229,8 +246,8 @@ does is listed under [Controls](#controls).
    - **Settings** for location (or let the GPS fill it), holiday state, time
      zone, name, PIN, backups and updates. *All options* shows every config value and edits
      all but the ones that belong to the install (programs, paths and addresses, the
-     buzzer's pin and the microphone's switch; greyed out). Those are changed in
-     `/etc/dawn/config.yaml` on the clock.
+     buzzer's pin and the microphone's switch, the display panel and its rotation; greyed out).
+     Those are changed in `/etc/dawn/config.yaml` on the clock.
    - **The buzzer and the microphone**, once: the installer switches neither on. In
      `/etc/dawn/config.yaml` on the clock (over SSH), under `alarm_defaults:`, set
      `buzzer:` `gpio_pin: 26` and, with a USB microphone near the speaker, `listen:`
@@ -256,7 +273,9 @@ the 0–100 scale itself.
   `install.sh --update --no-build --no-restart` (the web UI is built beside the one in use and swapped in only when complete),
   restarts dawn-timed and the decoder, then dawn-core, waits for it to report the new version healthy, and restarts
   the face last. If dawn-core does not come up healthy within two minutes, or any step fails, it rolls back to the
-  previous commit, web UI and Python packages and says so (*Settings*, *Diagnostics → System*, a toast on the face).
+  previous commit, web UI, Python packages and system files (units, sudoers, udev rules, the PipeWire and chrony
+  configuration, `config.txt`; the ones the update added are removed) and says so, with the installer's reason
+  (*Settings*, *Diagnostics → System*, a toast on the face). It does not start while an `install.sh` is running.
   It will not start during an alarm, a snooze or a nap, or within `system.update_quiet_minutes` (60) of the next
   alarm. Log in `/var/log/dawn-update.log`. The version shown there goes up with every merged PR.
 - From a laptop: `make deploy HOST=dawn.local` builds the web UI and rsyncs the repo. The files then differ from
@@ -629,7 +648,7 @@ set the tuner gain, poll the time sources, play a test tone):
 | Watchdog reboots | `journalctl -b -1 -u dawn-core` (the journal is kept across reboots: `journalctl -b -1` shows the night that ended in one); the heartbeat is `/run/dawn/heartbeat` |
 | "Not shut down: the … alarm at … would not ring" | an alarm or nap is due within a day: Settings asks to confirm; on a Pi 5 the RTC switches the clock on 10 minutes before it |
 | A script or tool gets 403 "needs the X-Dawn-Client header" | changes to the API need `-H 'X-Dawn-Client: 1'` (against cross-site requests); reads do not |
-| A setting is greyed out in *All options*, or the API answers 403 "… can only be changed in /etc/dawn/config.yaml on the clock" | programs, their arguments, unit names, directories and addresses are changed in `/etc/dawn/config.yaml` on the clock only (dawn-core picks the change up within seconds), not over the network: with them, anyone who could reach the API could run a program on the clock. The GPIO buzzer's pin and polarity and the microphone's switch and card (`alarm_defaults.buzzer.gpio_pin`, `gpio_active_high`, `alarm_defaults.listen.enabled`, `device`) are set there too: a pin that is driven and a microphone that listens are for whoever has the clock in their hands |
+| A setting is greyed out in *All options*, or the API answers 403 "… can only be changed in /etc/dawn/config.yaml on the clock" | programs, their arguments, unit names, directories and addresses are changed in `/etc/dawn/config.yaml` on the clock only (dawn-core picks the change up within seconds), not over the network: with them, anyone who could reach the API could run a program on the clock. The GPIO buzzer's pin and polarity and the microphone's switch and card (`alarm_defaults.buzzer.gpio_pin`, `gpio_active_high`, `alarm_defaults.listen.enabled`, `device`) are set there too: a pin that is driven and a microphone that listens are for whoever has the clock in their hands. So are `display.panel` and `display.rotation`, which the installer turns into the boot configuration (re-run it after changing them) |
 | From the setup hotspot: 403 "only Wi-Fi can be set up" | by design: join your Wi-Fi network there, then open the clock's page from that network for everything else |
 | Asked for the PIN again | a new PIN signs every session out; so did the update to 0.6.0, once. Behind a reverse proxy on the clock (`tailscale serve`, Caddy, nginx) the PIN is always asked: only the kiosk itself is let in without it |
 | A reverse proxy or tunnel on the clock lets people in without the PIN | the clock tells a proxy from its own screen by the headers a proxy adds (`X-Forwarded-For` and the like; `tailscale serve` and Caddy add them). One that adds nothing is taken for the screen: for nginx add `proxy_set_header X-Forwarded-For $remote_addr;`, and do not put a plain TCP forward (`socat`, `ssh -L`, `tailscale serve --tcp`) in front of a clock that relies on its PIN |
@@ -641,7 +660,12 @@ set the tuner gain, poll the time sources, play a test tone):
 | An alarm or nap seemed to ring at the wrong time | the event list under *Diagnostics → System* (and *Time sync*): a `clock_step` event says the system clock jumped (and by how much) just before; `nap_ring_failed` says a nap's ring had to be retried |
 | *Diagnostics → System → Background tasks* warns | a background task raised; each one is in the journal with its traceback (`journalctl -u dawn-core \| grep "background task"`) |
 | *Update now* says "Not now" | an alarm, snooze or nap is on, or the next alarm is within `system.update_quiet_minutes` (60): try after it |
-| An update was rolled back | `/var/log/dawn-update.log` ends with `ROLLED BACK` and the reason (install failed, or dawn-core did not report the new version healthy in 120 s); Dawn runs the previous version; `systemctl status dawn-update` |
+| An update was rolled back | `/var/log/dawn-update.log` ends with `ROLLED BACK` and the reason (install failed, with the installer's own reason, or dawn-core did not report the new version healthy in 120 s); Dawn runs the previous version with the previous system files; `systemctl status dawn-update`; `/var/log/dawn-install.log` has the installer's whole run |
+| The installer ends with `FAILED` | its last lines say what failed, the usual causes and the command to run again; put the cause right and run that command: it goes on from what is already done. The whole run is in `/var/log/dawn-install.log` |
+| The installer says "another Dawn install or update is running" | one is (`systemctl status dawn-update`, `pgrep -af install.sh`): wait for it to finish and run it again |
+| The installer refuses the account `dawn` | `dawn` is a login account with sudo rights on this card (made in Raspberry Pi Imager): the web server would run with them. Log in as another user and remove it, or write the card again with another user name; `--allow-login-user` installs as it is |
+| The installer refuses `--data-device` | it says why: the partition is mounted, is a whole disk with partitions, or holds a filesystem that is not ext4 (`--format-data-device` erases that one). Nothing on it was changed |
+| *Diagnostics → System → Logs* is empty | the `dawn` user reads the journal through one `sudo` rule from `/etc/sudoers.d/dawn`: re-run the installer; `sudo -u dawn sudo -n journalctl -u dawn-core -u dawn-dab -u dawn-timed -n 2000 --no-pager -o short-iso` must print the log |
 | A setting in `config.yaml` is ignored | *Diagnostics → System → Configuration*: a section that fails validation falls back to its defaults so dawn-core still starts; `dawn-core --check` prints the error |
 
 Logs: `journalctl -u dawn-core -u dawn-dab -u dawn-timed -u dawn-face -f`, also

@@ -22,5 +22,10 @@ Cmnd_Alias DAWN_POWER = /usr/bin/systemctl poweroff, /usr/bin/systemctl reboot
 Cmnd_Alias DAWN_UPDATE = /usr/bin/systemctl start --no-block dawn-update.service
 Cmnd_Alias DAWN_TOOLS = /usr/local/bin/dawn-airplay-name *, /usr/local/bin/dawn-set-hostname *, \
     /usr/local/bin/dawn-usb-reset ""
-dawn ALL=(root) NOPASSWD: DAWN_SERVICES, DAWN_TIME, DAWN_POWER, DAWN_UPDATE, DAWN_TOOLS
+# The Logs page: the last lines of Dawn's own three units, and nothing else of the journal. dawn is a system account,
+# so journald keeps its units' lines in the system journal, which it cannot read; putting it in the systemd-journal
+# group would have let the web server read every other program's log too. Exact argument list (dawn-core cuts the
+# lines down to the number asked for).
+Cmnd_Alias DAWN_LOGS = /usr/bin/journalctl -u dawn-core -u dawn-dab -u dawn-timed -n 2000 --no-pager -o short-iso
+dawn ALL=(root) NOPASSWD: DAWN_SERVICES, DAWN_TIME, DAWN_POWER, DAWN_UPDATE, DAWN_TOOLS, DAWN_LOGS
 Defaults:dawn !requiretty

@@ -12,6 +12,10 @@ the moment dawn-core starts: pointed at a pin something else uses (GPIO25 holds 
 silences every alarm while everything reads healthy. And the microphone: whether one is listened to at all is for
 whoever has the clock in their hands to say, not for any device on the network.
 
+And since 0.9.0 the display panel and its rotation: the installer reads them and writes the boot configuration
+(overlays, the kernel command line) and decides whether the kiosk runs, so a change over HTTP would be carried out
+as root at the next Software update.
+
   PATCH /api/config    a locked setting that would change is refused (LockedSetting -> 403). Sending one with the
                        value it already has is fine, so a client can send back a whole section it read.
   PUT /api/config,     the locked settings keep the values the clock has now; the rest of the document applies
@@ -45,6 +49,11 @@ LOCKED: tuple[str, ...] = (
     # a file it writes to (the backlight) and the page the kiosk opens
     "display.backlight.sysfs_path",
     "display.kiosk_url",
+    # the panel and its rotation: the installer turns them into the boot configuration (config.txt overlays,
+    # cmdline.txt), the touch calibration, and whether the kiosk runs at all (panel none). Changed over HTTP, the
+    # next Software update would act on them: a dark screen after a reboot, or no face and so no face backup alarm
+    "display.panel",
+    "display.rotation",
     # a program it runs, that program's arguments, and directories whose files it plays
     "audio.mpv_binary",
     "audio.mpv_extra_args",

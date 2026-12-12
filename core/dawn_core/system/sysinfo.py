@@ -36,6 +36,18 @@ def sd_notify(msg: str) -> None:
         pass
 
 
+def watchdog_armed() -> bool:
+    """systemd expects keepalives from this process (sd_watchdog_enabled(3): the unit has WatchdogSec, so it set
+    WATCHDOG_USEC, and WATCHDOG_PID, when it is set, names this process)."""
+    try:
+        if int(os.environ.get("WATCHDOG_USEC", "0")) <= 0:
+            return False
+        pid = os.environ.get("WATCHDOG_PID")
+        return pid is None or int(pid) == os.getpid()
+    except ValueError:
+        return False
+
+
 def alarms_alive(ctx: DawnContext) -> bool:
     """The alarm engine is ticking and every loop that gates the watchdog (the state pump, the display loop, the face
     and timer ticks) is alive. The face's own backup alarm trusts this (`alarms.engine_alive`, `/api/health`)."""
@@ -69,6 +81,7 @@ class SysInfoService(Service):
         self.hw = hwmod.HardwareInfo()
         self.booted = time.time()
         self._stall_logged = False
+        self._watchdog_off_logged = False
         self._vcgencmd_at = 0.0
         self._pinged_at: float | None = None
         self._ping_task: asyncio.Task[None] | None = None
@@ -246,7 +259,13 @@ class SysInfoService(Service):
         self._heartbeat_url(alive)
         given_up = lv.exhausted() if repairing else lv.gating_dead()
         feed = not given_up
-        if cfg.system.watchdog:
+        # Armed by systemd, the watchdog is fed whatever system.watchdog says: the installed unit has WatchdogSec=60,
+        # and with the setting off systemd used to kill dawn-core, and a ringing alarm with it, every minute.
+        armed = watchdog_armed()
+        if armed and not cfg.system.watchdog and not self._watchdog_off_logged:
+            self._watchdog_off_logged = True
+            log.warning("system.watchdog is off, but dawn-core.service has WatchdogSec: the keepalives are sent all the same (without them systemd restarts dawn-core every minute). To run without a watchdog, take WatchdogSec out of the unit.")
+        if cfg.system.watchdog or armed:
             if feed:
                 sd_notify("WATCHDOG=1")
                 self._stall_logged = False

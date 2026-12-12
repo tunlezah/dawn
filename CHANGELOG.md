@@ -5,6 +5,151 @@ All notable changes to Dawn are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-12
+
+After a review of the installer against what Dawn uses at run time: what it installs, what it leaves alone on a
+machine that already has it, what it sets, and what it says when a step does not work. `deploy/install.sh` is
+rewritten around three rules. A run ends in one of three ways and says which. Every failure and warning says what
+does not work and what to do, and running the installer again is always the way on. A second run over a finished
+install writes nothing and restarts no sound.
+
+### Added
+- **The end of a run says how it went**: `installed` (exit status 0), `installed, with N warning(s)` (0; each
+  warning says what does not work and how to put it right), or `FAILED` (1; what failed, in which step, the usual
+  causes, and the command to run again with the same options). A command that fails unexpectedly prints the
+  command, its line and exit status, and the step's hint. The whole run is in `/var/log/dawn-install.log`; the
+  reason for a failure is also one line in `/run/dawn-install.failure`, which `dawn-update` quotes when it rolls back.
+- **The installer checks that Dawn came up** (unless `--no-restart`, or where systemd is not running): it waits up
+  to two minutes for dawn-core to answer `/api/health` with the alarm engine alive and the version just installed,
+  on the port in `web.port`, and for dawn-timed, dawn-dab, dawn-face, chrony, NetworkManager, avahi, bluetooth,
+  nqptp and shairport-sync to be running. A unit that is not is a failure with its status and last log lines.
+- **One install at a time** (`/run/dawn-install/lock`, in a directory only root can open): a second `install.sh`
+  says another is running and stops;
+  `dawn-update` (*Update now*) says so before it changes anything.
+- **`--format-data-device`**. `--data-device` formats a partition only when it is empty. One that holds ext4 is
+  used as it is; one that holds another filesystem, a partition table, or is mounted is refused with the reason,
+  unless `--format-data-device` says to erase it (a mounted one and a whole disk with partitions are refused even
+  then). What is in `/var/lib/dawn` is copied onto a newly formatted partition before it is mounted, so alarms and
+  settings come with it; `--data-image-mb` does the same. The fstab line names the filesystem by UUID and has
+  `nofail`, so a clock whose data partition has gone still boots; an existing line for `/var/lib/dawn` is left as it
+  is and a second one is never added.
+- **`--allow-login-user`**. A first install refuses an account called `dawn` that somebody logs in with (uid 1000
+  or above, or in the `sudo` group: Raspberry Pi Imager makes one when asked to): the web server would run with
+  that account's rights. The flag installs anyway; later runs warn.
+- **`--display none` and `--display auto`**. The panel named with `--display` is remembered
+  (`/etc/dawn/display-panel`) the way `--audio` is; `display.panel` in `config.yaml`, when it is not `auto`, counts
+  before it. With `none` the kiosk (`dawn-face`) is installed but not enabled, and an update does not start it.
+- **A rolled-back update puts the system files back**. The installer records every file it installs outside
+  `/opt/dawn`, `/etc/dawn` and `/var/lib/dawn` (`/usr/local/share/dawn/managed-files`); `dawn-update` copies them
+  before an update (`/var/backups/dawn-update`, root only) and, on a rollback, restores them and removes the ones
+  the failed update added: units, sudoers, udev rules, PipeWire and chrony configuration, `config.txt` and
+  `cmdline.txt`. Before, a rollback went back to the old code with the new version's units and sudoers rules.
+- **nqptp is built by the installer** like the other three, and it and shairport-sync are recorded in
+  `versions.json`; both are skipped when already built unless `--rebuild`. `NQPTP_REF` and `SPS_REF` name a tag or
+  commit to build in place of the default branch.
+- `python -m dawn_core.config.get KEY...` prints settings as dawn-core reads them (defaults filled in, one per
+  line), from a fixed list of keys that holds no secret. The installer, `dawn-update` and `dawn-face` use it.
+- `deploy/install-lib.sh`: the installer's decisions as functions with no side effects (which packages apt knows,
+  what to do with a data device, the `config.txt` block, the chrony file, whether the web UI needs building), each
+  tested in `core/tests/test_installer.py`.
+
+### Changed
+- **Settings are read the way dawn-core reads them**, not with `grep` over `config.yaml`: the hostname, the AirPlay
+  name, the panel, the rotation, the hotspot switch and the port. A value the file writes in another valid way (a
+  comment after it, quotes, another section with a key of the same name) is read correctly; a file with a mistake
+  in it gives a warning that quotes dawn-core's own message and the defaults for the part named.
+- **The AirPlay name is `airplay.name`**, else `general.name`. Every install used to set it back to `general.name`.
+- **A run without `--audio` no longer touches `audio.pinned_sink`**, so an output chosen in the web UI stays; a
+  run with `--audio`, and the first one, sets it. A first install on a Pi without `--audio` says that the Audio Amp
+  SHIM is assumed and what that switches off.
+- **The web port follows `web.port`** everywhere it was fixed at 8080: the mDNS advertisement, the kiosk's page and
+  its wait for dawn-core (`dawn-face`), and the health checks of the installer and `dawn-update`. `dawn-face` passes
+  only `http` and `https` addresses to Chromium.
+- **Files are written only when their content changes**, each under a temporary name and moved into place. The
+  run ends with `system files: N written, M already as they should be`. `config.txt` and `cmdline.txt` are
+  rewritten only on a change, with the previous file kept beside them as `.dawn-bak`, and the run says a reboot
+  is needed and for what. PipeWire and WirePlumber are restarted only when one of their files changed, journald
+  only when its drop-in did: an update no longer stops what is playing.
+- **Packages**. `apt-get update` failing is not the end of a run when the packages are there. Each package apt does
+  not know is named with what will not work without it; only one Dawn cannot run without stops the install. Added:
+  `sudo`, `dnsmasq-base` (the setup hotspot), `wpasupplicant`, `polkitd`, `rfkill`, `python3-lgpio`, `liblgpio-dev`
+  and `python3-gpiozero` (the buzzer, the encoder, the button), and `nodejs` and `npm` unless `--no-web`.
+  `libgcrypt-dev`, a virtual package, is `libgcrypt20-dev`. apt waits up to five minutes for its lock.
+- **The Python environment** is made afresh when it belongs to another Python than the system's (after a release
+  upgrade) or its pip does not run. When the Pi extras do not install together, the base is installed and each
+  extra on its own, with a warning naming what does not work without the one that failed.
+- **The web UI** is rebuilt when its sources or dependencies are newer than the bundle, not only when the bundle
+  is missing. A build that fails is a failure of the run, not a line in the log; with `--update` it stops the run,
+  so `dawn-update` rolls back.
+- **chrony**: the file is checked with `chronyd -p` before it replaces the one in use; a GPS offset measured on
+  this clock and written into the old file is carried over; the leap-second line is the one this chrony knows;
+  `/etc/chrony/conf.d` and `sources.d` are read, so a local addition survives an update.
+- **The RTC overlay** is written when the RTC answers on the I²C bus, removed when the bus can be asked and it does
+  not, and left as it was when the bus cannot be asked (first boot before the reboot that switches I²C on).
+- `sudoers` is checked with `visudo` before it is installed, not after. `systemctl daemon-reload` and the check
+  that Dawn came up run only where systemd is running; a unit that cannot be enabled is a warning that names it.
+- **Bluetooth audio does not depend on the kiosk**: WirePlumber 0.5 starts its Bluetooth monitor only for a login
+  session that is the active one on a seat, and the only such session the `dawn` user has is the kiosk's on tty1.
+  The check is switched off (`monitor.bluez.seat-monitoring = disabled` in `51-dawn-bluetooth.conf`).
+- With `--no-build`, a program that is not there is named with what will not work, and *Diagnostics → DAB radio*
+  says so for the SDR library and welle-cli.
+- **The watchdog keepalive follows systemd, not only the setting**: dawn-core sends it whenever the unit has a
+  watchdog armed (`WATCHDOG_USEC`), also with `system.watchdog: false`, and logs once that the setting is off.
+  With the setting off and the unit's `WatchdogSec=60`, systemd used to restart dawn-core every minute.
+- *Diagnostics → System → Logs* reads the journal through one fixed `sudo` rule (`journalctl` for the three Dawn
+  units, 2000 lines): units of a system account log to the system journal, which the `dawn` user cannot read, so
+  the page was empty.
+- `dawn-update` asks for `safe.directory` once, not at every run.
+
+### Fixed
+- The lock wrapper, the log and the summary survive a service started from the installer: nothing the installer
+  starts keeps its lock or its log pipe open.
+- With `nofail` in fstab, `mount` succeeds without mounting when the device is missing: the installer checks that
+  `/var/lib/dawn` is a mount of its own and says so when it is not.
+- A test of the evening check failed when the tests ran between 21:30 and 23:30 Sydney time.
+- *Diagnostics → DAB radio → Built from* lists the SDR library and welle-cli only.
+
+### Security
+A review of this release looked at what the `dawn` user (the web server's account), a device on the network, or a
+value in `config.yaml` could make the root-run installer and updater do. What it found is fixed here:
+- **Root no longer opens a path in the `dawn` user's directories** (`/etc/dawn`, `/var/lib/dawn`, `/opt/dawn`):
+  a link the `dawn` user put at such a name would have been followed. `config.yaml` is made and edited as the `dawn`
+  user (one that is a link, or not a file, stops the install with what to do), and so are the remembered output and
+  panel and the SDR library note; the installer's new single-file `chown`s, which would have handed the target of
+  such a link to `dawn`, are gone. The web UI is judged stale and built entirely as the `dawn` user. Moving the data
+  onto `--data-device` copies it as the `dawn` user, and the data filesystem is mounted `nosuid,nodev`.
+- `dawn-update` writes `/var/lib/dawn/update-result.json` under a new name and renames it into place: it used to
+  open that name as root and write through a link there, with a version string from the checkout in it (this was so
+  before 0.9.0).
+- The install lock is in a directory only root can open: a lock file anyone can open is one anyone can hold, and
+  the `dawn` user could have kept every install and update from running.
+- **`display.panel` and `display.rotation` cannot be changed over HTTP** any more, like the other settings that
+  belong to the install (greyed out in *All options*; `/etc/dawn/config.yaml` on the clock as before): the
+  installer turns them into `config.txt`, `cmdline.txt` and whether the kiosk runs, so a device on the network could
+  have left the next update with a dark screen or no face.
+- Nothing read from `config.yaml` is part of a command or of a command somebody is told to run: values are checked
+  against what they may be (a panel name, a port, a rotation) or passed as one argument. The reader runs as the
+  `dawn` user with `python -I`, and is given 30 s (a file built to take for ever to read no longer stops an install).
+- The system files root installs are read from the tree the installer runs from, not from the `dawn` user's copy
+  of it, and `put` refuses any destination the `dawn` user can write to; a file that is as it should be still gets
+  its owner and mode back on every run.
+- The files a rollback restores are listed in a directory only root writes, and a path in the list is used only
+  if it is absolute, written the one plain way (no `..`, `.`, `//`, control characters) and not under a directory
+  the `dawn` user can write to; boot files are kept under their whole path. `RTLSDR_REF` and the other refs must be
+  plain names (one starting with `-` would reach git as an option).
+- The new `sudo` rule for the journal is one exact command with no argument the caller chooses, and dawn-core runs
+  it at most once in 5 s however often the Logs page is asked.
+
+Not changed, and the largest risk that remains: root runs `/opt/dawn/deploy/install.sh` (by hand and from *Update
+now*), and the `dawn` user owns `/opt/dawn`, as it always has. Code running as `dawn` can therefore change what root
+runs at the next update. Closing that means a checkout owned by root; it is a change of design for a later release.
+
+### Not tested on a clock
+Run in a container against the real `install.sh` with stand-ins for apt and systemd, real builds of the web UI and
+nqptp, a real dawn-core and real loop devices for the data-partition cases. Not run on a Pi: the RTC and I²C
+path, the effect of the WirePlumber seat setting, the restart of the dawn user's PipeWire, the journal through
+`sudo`, the restore of files on the FAT boot partition, and apt on Trixie and Bookworm themselves.
+
 ## [0.8.0] - 2026-12-12
 
 After a review of the alarm path for failures nothing noticed. Nothing new that acts during a ring can stop,

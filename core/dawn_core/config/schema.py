@@ -704,7 +704,7 @@ class SystemConfig(StrictModel):
         None, pattern=r"^https?://",
         description="Optional outside check-in (Healthchecks, Uptime Kuma push): GET every 5 minutes with ?status=ok|fail&msg=... so you are told when the clock is unhealthy or dead. Nothing is sent unless this is set.",
     )
-    watchdog: bool = Field(True, description="Send systemd watchdog keepalives.")
+    watchdog: bool = Field(True, description="Send systemd watchdog keepalives. Where systemd expects them (the installed dawn-core.service has WatchdogSec) they are sent even when this is off: without them systemd would restart dawn-core every minute.")
     supervisor: SupervisorConfig = SupervisorConfig()
     cpu_temp_path: str = "/sys/class/thermal/thermal_zone0/temp"
     vcgencmd_binary: str = Field("vcgencmd", description="Reads under-voltage / throttling flags on a Pi.")
