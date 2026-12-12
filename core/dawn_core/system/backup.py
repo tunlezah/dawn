@@ -18,12 +18,17 @@ log = logging.getLogger("dawn.backup")
 TABLES = {"alarms": AlarmRow, "presets": PresetRow, "dab_services": DabServiceRow, "dab_ensembles": DabEnsembleRow}
 
 
+# What stays this clock's own, neither written to a backup nor taken from one: its secrets, and what its microphone
+# heard of its speaker in its room (alarms/listener.py: on another clock that would be believed without a check).
+OWN_KV = ("auth.", "alarms.listen")
+
+
 def make_backup(ctx: DawnContext) -> dict[str, Any]:
     out: dict[str, Any] = {"dawn_backup": 1, "version": __version__, "created_at": ctx.store.iso(), "config": policy.redact(ctx.config.model_dump(mode="json")), "db": {}}
     with ctx.db.session() as s:
         for name, model in TABLES.items():
             out["db"][name] = [r.model_dump(mode="json") for r in s.exec(select(model)).all()]
-        out["db"]["kv"] = {r.key: r.value for r in s.exec(select(KV)).all() if not r.key.startswith("auth.")}
+        out["db"]["kv"] = {r.key: r.value for r in s.exec(select(KV)).all() if not r.key.startswith(OWN_KV)}
     return out
 
 
@@ -68,7 +73,7 @@ async def restore_backup(ctx: DawnContext, doc: dict[str, Any], *, kept: list[st
             counts[name] = len(rows)
         kv = doc.get("db", {}).get("kv")
         if isinstance(kv, dict):
-            kv = {k: v for k, v in kv.items() if not str(k).startswith("auth.")}  # secrets are this clock's own
+            kv = {k: v for k, v in kv.items() if not str(k).startswith(OWN_KV)}  # this clock's own (see OWN_KV)
             for k, v in kv.items():
                 row = s.get(KV, k)
                 if row is None:

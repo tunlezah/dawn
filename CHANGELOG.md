@@ -5,6 +5,141 @@ All notable changes to Dawn are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-12
+
+After a review of the alarm path for failures nothing noticed. Nothing new that acts during a ring can stop,
+quieten, shorten or delay one; all of it adds sound, with one exception that swaps a sound for a louder one (the
+microphone's last step, to the backup tone). The three new behaviours are off until switched on (see *To switch
+on*); what changes without a setting is listed under *Changed* and *Fixed*.
+
+### Added
+- **The microphone check** (`alarm_defaults.listen`, off by default; `alarms/listener.py`). A USB microphone near
+  the speaker hears whether a ringing alarm is in the room. While the software calls a rung audible, at the volume
+  the microphone was checked at or above, it has to hear something `margin_db` (6 dB) above the room's own noise
+  (measured in the minutes before the alarm, else at the check; a ring keeps the measure it began with). Heard in
+  fewer than two of the last `after_s` (20) seconds, and the GPIO buzzer joins in beside the alarm's own sound; a
+  ring still not heard for as long again (or at once, where no GPIO buzzer is set or it cannot beep) goes to the
+  backup tone and the face's beep, and stays there through its snoozes. A ring that was never heard has the buzzer
+  back at once after a snooze; one that was heard and then lost is listened to afresh.
+  *Diagnostics → Audio → Alarms → Microphone check* shows the microphone found and has *Check the microphone*: the
+  chime at `min_volume` (30) has to come out 12 dB above the room, and only a microphone that passed is listened
+  to, on the output it was checked on and with that ceiling on the volume or a higher one. One that is missing,
+  busy, unplugged, unchecked, another one than was checked, or muted at its capture changes nothing in a ring; one that sent a ring
+  to the backup tone and did not hear that either is not believed until checked again. A ring that starts during
+  the check ends it, and gets the volume and mute from before the check to put back when it stops. The check's
+  record is not in a backup and not taken from one. Only loudness is measured: a tenth of a second of sound becomes
+  one number and is dropped; no audio is recorded, kept or sent and no running level leaves dawn-core. The result
+  of the last check (when, card, output, volume, how far above the room the chime was heard) is kept, and shown
+  under *Diagnostics* and in the event log. The microphone is
+  open only while a ring sounds (closed within a second or two of the snooze or the stop), three seconds at a time while an alarm is prepared, and during the check. Read
+  with `arecord` straight from the card (`plughw:<n>,<n>`), not through PipeWire; `listen.device` takes a card id
+  or number only.
+- **The GPIO buzzer is looked after apart from the backup tone.** Its pin is taken when dawn-core starts, so a
+  pin that cannot be used shows under *Diagnostics → Audio → Alarms → GPIO buzzer* that day and not at the first
+  alarm that needs it; *Beep the GPIO buzzer* there sounds one round of beeps (refused while an alarm rings);
+  while the backup tone sounds, a pin that could not be taken is tried again every 5 s; a pin lost while beeping is
+  let go of and taken afresh.
+- **The GPIO buzzer joins a ring** while its own sound carries on: when the pinned output is missing or there is
+  no output at all (two looks at the outputs in a row and at least 12 s; one failed `pw-dump` is neither, and
+  while there is no output, or not the pinned one, they are looked at every 2 s for half a minute), when a
+  checked microphone does not hear the ring, and when nobody has snoozed or stopped it for
+  `alarm_defaults.buzzer.unanswered_after_minutes` (0 = never, the default). A snooze or the stop quietens it at
+  the press, before the audio has let go; the output and the minutes are looked at afresh after a snooze.
+  `ringing.piezo` in the state says why it joined; a `ring_piezo` event is logged. A pin or polarity changed while
+  it beeps is taken up when the beeping ends, and a pin the inputs are about to let go of (the encoder switched
+  off and the buzzer put on its pin in one change) is taken a second later.
+- A ring has a guard beside its ladder (`RingSession._guard`), once a second, for all of the above. A step of it
+  that fails is logged and tried again; the ladder, the snooze and the hour's limit do not depend on it.
+
+### Security
+From the security review of this release. The control UI and its API have no login unless `web.auth.pin` is set,
+so what follows is about any device on the same network.
+- **The GPIO buzzer's pin and polarity, and the microphone's switch and card, are set on the clock only**
+  (`alarm_defaults.buzzer.gpio_pin`, `gpio_active_high`, `alarm_defaults.listen.enabled`, `listen.device`): in
+  `/etc/dawn/config.yaml`, like the programs and paths locked in 0.6. *All options* shows them greyed out, the
+  API answers 403, and restoring a backup keeps this clock's values. With the pin driven from start-up, a request
+  from the network could otherwise have put the buzzer on GPIO25 (which keeps the Amp SHIM switched on) and
+  silenced every alarm while Diagnostics read "ready"; and could have switched a microphone on. **A clock whose
+  buzzer pin was set from the UI before keeps it**: only changes are refused.
+- The microphone check is harder to make inaudible and cannot be run in a loop: `listen.min_volume` is at least
+  20, a check is refused while `audio.max_volume` is below `min_volume` (it used to play as loud as that allowed),
+  and the next check is refused for 20 s. Diagnostics and the API are given the result of the check (the rise above
+  the room, the volume), not the two levels it was worked out from.
+- *Diagnostics → Audio → Alarms → GPIO buzzer* warns about a pin the reference build uses for something else
+  (2 and 3: I²C; 18 to 21: the I²S amp; 25: the amp's enable line).
+- `/proc/asound/cards` is read by its card lines only (the microphone's and the backup tone's readers both): the
+  line under each card is what a USB device says about itself and could be written to look like a card.
+- A record of the microphone check that the check did not write (a level that is no finite number, a volume out
+  of range) counts as no check instead of being worked with.
+
+Left as it is, and worth knowing: an output is chosen by its kind or name, so with physical access another USB
+sound card can take the alarm's place where none is pinned by node name, and the microphone, checked on the old
+output, then judges nothing. And every other setting is still open to the network without a PIN: the alarms
+themselves, the volume, `audio.output_ceiling_percent` (which decides how loud any volume is, the check's
+included), and the check, which anyone can run and whose failing result replaces a passing one. On a network
+that is not trusted, set `web.auth.pin`.
+
+### Changed
+- **`inputs.encoder.enabled` is `false` by default**: the reference build has no encoder, and a wire left on the
+  switch pin that touches ground reads as a push, which snoozes a ringing alarm. An existing
+  `/etc/dawn/config.yaml` has `enabled: true` written in it and is not rewritten by an update: with the encoder
+  taken out, switch it off there or under *Settings → All options*. With an encoder fitted, nothing changes.
+  A disabled encoder no longer holds its three pins against the rule that GPIO pins must be unique.
+- The GPIO buzzer's pin is driven (at its quiet level) from the start of dawn-core, not from the first backup
+  tone. With `gpio_active_high` the wrong way round for the module, it therefore sounds at once instead of after
+  its first use.
+- *Diagnostics → Audio → Alarms* has two more rows (GPIO buzzer, Microphone check); neither is a warning while
+  the part is simply not set up.
+- `alarm_defaults.buzzer.gpio_pin` and `gpio_active_high` can no longer be changed under *Settings → All options*
+  or over the API, only in `/etc/dawn/config.yaml` on the clock (see *Security*).
+
+### Fixed
+- **After PipeWire restarted by itself, the alarm's unmute and volume went to a node that no longer existed**, and
+  the EQ chain's output was not pointed at the amp again: the output was only compared by name, and only a restart
+  made by Dawn's own supervisor set it up again. The output is now told by its node id, its serial and PipeWire's
+  instance as well, and set up again (default, route, volume, mute, EQ values) at the next look, at most 10 s
+  later (a minute in cool mode); an EQ chain that is not up yet is tried again for two minutes, and its values are
+  set again also where the amp shows up a look after the restart was seen. A volume or mute command that `wpctl`
+  refuses at once starts a look at the outputs beside it (one at a time, the next no sooner than 5 s after the
+  last ended); the command itself returns at once, and when the look ends the volume and the mute as they are by
+  then are on the amp. So an alarm that rings right after the restart is at its volume within that look, and its
+  start never waits for it, whether `pw-dump` answers or not. A `wpctl` that does not answer in time starts no
+  look at all.
+- Heat protection restarting a PipeWire unit left the output as it was; it is set up again like after the
+  supervisor's own restarts.
+- A DAC replugged while the list of outputs kept its names kept the old node id for volume and mute.
+- **Regional holidays with newer releases of the `holidays` package**: the Royal Queensland Show moved from QLD's
+  own list to a "Brisbane" list, so `holidays.scope: include_regional` no longer skipped it. Both layouts are
+  read. (The package no longer lists the NT show days and the Tasmanian regional days at all; add those under
+  `holidays.extra_dates`.)
+
+### To switch on
+In `/etc/dawn/config.yaml` on the clock (over SSH; dawn-core takes the change within seconds), under
+`alarm_defaults:`. These two are wiring and cannot be set from the control UI or the API (see *Security*):
+- `buzzer:` `gpio_pin: 26` (the piezo's pin), then *Diagnostics → Audio → Alarms → Beep the GPIO buzzer*;
+- `listen:` `enabled: true`, then *Check the microphone* in the same place.
+
+In the file or under *Settings → All options*:
+- `alarm_defaults.buzzer.unanswered_after_minutes`, for instance `5`;
+- `inputs.encoder.enabled: false` where the encoder has been taken out.
+
+### Not verified on hardware
+Written and tested against fakes of GPIO, `arecord`, `wpctl` and `pw-dump`: the microphone's levels in a real room
+(the 6 dB and 20 s defaults), a real piezo on GPIO26, and a real PipeWire restarting. `pw-dump` is taken to list
+the core's `cookie`; without it the node id and serial still tell a restart.
+
+### Known limits
+- The microphone measures loudness only. Noise in the room that comes and goes by more than `margin_db` counts as
+  "heard" and can hide a silent speaker; a programme much quieter than the chime was at the check can count as
+  "not heard" and bring the buzzer in. `unanswered_after_minutes` depends on neither.
+- One `pw-dump` that fails still shows "no output" until the next look (as before 0.8.0); an alarm that starts in
+  that window starts on the backup tone.
+- dawn-core drives the buzzer and reads the microphone: with dawn-core down, the face's backup alarm rings through
+  the speaker alone. A dawn-core that restarts during a ring carries the ring on, but not what the guard had
+  found: the minutes nobody answered count again, and the microphone listens afresh.
+- After PipeWire restarted, an alarm can play into the next output for the seconds until the amp's node is back
+  (the outputs are then looked at every 2 s).
+
 ## [0.7.0] - 2026-12-11
 
 ### Added

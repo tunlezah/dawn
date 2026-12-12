@@ -47,7 +47,7 @@ export interface NextAlarm { id: number; label: string; at: string; in_seconds: 
 export interface RingingInfo {
   kind: 'alarm' | 'nap'; alarm_id: number | null; label: string; started_at: string; snoozed_until: string | null;
   snooze_count: number; source: string; fallback: boolean; tier: RingTier; fallback_reason: string | null;
-  audible: boolean | null; face_beep: boolean; volume_target: number; ends_at: string | null;
+  audible: boolean | null; face_beep: boolean; piezo?: string | null; volume_target: number; ends_at: string | null;
 }
 export interface AlarmPrep {
   alarm_id: number; label: string; at: string; source: string; ready: boolean; pending: boolean; problems: string[]; start_tier: RingTier;

@@ -125,6 +125,31 @@ async def test_tone(ctx: DawnContext, host: Host, _v: Any) -> Result:
     return True, f"Playing the {ctx.config.audio.default_chime.replace('_', ' ')} chime for 4 s at volume {audio.volume}."
 
 
+def _alarm_busy(ctx: DawnContext) -> str | None:
+    """Why the buzzer or the microphone may not be tried right now."""
+    if ctx.store.state.alarms.ringing is not None:
+        return "An alarm is ringing."
+    return None
+
+
+async def test_buzzer(ctx: DawnContext, host: Host, _v: Any) -> Result:
+    from ..alarms.service import AlarmService
+
+    busy = _alarm_busy(ctx)
+    if busy:
+        return False, busy
+    return await ctx.svc(AlarmService).buzzer.piezo_test()
+
+
+async def test_microphone(ctx: DawnContext, host: Host, _v: Any) -> Result:
+    from ..alarms.service import AlarmService
+
+    busy = _alarm_busy(ctx)
+    if busy:
+        return False, busy
+    return await ctx.svc(AlarmService).listener.check()
+
+
 ACTIONS: dict[str, tuple[str, Fn]] = {
     "dab.restart": ("Restart the DAB decoder", dab_restart),
     "dab.scan": ("Scan for stations", dab_scan),
@@ -136,6 +161,8 @@ ACTIONS: dict[str, tuple[str, Fn]] = {
     "time.burst": ("Poll all time sources now", chrony_burst),
     "time.restart_timed": ("Restart dawn-timed", timed_restart),
     "audio.test_tone": ("Play a test tone", test_tone),
+    "audio.test_buzzer": ("Beep the GPIO buzzer", test_buzzer),
+    "audio.test_microphone": ("Check the microphone", test_microphone),
     "airplay.restart": ("Restart AirPlay (shairport-sync)", airplay_restart),
     "display.restart_face": ("Restart the face kiosk", face_restart),
 }

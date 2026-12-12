@@ -10,6 +10,19 @@ The sound starts in the background, so the ring shows at once and the alarm engi
 station to tune. Snooze and stop can therefore arrive while a rung is still starting: every start carries an
 epoch, and a start that was overtaken stands down instead of carrying on, so nothing rings on through a snooze
 or after a stop.
+
+Beside the ladder runs the ring's guard (`_guard`), once a second, for what the ladder cannot know because it only
+asks the software. Nothing in it can stop, quieten, shorten or delay a ring:
+  - the GPIO buzzer joins in while the ring's own sound carries on, when the pinned output is missing (the sound
+    is going to whatever else there is) or there is no output at all, for two looks at the outputs in a row, and
+    when nobody has answered for `alarm_defaults.buzzer.unanswered_after_minutes`;
+  - on the backup tone, a GPIO buzzer whose pin could not be taken is tried again every few seconds;
+  - with a checked microphone (alarms/listener.py), a rung the software calls audible that the microphone does not
+    hear for `alarm_defaults.listen.after_s` has the GPIO buzzer join in; still unheard for as long again (or with
+    no GPIO buzzer fitted), it gives way to the backup tone. That last step is the only one that swaps a sound for
+    another (a louder one); it is not taken back for the rest of the ring.
+A step of the guard that fails is logged and tried again; the ladder, the snooze and the hour's limit do not depend
+on it.
 """
 
 from __future__ import annotations
@@ -17,6 +30,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from collections import deque
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from dataclasses import asdict, dataclass, fields
@@ -39,7 +53,16 @@ DAB_RESTART_AFTER_S = 3.0
 DAB_NOSYNC_RESTART_S = 20.0  # a decoder that answers but has had no sync this long, on a channel scanned good, is restarted
 BUZZER_RETRY_S = 5.0
 SAVE_EVERY_S = 30.0  # a ringing session is saved this often, so a restart knows it was still going
+PIEZO_RETRY_S = 5.0  # a GPIO buzzer that should be beeping and is not is started again this often
+OUTPUT_MISSING_S = 12.0  # the outputs are looked at every 10 s: two looks have to agree before the buzzer joins for it
 MAX_RING_MINUTES = 60  # no ring goes on longer than this from its first sound, snoozes included
+
+
+def heard_enough(after_s: int) -> int:
+    """In how many of the last `after_s` seconds the microphone has to have heard a ring for it to count as heard:
+    two of twenty. One loud second (a door, a cough, a car) is not the alarm; more than that would also catch a
+    programme that pauses for ten seconds after a quiet stretch, which is no fault."""
+    return max(2, after_s // 10)
 
 
 def ring_limit_s(max_ring_minutes: int) -> float:
@@ -80,15 +103,22 @@ class RingSession:
         *,
         buzzer: Any = None,
         persist: Callable[[dict[str, Any] | None, str], None] | None = None,
+        listener: Any = None,
     ):
         self.ctx = ctx
         self.req = req
         self.on_done = on_done
         self.buzzer = buzzer
+        self.listener = listener  # alarms/listener.py, or None: nothing listens to the room
         self.audio: AudioService = ctx.svc(AudioService)
         self.started_at = ctx.store.now()
         self.prev_volume = self.audio.volume
         self.prev_muted = self.audio.muted
+        if listener is not None:
+            with suppress(Exception):
+                held = listener.hand_over()  # the microphone check had the volume changed: what it was before that
+                if held:
+                    self.prev_volume, self.prev_muted = int(held[0]), bool(held[1])
         self.tier = req.start_tier if req.start_tier in TIERS else "source"
         self.fallback_reason = req.start_reason
         self.audible: bool | None = None
@@ -112,6 +142,23 @@ class RingSession:
         self._stopped = asyncio.Event()
         self._dab_task: asyncio.Task[None] | None = None
         self._trouble_logged: str | None = None
+        # the guard (see the module docstring)
+        self._guard_task: asyncio.Task[None] | None = None
+        self.piezo_reason: str | None = None  # why the GPIO buzzer joined in beside the ring's own sound
+        self._piezo_retry_at = 0.0
+        self._sounding_since: float | None = None  # monotonic: since when it has sounded without a snooze
+        self._output_missing_since: float | None = None
+        self._floor: float | None = None  # the room's own noise this ring is compared with: as it was when it began
+        self._mic_verdict: str | None = None  # the microphone never heard this ring: the GPIO buzzer rejoins after a snooze
+        self._window: deque[bool] = deque()  # heard or not, for each of the last `after_s` seconds that were judged
+        self._heard_own = False  # the microphone heard the ring's own sound since it last began to sound
+        self._piezo_heard = False  # ...and the GPIO buzzer (for the log, once)
+        self._listening = False  # the microphone is open for this ring
+        self._listen_epoch = -1
+        self._unheard_since: float | None = None  # monotonic: since when the software has called it audible and the microphone has not heard it
+        self._mic_heard = False  # the microphone has heard this ring
+        self._by_mic = False  # the microphone sent this ring to the backup tone...
+        self._tone_heard = False  # ...and has heard that
 
     @property
     def fallback(self) -> bool:
@@ -145,6 +192,7 @@ class RingSession:
         self._end_deadline = time.monotonic() + max(0.0, ring_limit_s(self.req.max_ring_minutes) - used)
         self.ctx.db.log_event("ring_start", ring_kind=self.req.kind, label=self.req.label, source=self.req.source, alarm_id=self.req.alarm_id, tier=self.tier)
         self._max_task = asyncio.create_task(self._max_ring(), name="ring-max")
+        self._guard_task = asyncio.create_task(self._guard(), name="ring-guard")
         if self.tier != "source":
             log.warning("%s starts on the %s: %s", self.req.label, TIER_NAMES[self.tier], self.fallback_reason)
             self.ctx.db.log_event("ring_fallback", ring_kind=self.req.kind, label=self.req.label, reason=self.fallback_reason, source=self.req.source, tier=self.tier)
@@ -403,6 +451,199 @@ class RingSession:
             return self.started_at + timedelta(seconds=ring_limit_s(self.req.max_ring_minutes))
         return self.ctx.store.now() + timedelta(seconds=max(0.0, self._end_deadline - time.monotonic()))
 
+    # ---- the guard: what can only add sound ------------------------------
+    async def _guard(self) -> None:
+        """Once a second for as long as the ring lasts. Nothing here may end it: a step that fails is logged once
+        and tried again the next second."""
+        while not self._stopping:
+            await asyncio.sleep(1.0)
+            if self._stopping:
+                return
+            try:
+                await self._guard_step(time.monotonic())
+            except Exception as e:  # noqa: BLE001
+                self._trouble("the ring's guard", e)
+
+    async def _guard_step(self, now: float) -> None:
+        if self.snoozed:
+            # quiet until the snooze ends; what made the buzzer join is looked at afresh then
+            self._sounding_since = self._output_missing_since = None
+            if self.piezo_reason is not None:
+                self.piezo_reason = None
+                self._publish()
+            await self._stop_listening()
+            return
+        if self._sounding_since is None:
+            self._sounding_since = now
+            if self._mic_verdict is not None and self.piezo_reason is None and self.tier != "buzzer" and self._piezo_fitted():
+                # ringing on after a snooze: a speaker the microphone could not hear is not waited on a second time
+                self._piezo_join(self._mic_verdict)
+        self._piezo_step(now)
+        await self._listen_step(now)
+
+    def _piezo_step(self, now: float) -> None:
+        b = self.buzzer
+        if b is None or getattr(b, "piezo_pin", None) is None or b.piezo_pin() is None:
+            return  # no GPIO buzzer fitted
+        if self.piezo_reason is None:
+            why = self._piezo_due(now)
+            if why is not None:
+                self._piezo_join(why)
+        # on the backup tone it belongs to the rung; otherwise only once it has joined
+        if (self.piezo_reason is not None or self.tier == "buzzer") and not b.gpio.beeping and now >= self._piezo_retry_at:
+            self._piezo_retry_at = now + PIEZO_RETRY_S
+            if self.tier == "buzzer" and not b.active:
+                return  # the tone itself is not started yet (or stopped): its start brings the buzzer with it
+            b.piezo_on()
+
+    def _piezo_fitted(self) -> bool:
+        b = self.buzzer
+        return b is not None and getattr(b, "piezo_pin", None) is not None and b.piezo_pin() is not None
+
+    def _piezo_join(self, why: str) -> None:
+        """The GPIO buzzer beeps beside the ring's own sound from the next step on (and is tried again every few
+        seconds if its pin cannot be taken), until a snooze or the stop."""
+        self.piezo_reason = why
+        log.warning("%s: %s; the GPIO buzzer joins in", self.req.label, why)
+        self.ctx.db.log_event("ring_piezo", ring_kind=self.req.kind, label=self.req.label, reason=why, tier=self.tier)
+        self._piezo_retry_at = 0.0
+        self._publish()
+
+    def _piezo_due(self, now: float) -> str | None:
+        """Why the GPIO buzzer should join in now, or None."""
+        if self.tier != "buzzer":
+            # two looks in a row that found no output (or not the pinned one), and 12 s: one failed pw-dump is neither
+            # (the audio service looks every 2 s while it is missing, so the second look is never far)
+            looks = self.audio.missing_looks
+            no_output = not self.audio.has_output()
+            if looks >= 1 and (no_output or self.audio.pinned_missing()):
+                since = self._output_missing_since = self._output_missing_since or now
+                if looks >= 2 and now - since >= OUTPUT_MISSING_S:
+                    return "no audio output" if no_output else f"the pinned output ({self.ctx.config.audio.pinned_sink}) is missing"
+            else:
+                self._output_missing_since = None
+        minutes = self.ctx.config.alarm_defaults.buzzer.unanswered_after_minutes
+        if minutes > 0 and self._sounding_since is not None and now - self._sounding_since >= minutes * 60:
+            return f"nobody answered for {minutes} min"
+        return None
+
+    async def _listen_step(self, now: float) -> None:
+        li = self.listener
+        if li is None or li.busy or not li.trusted() or self.req.volume < li.judge_volume():
+            # nothing to judge by (no checked microphone), or this ring never gets as loud as the check was
+            await self._stop_listening()
+            return
+        self._listening = True
+        if not await li.open("ring"):
+            self._forget_heard()
+            return
+        if self.epoch != self._listen_epoch:  # another rung, or the same one started again: count afresh
+            self._listen_epoch, self._heard_own = self.epoch, False
+            self._forget_heard()
+            li.take()
+            return
+        level = li.take()
+        if self._floor is None:
+            self._floor = li.floor_db()  # kept for the whole ring: a measurement going stale during it changes nothing
+        floor = self._floor
+        if level is None or floor is None or li.silent(level):
+            self._forget_heard()  # nothing arrived this second, or the microphone is muted: no judging by that
+            return
+        cfg = self.ctx.config.alarm_defaults.listen
+        heard = level >= floor + cfg.margin_db
+        b = self.buzzer
+        if self.tier == "buzzer":
+            if b is None or not (b.sounding or b.gpio.beeping):
+                self._unheard_since = None
+                return
+            if heard:
+                self._tone_heard, self._unheard_since = True, None
+                return
+            if self._unheard_since is None:
+                self._unheard_since = now
+            if self._by_mic and not self._tone_heard and now - self._unheard_since >= cfg.after_s:
+                # it sent the ring here and does not hear this either: the microphone is what is wrong (moved, fallen
+                # behind the bed), or nothing at all can sound; either way it is no judge until checked again
+                self._by_mic = False
+                li.drop_trust("it sent an alarm to the backup tone and did not hear that either")
+            return
+        # the alarm's source or the chime: only while the software calls it audible, at a volume the check covered
+        if self.audible is not True or self.audio.muted or self.audio.volume < li.judge_volume():
+            self._forget_heard()
+            return
+        if heard:
+            if b is not None and b.gpio.beeping:
+                if not self._piezo_heard:
+                    self._piezo_heard = True
+                    log.info("%s: the microphone hears the GPIO buzzer", self.req.label)
+            else:
+                self._heard_own = True
+                if not self._mic_heard:
+                    self._mic_heard = True
+                    log.info("%s: the microphone hears it", self.req.label)
+        # Heard in too few of the last `after_s` seconds (one of twenty), not "in none of them": a door, a cough or
+        # one car in the street must not count as the alarm. A chime, speech and the buzzer's beeps are heard in most.
+        after = int(cfg.after_s)
+        self._window.append(heard)
+        while len(self._window) > after:
+            self._window.popleft()
+        if len(self._window) >= after:
+            n = sum(self._window)
+            if n < heard_enough(after):
+                self._unheard(f"the microphone heard {'nothing' if n == 0 else 'almost nothing'} for {after} s", now)
+
+    def _forget_heard(self) -> None:
+        self._unheard_since = None
+        self._window.clear()
+
+    def _unheard(self, reason: str, now: float) -> None:
+        """The microphone's verdict on a ring the software calls audible. First the GPIO buzzer, beside the sound
+        there is: if it is the microphone that is wrong, nothing was taken away. A ring it still does not hear after
+        that (or one whose GPIO buzzer is not there to beep) goes to the backup tone."""
+        if self._stopping or self.snoozed:
+            return
+        self._forget_heard()  # listen afresh: with the buzzer, that is what should be heard now
+        b = self.buzzer
+        if self._piezo_fitted() and self.piezo_reason is None:
+            if not self._heard_own:
+                # not heard once since it began to sound: after a snooze the buzzer is back without another wait.
+                # (Heard and then lost may be a soft passage: that is judged afresh after a snooze.)
+                self._mic_verdict = reason
+            self._piezo_join(reason)
+            self._piezo_step(now)  # beeping now, not a second from now
+            if b.gpio.beeping:
+                return
+            # its pin cannot be taken: nothing to wait another `after_s` for
+        self._to_backup(reason)
+
+    def _to_backup(self, reason: str) -> None:
+        """To the backup tone (and with it the GPIO buzzer and the face's beep), not to the chime: that would come
+        out of the same speaker the microphone cannot hear. This is the one thing the microphone can take away: the
+        alarm's own sound, which it has not heard for at least `after_s`, for the tone's own players."""
+        if self._stopping or self.snoozed or self.tier == "buzzer":
+            return
+        log.warning("%s: %s on the %s; switching to the %s", self.req.label, reason, TIER_NAMES[self.tier], TIER_NAMES["buzzer"])
+        self.ctx.db.log_event("ring_fallback", ring_kind=self.req.kind, label=self.req.label, reason=reason, source=self.req.source,
+                              tier="buzzer", from_tier=self.tier, by="microphone")
+        self.fallback_reason = reason
+        self._by_mic, self._tone_heard = True, False
+        self._go("buzzer")
+
+    def _quiet_piezo(self) -> None:
+        """The GPIO buzzer off at once (a snooze, the stop): the rest of the buzzer follows when the audio has let go."""
+        b = self.buzzer
+        if b is None:
+            return
+        with suppress(Exception):
+            b.piezo_off()
+
+    async def _stop_listening(self) -> None:
+        if self._listening and self.listener is not None:
+            self._listening = False
+            self._forget_heard()
+            with suppress(Exception):
+                await self.listener.close("ring")
+
     # ---- snooze ----------------------------------------------------------
     async def snooze(self) -> bool:
         if not self.active or self.snoozed_until is not None:
@@ -415,6 +656,7 @@ class RingSession:
         self.audible = None
         self._snooze_task = asyncio.create_task(self._wake_from_snooze(self.req.snooze_minutes * 60), name="ring-snooze")
         self._publish()  # the face reacts now, even if the audio takes a moment to let go
+        self._quiet_piezo()
         self._persist()
         self.ctx.db.log_event("ring_snooze", ring_kind=self.req.kind, label=self.req.label, count=self.snooze_count, until=self.snoozed_until.isoformat())
         try:
@@ -465,12 +707,13 @@ class RingSession:
             self.active = False
             self.epoch += 1
             self._cancel_watch()
-            for t in (self._snooze_task, self._max_task):
+            for t in (self._snooze_task, self._max_task, self._guard_task):
                 if t and not t.done() and t is not asyncio.current_task():
                     t.cancel()
             # the face first: tearing the audio down can wait for a DAB tune that is still under way
             self.ctx.store.state.alarms.ringing = None
             self.ctx.store.touch()
+            self._quiet_piezo()
             if forget and self._persist_cb and self.req.kind != "test":
                 self._persist_cb(None, self.started_at.isoformat())
             try:
@@ -480,6 +723,10 @@ class RingSession:
             if self.buzzer is not None:
                 with suppress(Exception):
                     await self.buzzer.stop()
+            if self.listener is not None:
+                self._listening = False
+                with suppress(Exception):
+                    await self.listener.close("ring")
             try:
                 await self.audio.set_volume(self.prev_volume, overlay=False)
                 if self.prev_muted:
@@ -545,6 +792,7 @@ class RingSession:
             fallback_reason=self.fallback_reason if self.fallback else None,
             audible=self.audible,
             face_beep=self.tier == "buzzer" and self.snoozed_until is None,
+            piezo=self.piezo_reason if self.snoozed_until is None else None,
             volume_target=self.req.volume,
             ends_at=ends.isoformat(timespec="seconds"),
         )

@@ -205,9 +205,9 @@ http://localhost:8099/.
 
 ## On-device checks: reference hardware
 
-For the final build (Pi 4, Waveshare 43H DSI, Audio Amp SHIM + PC68-4, VEML6030, Adafruit
-377 encoder, no big button, one 5 V 3 A supply), after `sudo ./deploy/install.sh --audio
-hifiberry` and a reboot. The sim covers the logic (`core/tests/test_hardware_profile.py`);
+For the final build (Pi 4, Waveshare 43H DSI, Audio Amp SHIM + PC68-4, VEML6030, a piezo
+buzzer on GPIO26, a USB microphone, no encoder, no big button, one 5 V 3 A supply), after
+`sudo ./deploy/install.sh --audio hifiberry` and a reboot. The sim covers the logic (`core/tests/test_hardware_profile.py`);
 these need the hardware.
 
 - [ ] **DAB, AirPlay, Bluetooth and the chime fallback all play through the SHIM.**
@@ -227,7 +227,37 @@ these need the hardware.
   - every control in *Alarms* (list rows, switches, the time arrows, day buttons, keyboard keys) is hit first time
     with a finger at arm's length; text is readable from the pillow at night (night palette) and by day; with the
     knob, one detent moves the highlight by one control and a press acts on the highlighted one.
-- [ ] **Encoder: exactly one step per detent in each direction; a press registers on GPIO22.**
+- [ ] **The GPIO buzzer is ready, beeps on demand and with the backup tone.**
+  - `alarm_defaults.buzzer.gpio_pin: 26` in `/etc/dawn/config.yaml` (it is greyed out under *All options*);
+    within seconds *Diagnostics → Audio → Alarms → GPIO buzzer* reads "Ready on GPIO26";
+    *Beep the GPIO buzzer* gives four beeps. With the SHIM's speaker lead off, a test ring on a chime climbs
+    nowhere (the software sees it playing): see the next two checks.
+- [ ] **The microphone hears the speaker, and a ring it cannot hear gets the buzzer.**
+  - `alarm_defaults.listen.enabled: true` in `/etc/dawn/config.yaml`; *Check the microphone* is heard in the room
+    and passes with the figure it gives (note it); pressed again at once it is refused for 20 s. Ring
+    a test alarm at volume 60: it stays on its source (journal: "the microphone hears it"), no beeps. Pull the
+    speaker lead and ring again: within about 25 s of reaching volume 30 the piezo beeps (journal: "the microphone
+    heard nothing for 20 s; the GPIO buzzer joins in") and the ring stays on its source; snooze, and the piezo is
+    back as soon as it rings again (it was never heard). With the piezo's lead off as well, 20 s after that the face shows the backup
+    tone. Unplug the microphone and ring once more: the ring plays as without one. Mute its capture in alsamixer
+    and ring: no beeps, and *Diagnostics* says the microphone gives no signal.
+- [ ] **The buzzer's pin and the microphone are not for the network to set.**
+  - from another machine on the LAN, with no PIN set:
+    `curl -X PATCH -H 'X-Dawn-Client: 1' -H 'Content-Type: application/json' -d '{"alarm_defaults":{"buzzer":{"gpio_pin":25}}}' http://dawn.local:8080/api/config`
+    answers 403 and names `/etc/dawn/config.yaml`; the same with `{"alarm_defaults":{"listen":{"enabled":false}}}`.
+    The speaker still plays, and `GET /api/diag` holds no `quiet_db`.
+- [ ] **A ring nobody answers ends up on the buzzer.**
+  - `alarm_defaults.buzzer.unanswered_after_minutes: 1`; a test ring left alone has the piezo join after a minute
+    while the chime plays on; a snooze quietens both. Set it back to what is wanted.
+- [ ] **PipeWire restarting by itself does not lose the alarm's volume or the EQ route.**
+  - `sudo -u dawn XDG_RUNTIME_DIR=/run/user/$(id -u dawn) systemctl --user restart pipewire`; within 10 s the
+    journal has "came back as a new node"; a test ring right after is at its volume, through the amp. Then the
+    same restart with a test ring started in the same second: it sounds without delay, at its volume within a
+    few seconds.
+- [ ] **No encoder: its pins are left alone.**
+  - `inputs.encoder.enabled: false` (an install older than 0.8.0 has it on); *Diagnostics → Audio & devices* shows
+    the knob as disabled, and `gpioinfo` lists GPIO17, 27 and 22 as unused.
+- [ ] **Encoder, if one is fitted: exactly one step per detent in each direction; a press registers on GPIO22.**
   - turn one detent at a time and watch the volume overlay change by `volume_step` (2); a
     full turn is 24 steps. Wrong direction: set `inputs.encoder.invert`. Push = next preset.
 - [ ] **Backlight covers the full 0–255 range, and auto-dimming follows the VEML6030.**
@@ -278,6 +308,10 @@ these need the hardware.
 | Config schema, hot reload, API | `test_config.py`, `test_api_smoke.py` |
 | Scheduling: DST gap/overlap, leap day, skip-next, holidays, leave, grace | `test_scheduler.py`, `test_holidays.py`, `test_alarm_engine.py` |
 | Alarm robustness: the ladder to the backup tone, own players, snooze/stop during a start, storage failures, bad rows, restarts, preparation, tuner holds, inputs and backlight while ringing | `test_alarm_robustness.py`, `test_alarm_support.py`, `test_buzzer.py`, `web/e2e/backup.unit.spec.ts` |
+| The ring's guard: the GPIO buzzer joining (output missing, nobody answering), its retry, the microphone's verdict and every way it is no judge; the GPIO buzzer's pin, test and recovery | `test_ring_guard.py`, `test_buzzer.py` |
+| The microphone check: loudness, the card, the capture process, the check (heard, not in a loop), the room's noise, what is kept and what is shown, a record it did not write; the Diagnostics rows and actions | `test_listener.py` |
+| The buzzer's pin and the microphone's switch are set on the clock only (PATCH, PUT, restore); card listings a USB device cannot write into | `test_security_fixes.py`, `test_listener.py`, `test_buzzer.py` |
+| The output after a PipeWire restart: new ids, the same ids, a late EQ chain, refused and hung commands, heat protection | `test_audio_reselect.py` |
 | Self-repair: units, the kiosk, welle-cli, PipeWire, dawn-timed, services inside core, the backoff; the database and config fallbacks at boot | `test_supervisor.py`, `test_db_engine.py`, `test_config.py` |
 | Arbiter priority, duck/pause/resume | `test_arbiter.py` |
 | Input semantics (button/encoder/touch, hold countdown; nothing powers off while ringing) | `test_input_controller.py`, `test_alarm_robustness.py` |

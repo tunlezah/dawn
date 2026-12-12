@@ -112,7 +112,10 @@ class HolidayConfig(StrictModel):
 # Hardware: GPIO inputs
 # --------------------------------------------------------------------------- #
 class EncoderConfig(StrictModel):
-    enabled: bool = True
+    enabled: bool = Field(
+        False,
+        description="Not fitted on the reference build (touch only); enable only with a rotary encoder wired to the pins below. With no encoder, leave it off: a loose wire on the switch pin reads as a push, and a push snoozes a ringing alarm.",
+    )
     clk_pin: int = Field(17, ge=0, le=27, description="Encoder A (CLK) BCM pin; the encoder's middle pin goes to GND.")
     dt_pin: int = Field(27, ge=0, le=27, description="Encoder B (DT) BCM pin.")
     sw_pin: int = Field(22, ge=0, le=27, description="Encoder push-switch BCM pin (other side to GND).")
@@ -459,9 +462,47 @@ class BuzzerConfig(StrictModel):
 
     gpio_pin: int | None = Field(
         None, ge=0, le=27,
-        description="BCM pin of an optional active piezo buzzer (e.g. 26 = header pin 37, its − to pin 39 GND); null = none fitted. It only sounds with the backup tone.",
+        description="BCM pin of an active piezo buzzer (e.g. 26 = header pin 37, its − to pin 39 GND); null = none fitted. "
+        "It sounds with the backup tone, and joins a ring whose pinned output is missing or that the microphone cannot hear. "
+        "The pin is taken and driven when dawn-core starts, so not a pin something else uses (2 and 3 are I2C, 18 to 21 an I2S amp, "
+        "25 keeps that amp switched on). Diagnostics → Audio shows it and can beep it. Changed only in this file on the clock, not from the control UI.",
     )
-    gpio_active_high: bool = Field(True, description="False for buzzer modules that sound when the pin is pulled low.")
+    gpio_active_high: bool = Field(
+        True, description="False for buzzer modules that sound when the pin is pulled low (with the wrong value the buzzer sounds as soon as dawn-core starts). "
+        "Changed only in this file on the clock.",
+    )
+    unanswered_after_minutes: int = Field(
+        0, ge=0, le=60,
+        description="The GPIO buzzer joins a ring that has sounded this many minutes with no snooze and no stop, whatever the software "
+        "believes about the speaker (0 = never). It stops with the snooze or the stop, like the rest.",
+    )
+
+
+class ListenConfig(StrictModel):
+    """The microphone check (alarms/listener.py): a USB microphone hears whether a ringing alarm is in the room."""
+
+    enabled: bool = Field(
+        False,
+        description="Listen with a USB microphone while an alarm rings. When the software says sound is playing and the microphone "
+        "hears none, the GPIO buzzer joins in; a ring it still cannot hear after that (or with no GPIO buzzer set) goes to the "
+        "backup tone. It never stops, shortens or quietens a ring. Only loudness is measured: nothing is recorded, kept or sent. "
+        "Run Diagnostics → Audio → Check the microphone once; until then nothing is judged. "
+        "Changed only in this file on the clock, not from the control UI.",
+    )
+    device: str | None = Field(
+        None, pattern=r"^[A-Za-z0-9_][A-Za-z0-9_-]{0,31}$",
+        description="The ALSA card to listen on: its id or number from /proc/asound/cards (e.g. Device, or 2). null = the first USB card that can record. "
+        "Changed only in this file on the clock.",
+    )
+    after_s: int = Field(20, ge=10, le=120, description="Seconds of an audible ring (by the software's account) in which the microphone hears it for less than a tenth of the time "
+                         "(one second of 20) before the GPIO buzzer joins in; as long again, still unheard, before the backup tone takes over "
+                         "(at once where no GPIO buzzer is set).")
+    margin_db: float = Field(6.0, ge=3, le=30, description="How far above the room's own noise the microphone has to hear the alarm (dB).")
+    min_volume: int = Field(
+        30, ge=20, le=100,
+        description="The volume the microphone check plays its chime at; a ring is not judged below it (the start of a ramp is too quiet to hear). "
+        "No lower than 20, and not above audio.max_volume: the check is meant to be heard by whoever is in the room.",
+    )
 
 
 class AlarmDefaults(StrictModel):
@@ -489,6 +530,7 @@ class AlarmDefaults(StrictModel):
     light_wake_minutes: int = Field(10, ge=1, le=60)
     chime: Literal["gentle_bell", "rising_synth", "birds"] = "gentle_bell"
     buzzer: BuzzerConfig = BuzzerConfig()
+    listen: ListenConfig = ListenConfig()
 
     @field_validator("max_ring_minutes", mode="before")
     @classmethod

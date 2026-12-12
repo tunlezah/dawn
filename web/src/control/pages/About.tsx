@@ -2,9 +2,11 @@ import { useState } from '../../shared/store';
 import { Card, Row } from '../../shared/components';
 
 const WIRING = [
-  ['Encoder A / B', 'GPIO17 / GPIO27 (pins 11 / 13), middle pin to GND (pin 14) · internal pull-ups'],
-  ['Encoder switch', 'GPIO22 (pin 15) ↔ GND (pin 20)'],
+  ['Encoder A / B (optional)', 'GPIO17 / GPIO27 (pins 11 / 13), middle pin to GND (pin 14) · internal pull-ups · off unless inputs.encoder.enabled'],
+  ['Encoder switch (optional)', 'GPIO22 (pin 15) ↔ GND (pin 20)'],
   ['Big button (optional)', 'GPIO23 (pin 16) ↔ GND, internal pull-up · off unless inputs.big_button.enabled'],
+  ['Piezo buzzer (optional)', 'active buzzer, + to GPIO26 (pin 37), − to GND (pin 39) · alarm_defaults.buzzer.gpio_pin in /etc/dawn/config.yaml'],
+  ['USB microphone (optional)', 'USB · hears whether a ringing alarm is in the room · alarm_defaults.listen.enabled in /etc/dawn/config.yaml'],
   ['VEML6030 SDA/SCL', 'GPIO2/GPIO3 (pins 3/5), 3V3 (pin 1), GND (pin 9) · address 0x10'],
   ['Audio Amp SHIM', 'I2S on GPIO18/19/21, 5V (pins 2/4), GPIO25 high · dtoverlay=hifiberry-dac'],
   ['RTL-SDR', 'USB'], ['u-blox 7 GPS (optional)', 'USB (/dev/ttyACM0)'], ['Waveshare 4.3" DSI', 'DSI ribbon + backlight via sysfs'],
@@ -23,7 +25,7 @@ export function About() {
       </Card>
       <Card title="Controls">
         <Row label="Big button (optional)" hint="short: stop alarm / stop playback / wake · hold 3 s: shut down" />
-        <Row label="Encoder" hint="turn: volume · push: snooze (ringing) or next preset · hold: nap timer" />
+        <Row label="Encoder (optional)" hint="turn: volume · push: snooze (ringing) or next preset · hold: nap timer" />
         <Row label="Touch" hint="ringing: snooze (whole screen) · otherwise: menu" />
       </Card>
       <Card title="Wiring (defaults; pins are configurable)">

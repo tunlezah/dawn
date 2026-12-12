@@ -107,7 +107,7 @@ async def gpio():
     backends = []
 
     async def make(**encoder):
-        cfg = InputsConfig.model_validate({"pin_factory": "native", "encoder": {"bounce_time_s": 0, **encoder}})
+        cfg = InputsConfig.model_validate({"pin_factory": "native", "encoder": {"enabled": True, "bounce_time_s": 0, **encoder}})
         b = GpiozeroBackend(cfg, events.append)
         await b.start()
         backends.append(b)

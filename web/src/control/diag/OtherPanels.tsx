@@ -112,7 +112,7 @@ export function DevicesPanel({ facts, checks, ...c }: Common & { facts: SystemFa
                   ['Backend', s.inputs.backend],
                   ['Last input', s.inputs.last ? `${s.inputs.last.event} ${ago(s.inputs.last.age_s)} (${s.inputs.last.via === 'gpio' ? 'from the hardware' : 'from a screen or the web'})` : 'none since start'],
                 ]} />
-                <p className="text-xs text-muted mt-2">Turn the knob or press it, then look here: if “Last input” does not change, check the wiring.</p>
+                {s.inputs.encoder && <p className="text-xs text-muted mt-2">Turn the knob or press it, then look here: if “Last input” does not change, check the wiring.</p>}
               </div>
             )}
             {s && area === 'weather' && (

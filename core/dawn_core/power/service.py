@@ -455,7 +455,12 @@ class PowerService(Service):
             sup = self.ctx.svc(SupervisorService)
         except KeyError:
             return False, "no supervisor to restart it"
-        return await (sup._restart_unit(unit) if kind == "system" else sup._restart_user_unit(unit))
+        if kind == "system":
+            return await sup._restart_unit(unit)
+        res = await sup._restart_user_unit(unit)
+        if res[0]:
+            await sup._reselect_audio()  # a restarted PipeWire has forgotten the output, its volume and the EQ
+        return res
 
     def _note_repair(self, unit: str, h: procs.Hog, temp: float | None, ok: bool, msg: str) -> None:
         """Listed with the supervisor's repairs (Diagnostics → System → Self-repair)."""
