@@ -26,6 +26,7 @@ BRANCH_FILE="${DAWN_UPDATE_ENV:-/var/lib/dawn/update.env}"
 DAWN_REPO="${DAWN_REPO:-https://github.com/tunlezah/dawn.git}"
 HEALTH_URL="${DAWN_HEALTH_URL:-}"  # default: dawn-core's own port (web.port), see web_port
 HEALTH_WAIT_S="${DAWN_HEALTH_WAIT_S:-120}"
+FETCH_TIMEOUT_S="${DAWN_FETCH_TIMEOUT_S:-300}"
 RESULT="${DAWN_UPDATE_RESULT:-/var/lib/dawn/update-result.json}"
 PIP_CACHE="${PIP_CACHE:-/var/cache/dawn/pip}"
 SHARE="${DAWN_SHARE:-/usr/local/share/dawn}"
@@ -196,12 +197,16 @@ rollback() {
 # at the start and not held, an install started during the fetch had this update roll back the code, the system
 # files and the venv under it). The install.sh this runs is the lock's holder (DAWN_INSTALL_LOCK=held), as is
 # install.sh's own run under flock. flock holds it, not this shell: nothing started from here inherits it.
+# A stop (TERM to every process of the unit) is for the update itself to see to (stopped, below): flock, and this shell,
+# wait for it to have done so, the one holding the lock until then and the other passing on how it ended. Only the
+# update hears the signal: env gives it back what flock and this shell ignore.
 if [ "${DAWN_INSTALL_LOCK:-}" != held ]; then
   install -d -m 0700 "$(dirname "$INSTALL_LOCK")" 2>/dev/null || true
   rc=0
-  DAWN_INSTALL_LOCK=held flock -n -o -E 75 "$INSTALL_LOCK" "$BASH" "$0" "$@" || rc=$?
+  trap '' INT TERM
+  DAWN_INSTALL_LOCK=held flock -n -o -E 75 "$INSTALL_LOCK" env --default-signal=INT,TERM "$BASH" "$0" "$@" || rc=$?
   case "$rc" in
-    0|1) exit "$rc";;  # the update's own ending, logged and written by it
+    0|1|3) exit "$rc";;  # the update's own ending (3: stopped), logged and written by it
     75) msg="an install is running on this machine (deploy/install.sh, started by hand?): update again when it has finished"
         write_result failed "an install is already running";;
     6[4-9]|7[0-4]) msg="the install lock ($INSTALL_LOCK) could not be taken (flock ended with status $rc): nothing was changed"
@@ -218,6 +223,26 @@ if [ -z "${DAWN_UPDATE_LOG_BY_SYSTEMD:-}" ]; then
   mkdir -p "$(dirname "$LOG")" 2>/dev/null || true
   exec > >(tee -a "$LOG") 2>&1
 fi
+
+# Stopped part way: sudo systemctl stop dawn-update, the unit's 45-minute limit, a shutdown. systemd sends TERM to every
+# process of the unit, and bash runs this once the step it is in has ended. Nothing is rolled back (a rollback would
+# not finish in the time systemd gives a stop): what the update had done is left as it is, and the log and the result
+# say so, and how to finish it. (PIPE: run by hand, the tee of the log may be gone by now.)
+CHANGING=0  # 1 from the fast-forward on: a stop after it leaves the code, and perhaps more, half updated
+stopped() {
+  trap '' TERM INT PIPE
+  if [ "$CHANGING" -eq 0 ]; then
+    echo "the update was stopped (SIG$1) before it changed anything"
+    write_result failed "the update was stopped before it changed anything"
+  else
+    echo "the update was stopped part way (SIG$1), and not rolled back: $DAWN_DIR is at $(git rev-parse --short HEAD 2>/dev/null || echo '?') (it was at $BEFORE), and what the installer had done is left as it is. To finish it: sudo $DAWN_DIR/deploy/install.sh --update"
+    write_result failed "stopped part way: sudo $DAWN_DIR/deploy/install.sh --update finishes it"
+  fi
+  echo "=== STOPPED $(date -Is) ==="
+  exit 3  # (its own status: what it wrote stands)
+}
+trap 'stopped TERM' TERM
+trap 'stopped INT' INT
 
 # The branch: the argument, else the one line of update.env that is exactly DAWN_UPDATE_BRANCH=<branch name>.
 # Anything else in that file is ignored. A name is ASCII letters, digits and . _ / - (at most 100), does not start
@@ -247,7 +272,14 @@ git config --system --get-all safe.directory 2>/dev/null | grep -qxF "$DAWN_DIR"
 if ! git remote get-url origin >/dev/null 2>&1; then
   sudo -u dawn git remote add origin "$DAWN_REPO" && echo "added git remote origin -> $DAWN_REPO"
 fi
-sudo -u dawn git fetch --quiet origin "$BRANCH" || { echo "git fetch failed (network, or no access to $(git remote get-url origin))"; write_result failed "git fetch failed"; exit 1; }
+# bounded: the update holds the install lock, and a fetch that never ends (a network that hangs, or a .git/config the
+# dawn user changed) would keep every install out until the unit's own time limit
+rc=0; timeout "$FETCH_TIMEOUT_S" sudo -u dawn git fetch --quiet origin "$BRANCH" || rc=$?
+if [ "$rc" -ne 0 ]; then
+  if [ "$rc" -eq 124 ]; then echo "git fetch did not finish in $FETCH_TIMEOUT_S s (a slow or hanging network?): nothing was changed"
+  else echo "git fetch failed (network, or no access to $(git remote get-url origin)): nothing was changed"; fi
+  write_result failed "git fetch failed"; exit 1
+fi
 BEFORE="$(git rev-parse --short HEAD)"
 PORT_BEFORE="$(web_port)"  # asked of the version that is running: the same port is checked after the update and after a rollback
 if [ -z "$(git merge-base HEAD "origin/$BRANCH" 2>/dev/null)" ]; then
@@ -258,6 +290,7 @@ if [ -z "$(git merge-base HEAD "origin/$BRANCH" 2>/dev/null)" ]; then
   exit 1
 fi
 rm -rf web/dist.old  # a dist.old after the install is then this run's, and a rollback may put it back
+CHANGING=1
 sudo -u dawn git merge --ff-only "origin/$BRANCH" || {
   echo "fast-forward failed: local commits or changed files in $DAWN_DIR (git -C $DAWN_DIR status)"
   write_result failed "fast-forward failed"

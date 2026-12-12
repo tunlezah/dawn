@@ -28,10 +28,20 @@ end it still restarts Dawn's services and the ones around them, as every run did
 - **One install at a time** (`/run/dawn-install/lock`, in a directory only root can open): a second `install.sh`
   says another is running and stops. `dawn-update` (*Update now*) holds the same lock from before it changes
   anything until its restarts, or its rollback, are done, so an install started by hand meanwhile changes nothing.
+  An install that finds an update holding it says so, and how to follow it, wait for it or end it.
+- **An update stopped part way says so**: stopped by `sudo systemctl stop dawn-update`, by its 45-minute limit or
+  by a shutdown, `dawn-update` is not rolled back (that would not finish in the time a stop has), and its log and
+  result say whether it had changed anything and, if it had, the command that finishes it
+  (`sudo /opt/dawn/deploy/install.sh --update`). It holds the install lock until that is written, so no install
+  starts on what it was changing meanwhile. Its `git fetch` is given 5 minutes (`DAWN_FETCH_TIMEOUT_S`).
 - **A run goes on without its terminal, and Ctrl-C ends it with its summary.** A dropped SSH connection no longer
   stops a run part way: it goes on to its end, all of it in `/var/log/dawn-install.log`. Ctrl-C (or a TERM) ends it
   as `FAILED`, "interrupted", with the summary and the command to run again (exit status 130); the lock is held until
-  that is written, and the next run does again what this one left unfinished.
+  that is written, and the next run does again what this one left unfinished. While the mount of Dawn's data is
+  being changed (its line in `/etc/fstab` and the mount itself, a second or so), Ctrl-C waits until the data is
+  mounted again, then ends the run. A run killed outright (`kill -9`, the power) says nothing and puts nothing back:
+  Dawn's services that it stopped stay stopped until the next run or a reboot, and the next run takes up what it
+  left (below).
 - **`--format-data-device`**. `--data-device` formats a partition only when it is empty. One that holds ext4 is
   used as it is; one that holds another filesystem, a partition table, or is mounted is refused with the reason,
   unless `--format-data-device` says to erase it (a mounted one and a whole disk with partitions are refused even
@@ -39,22 +49,36 @@ end it still restarts Dawn's services and the ones around them, as every run did
   still boots; a second line for `/var/lib/dawn` is never added.
 - **Dawn's data comes along onto a partition or an image of its own**: what is in `/var/lib/dawn` (alarms,
   settings, stations) is copied onto it before `/var/lib/dawn` is mounted from it, with Dawn's services stopped
-  meanwhile and started again as soon as the data is in place, however the run ends. A copy that did not finish
-  (too little room, Ctrl-C, the power) is marked so on that filesystem and made again by the next run; it is never
-  mounted as Dawn's data, and a mount of it made by hand is a failure that says what to do. A partition that holds
-  Dawn's data already (a `dawn.db` at its top: kept from an earlier install) is used as it is; one that holds
-  anything else is refused, not handed to the `dawn` user. `--data-image-mb` makes the image under another name and
+  meanwhile and started again as soon as the data is in place, however the run ends (unless it is killed outright),
+  but never on the copy on the SD card while `/etc/fstab` names a partition that is not mounted: they are left
+  stopped then, with a failure that says why and how to mount it. A copy that did not finish (too little room,
+  Ctrl-C, the power) is marked so on that filesystem and made again by the next run; it is never mounted as Dawn's
+  data, and a mount of it made by hand is a failure that says what to do. A mark never lets through a partition
+  that holds anything else. A partition that holds Dawn's data already and nothing else (kept from an earlier
+  install: a `dawn.db` at its top that is an SQLite database, and beside it only names Dawn keeps there) is used as
+  it is, with a warning when the SD card holds Dawn's database too (it is hidden under the mount; the warning says
+  how to keep it instead); one that holds anything else is refused, with the first names on it that are not Dawn's,
+  before Dawn is stopped or anything on it is changed. `--data-image-mb` makes the image under another name and
   gives it its own only once the copy is complete.
 - **Moving Dawn's data to another partition**: `--data-device` naming another partition than the one in use copies
   the data from the one in use (the copy on the SD card under it is as old as the first move), then puts the new
   partition's line in the place of the old one in `/etc/fstab`, the file before kept as `/etc/fstab.dawn-bak`.
-  Should the new one not mount, the old one is mounted again and `/etc/fstab` put back. A partition that already
-  holds files is not moved onto.
+  Should the new one not mount, the old one is mounted again and `/etc/fstab` put back. A move cut off in between
+  (`kill -9`, the power) leaves `/etc/fstab` naming the old one or the new one, and each holds a whole copy: a boot
+  or the next run mounts the one it names, and a whole copy on a partition that `/etc/fstab` names is never made
+  again from the SD card's older one. A partition that already holds files is not moved onto.
 - **The fstab line an earlier Dawn wrote** (by device name and without `nofail`: a data partition missing at boot
-  stopped the Pi in emergency mode) is rewritten with `nofail`, `nosuid` and `nodev`, a partition by its UUID, and
-  the file before kept as `/etc/fstab.dawn-bak`. A line somebody else wrote is left as it is, with a warning and the
-  line to put in its place when it has no `nofail`. A line for `/var/lib/dawn` that is there but not mounted is
-  mounted, and what of Dawn is running is restarted on it.
+  stopped the Pi in emergency mode) is rewritten with `nofail`, `nosuid` and `nodev`, the file before kept as
+  `/etc/fstab.dawn-bak`. It goes on naming what it named: the run says that `/dev/sda1` is whichever disk has that
+  name when the Pi starts, and that the disk's UUID in its place would name the disk itself (which disk is Dawn's,
+  the run cannot know, so it does not choose one). A line somebody else wrote is left as it is, with a warning and
+  the line to put in its place when it has no `nofail`. A line for `/var/lib/dawn` that is there but not mounted
+  (the disk was missing at boot, say) is seen to first, before anything else is done with Dawn's data: what it
+  finds is mounted where nobody else can reach it and looked at, and mounted at `/var/lib/dawn` (`nosuid,nodev`,
+  with Dawn's services stopped meanwhile and started again on it) only when it holds Dawn's data and nothing else.
+  If Dawn wrote to the copy on the SD card while the disk was away, the run warns that those changes are hidden
+  under the mount now, and how to keep them. Anything else is left unmounted, with a warning that says what is on
+  it and what to do.
 - **`--allow-login-user`**. A first install refuses an account called `dawn` that somebody logs in with (uid 1000
   or above, or in the `sudo` group: Raspberry Pi Imager makes one when asked to): the web server would run with
   that account's rights. The flag installs anyway; later runs warn.
@@ -138,8 +162,9 @@ end it still restarts Dawn's services and the ones around them, as every run did
   the working directory, and started from root's home (which `dawn` may not enter) some of them failed.
 - Only a clear "up to date" keeps the web UI as it is: `sudo` failing was taken for "up to date" too.
 - `make deploy` copied the tree straight into `/opt/dawn` as the deploy user, who cannot write there (it is the
-  `dawn` user's). It copies it to `~/dawn-deploy` on the Pi and runs the installer from there, which puts it in
-  `/opt/dawn`, keeps its `.git` and restarts what it should (not the kiosk of a clock without a panel).
+  `dawn` user's). It copies it to `~/dawn-deploy` on the Pi and runs the installer from there (with a terminal, for
+  `sudo`'s password), which puts it in `/opt/dawn`, keeps its `.git` and restarts what it should (not the kiosk of a
+  clock without a panel).
 
 ### Security
 A review of this release looked at what the `dawn` user (the web server's account), a device on the network, or a
@@ -174,16 +199,40 @@ value in `config.yaml` could make the root-run installer and updater do. What it
   it at most once in 5 s however often the Logs page is asked. A run that takes longer than dawn-core waits is read
   to its end, and no other starts beside it: dawn cannot stop sudo's `journalctl` (it is root's), and left unread
   it stopped on a full pipe for good, one more every few seconds on a journal slow to read.
+- **A disk is taken for Dawn's data only when it holds Dawn's data and nothing else.** Any `dawn.db` at the top of a
+  partition was enough for it to be used as it was, and all of it was then handed to the `dawn` user (it is mounted
+  at `/var/lib/dawn`, which is `dawn`'s). Now `dawn.db` must be a plain file that starts with SQLite's header, not a
+  link, and beside it may be only the names Dawn keeps there (a test checks that list against every name Dawn's code
+  writes there). The partition is looked at mounted `nosuid,nodev,nosymfollow` (`nosymfollow` where the kernel has
+  it: 5.10 and later), so no link on it is followed, in a directory of root's under `/run` that nobody else can
+  enter; `dawn` is let through only for the copy, once nothing on it is found that is not Dawn's. A disk mounted at
+  `/var/lib/dawn` at boot (by an fstab line that names `/dev/sdX`, say) that holds anything more than Dawn's data is
+  not handed to `dawn` either: with files Dawn does not keep and no database of Dawn's the install stops there;
+  otherwise it warns, and the disk and the owners of what is on it are left as they are. No fstab line is pinned to
+  a UUID by the run: which disk is Dawn's is said, not guessed.
+- **Root no longer writes into `/opt/dawn` when it installs from another tree** (`make deploy`): it copied the tree
+  in with `rsync --delete`, inside a directory `dawn` owns, where a link `dawn` put in place of a directory would
+  have had root write, or delete, wherever it pointed. The tree is copied to a directory of root's under `/var/tmp`
+  (readable by all), and from there into `/opt/dawn` as the `dawn` user.
+- **`dawn-update`'s `git fetch` is given 5 minutes.** The `dawn` user owns the checkout's `.git/config` and could
+  make the fetch wait for ever (`core.sshCommand`) while the update holds the install lock, so that no install could
+  run until the unit's 45-minute limit.
+- The advice for a web UI that cannot be built on the Pi named a fixed path in `/tmp`, where another user could have
+  put a directory of their own first; it is `make deploy` from another computer now.
 
 Not changed, and the largest risk that remains: root runs `/opt/dawn/deploy/install.sh` (by hand and from *Update
 now*), and the `dawn` user owns `/opt/dawn`, as it always has. Code running as `dawn` can therefore change what root
 runs at the next update. Closing that means a checkout owned by root; it is a change of design for a later release.
+For the same reason, code running as `dawn` can keep an update running to its 45-minute limit (in a build, say), and
+installs wait that long: an install says so, and `sudo systemctl stop dawn-update` ends it.
 
 ### Not tested on a clock
 Run in a container against the real `install.sh` with stand-ins for apt and systemd, real builds of the web UI and
 nqptp, a real dawn-core and real loop devices for the data-partition cases (a copy that runs out of room, one cut
-off by Ctrl-C, a move, a move whose old mount is busy, old fstab lines), and a real terminal and `sudo` for Ctrl-C
-and a dropped connection. Not run on a Pi: the RTC and I²C path, the effect of the WirePlumber seat setting, the
+off by Ctrl-C, a move, a move whose old mount is busy, a move cut off by Ctrl-C and by `kill -9` between its
+unmount and its mount, old fstab lines, disks that are somebody else's mounted at boot or found by an old line, a
+disk missing at boot while Dawn wrote to the SD card), and a real terminal and `sudo` for Ctrl-C and a dropped
+connection. Not run on a Pi: the RTC and I²C path, the effect of the WirePlumber seat setting, the
 restart of the dawn user's PipeWire, the journal through `sudo`, the restore of files on the FAT boot partition,
 a USB disk that is slow to appear at boot, and apt on Trixie and Bookworm themselves.
 

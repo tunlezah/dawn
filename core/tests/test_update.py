@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import shutil
@@ -87,7 +88,14 @@ async def test_check_reports_unrelated_history(github: Path, tmp_path: Path, mon
 
 
 # ---- the dawn-update script ------------------------------------------------------
-def run_dawn_update(install: Path, tmp_path: Path, repo_url: Path, *, health: str = "follow", face: str = "enabled", lock: str = "") -> subprocess.CompletedProcess[str]:
+def run_dawn_update(install: Path, tmp_path: Path, repo_url: Path, *, health: str = "follow", face: str = "enabled", lock: str = "",
+                    env_extra: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+    env = dawn_update_env(install, tmp_path, repo_url, health=health, face=face, lock=lock, env_extra=env_extra)
+    return subprocess.run(["bash", str(ROOT / "deploy/bin/dawn-update"), "main"], env=env, capture_output=True, text=True, timeout=60)
+
+
+def dawn_update_env(install: Path, tmp_path: Path, repo_url: Path, *, health: str = "follow", face: str = "enabled", lock: str = "",
+                    env_extra: dict[str, str] | None = None) -> dict[str, str]:
     """dawn-update with sudo, systemctl and curl stubbed: systemctl records each call that does something (in order)
     in calls.log and answers `is-enabled` with `face`, and curl answers /api/health with the version in the checkout
     ("follow"), an old version ("stale") or nothing ("down")."""
@@ -111,8 +119,8 @@ def run_dawn_update(install: Path, tmp_path: Path, repo_url: Path, *, health: st
            "DAWN_UPDATE_LOG": str(tmp_path / "update.log"), "DAWN_HEALTH_WAIT_S": "2", "DAWN_UPDATE_RESULT": str(tmp_path / "result.json"),
            "DAWN_SHARE": str(tmp_path / "share"), "DAWN_UPDATE_SNAPSHOT_DIR": str(tmp_path / "snapshot"), "DAWN_FS_ROOT": str(tmp_path / "root"),
            "DAWN_INSTALL_FAILURE": str(tmp_path / "install.failure"), "DAWN_UPDATE_ENV": str(tmp_path / "update.env"),
-           "DAWN_INSTALL_LOCK_FILE": lock or str(tmp_path / "install.lock")}
-    return subprocess.run(["bash", str(ROOT / "deploy/bin/dawn-update"), "main"], env=env, capture_output=True, text=True, timeout=60)
+           "DAWN_INSTALL_LOCK_FILE": lock or str(tmp_path / "install.lock"), **(env_extra or {})}
+    return env
 
 
 def systemctl_calls(tmp_path: Path) -> list[str]:
@@ -368,6 +376,114 @@ def test_an_update_that_cannot_take_the_lock_changes_nothing_and_says_so(github:
     assert r.returncode == 1 and "could not be taken (flock ended with status 66): nothing was changed" in r.stdout, r.stdout
     assert git(install, "rev-parse", "HEAD") == before and systemctl_calls(tmp_path) == []
     assert json.loads((tmp_path / "result.json").read_text())["message"] == "the install lock could not be taken"
+
+
+def test_a_fetch_that_hangs_ends_and_lets_go_of_the_lock(github: Path, tmp_path: Path) -> None:
+    """The security review of the lock: the update holds the install lock from before its fetch, and the dawn user,
+    whose .git/config it is, can make the fetch hang (core.sshCommand). The fetch is given a time limit: the update
+    then says so, changes nothing, and lets go of the lock."""
+    install = tmp_path / "opt-dawn"
+    subprocess.run(["git", "clone", "-q", str(tmp_path / "github.git"), str(install)], check=True)
+    before = git(install, "rev-parse", "HEAD")
+    git(install, "remote", "set-url", "origin", "ssh://nowhere.invalid/dawn.git")
+    git(install, "config", "core.sshCommand", "sleep 30;")
+    started = time.monotonic()
+    r = run_dawn_update(install, tmp_path, tmp_path / "github.git", env_extra={"DAWN_FETCH_TIMEOUT_S": "1"})
+    assert time.monotonic() - started < 20
+    assert r.returncode == 1 and "git fetch did not finish in 1 s" in r.stdout and "nothing was changed" in r.stdout, r.stdout
+    assert git(install, "rev-parse", "HEAD") == before and systemctl_calls(tmp_path) == []
+    assert json.loads((tmp_path / "result.json").read_text())["message"] == "git fetch failed"
+    assert subprocess.run(["flock", "-n", "-E", "75", str(tmp_path / "install.lock"), "true"]).returncode == 0
+
+
+def signal_session(sid: int, sig: int) -> None:
+    """`sig` to every process of the session `sid`, as systemd sends TERM to every process of a unit it stops: a
+    signal to the process group would miss `timeout`'s command, which it starts in a group of its own."""
+    for stat in Path("/proc").glob("[0-9]*/stat"):
+        with contextlib.suppress(OSError, ValueError, IndexError):
+            if int(stat.read_text().rsplit(")", 1)[1].split()[3]) == sid:
+                os.kill(int(stat.parent.name), sig)
+
+
+def stop_dawn_update_once(install: Path, tmp_path: Path, mark: Path, while_stopping=None) -> str:
+    """Run dawn-update as its unit does (its output appended to the log), and when `mark` appears stop it the way
+    systemd stops the unit (`systemctl stop`, its time limit, a shutdown): TERM to every process of it. What it
+    logged, once it has ended; `while_stopping` is called just after the signal. The update ends with its own status
+    for a stop (3), passed on by the process that took the lock: what it wrote stands."""
+    log = tmp_path / "update.log"
+    env = dawn_update_env(install, tmp_path, tmp_path / "github.git", env_extra={"DAWN_UPDATE_LOG_BY_SYSTEMD": "1"})
+    with log.open("ab") as out:
+        p = subprocess.Popen(["bash", str(ROOT / "deploy/bin/dawn-update"), "main"], env=env, stdout=out, stderr=subprocess.STDOUT,
+                             start_new_session=True)
+    try:
+        for _ in range(200):
+            if mark.exists():
+                break
+            time.sleep(0.1)
+        assert mark.exists(), log.read_text()
+        signal_session(p.pid, signal.SIGTERM)
+        if while_stopping:
+            while_stopping()
+        assert p.wait(timeout=20) == 3, log.read_text()
+        assert "=== STOPPED" in log.read_text() and "without saying how" not in log.read_text(), log.read_text()
+    finally:
+        signal_session(p.pid, signal.SIGKILL)
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            p.wait(timeout=5)
+    return log.read_text()
+
+
+def test_an_update_stopped_part_way_says_how_to_finish_it(github: Path, tmp_path: Path) -> None:
+    """A stop during the install (sudo systemctl stop dawn-update, the unit's 45 minutes, a shutdown): no rollback in
+    the time a stop has, so the log and the result say what is left and the command that finishes it; the lock is
+    let go."""
+    install = tmp_path / "opt-dawn"
+    subprocess.run(["git", "clone", "-q", str(tmp_path / "github.git"), str(install)], check=True)
+    mark = tmp_path / "installing"
+    (github / "deploy/install.sh").write_text(f'#!/bin/sh\necho "install.sh $*"\ntouch "{mark}"\nsleep 30\n')
+    push_new_version(github, "0.2.0")
+    text = stop_dawn_update_once(install, tmp_path, mark)
+    assert "stopped part way (SIGTERM), and not rolled back" in text and f"To finish it: sudo {install}/deploy/install.sh --update" in text, text
+    assert "ROLLED BACK" not in text and systemctl_calls(tmp_path) == []
+    res = json.loads((tmp_path / "result.json").read_text())
+    assert res["status"] == "failed" and res["message"].startswith("stopped part way: sudo ") and res["from"] != res["to"], res
+    assert git(install, "rev-parse", "HEAD") == git(github, "rev-parse", "HEAD")  # the code had moved: it stays so
+    assert subprocess.run(["flock", "-n", "-E", "75", str(tmp_path / "install.lock"), "true"]).returncode == 0
+
+
+def test_a_stopped_update_holds_the_lock_until_it_has_ended(github: Path, tmp_path: Path) -> None:
+    """The security review: TERM to every process of the unit ended flock, which holds the lock, at once, while the
+    update went on to its end (here: an install.sh that takes two seconds more to stop), and an install started by hand
+    meanwhile could take the lock. flock and the shell that started it ignore the stop and wait."""
+    install = tmp_path / "opt-dawn"
+    subprocess.run(["git", "clone", "-q", str(tmp_path / "github.git"), str(install)], check=True)
+    mark = tmp_path / "installing"
+    (github / "deploy/install.sh").write_text(f'#!/bin/sh\ntrap "sleep 2; exit 130" TERM\ntouch "{mark}"\nwhile :; do sleep 0.1; done\n')
+    push_new_version(github, "0.2.0")
+    seen = []
+
+    def lock_while_stopping() -> None:
+        for _ in range(10):
+            seen.append(subprocess.run(["flock", "-n", "-E", "75", str(tmp_path / "install.lock"), "true"]).returncode)
+            time.sleep(0.1)
+
+    text = stop_dawn_update_once(install, tmp_path, mark, while_stopping=lock_while_stopping)
+    assert seen == [75] * 10, (seen, text)  # held all the while
+    assert "stopped part way (SIGTERM)" in text, text
+    assert subprocess.run(["flock", "-n", "-E", "75", str(tmp_path / "install.lock"), "true"]).returncode == 0  # and let go at the end
+
+
+def test_an_update_stopped_before_it_changed_anything_says_so(github: Path, tmp_path: Path) -> None:
+    install = tmp_path / "opt-dawn"
+    subprocess.run(["git", "clone", "-q", str(tmp_path / "github.git"), str(install)], check=True)
+    before = git(install, "rev-parse", "HEAD")
+    mark = tmp_path / "fetching"
+    git(install, "remote", "set-url", "origin", "ssh://nowhere.invalid/dawn.git")
+    git(install, "config", "core.sshCommand", f'touch "{mark}"; sleep 30;')
+    text = stop_dawn_update_once(install, tmp_path, mark)
+    assert "the update was stopped (SIGTERM) before it changed anything" in text and "=== STOPPED" in text, text
+    assert json.loads((tmp_path / "result.json").read_text())["message"] == "the update was stopped before it changed anything"
+    assert git(install, "rev-parse", "HEAD") == before and systemctl_calls(tmp_path) == []
 
 
 def test_dawn_update_does_not_start_the_kiosk_of_a_clock_without_a_panel(github: Path, tmp_path: Path) -> None:

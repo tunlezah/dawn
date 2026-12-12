@@ -50,7 +50,7 @@ gen-config: ## Regenerate config/config.example.yaml from the schema
 # /opt/dawn (keeping its .git) and restarts what it changed
 deploy: web-build ## copy the repo to the Pi and install it there (HOST=dawn.local, DEPLOY_USER=pi)
 	rsync -az --delete --exclude .git --exclude node_modules --exclude .venv --exclude var --exclude '__pycache__' ./ $(DEPLOY_USER)@$(HOST):dawn-deploy/
-	ssh $(DEPLOY_USER)@$(HOST) 'sudo ./dawn-deploy/deploy/install.sh --update --no-web'
+	ssh -t $(DEPLOY_USER)@$(HOST) 'sudo ./dawn-deploy/deploy/install.sh --update --no-web'
 
 clean:
 	rm -rf web/dist var core/build dawn-timed/build sim/build

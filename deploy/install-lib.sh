@@ -127,13 +127,56 @@ airplay_conf_with_name() (
   esc="$(printf '%s' "$name" | sed -e 's/[|&\\]/\\&/g')"
   sed -E "s|^(\s*name\s*=\s*)\"[^\"]*\"|\1\"${esc}\"|" "$1"
 )
-# holds_dawns_data <directory>: status 0 when what is at its top is Dawn's data: a dawn.db, or nothing but what an
-# install puts there before Dawn first starts (media, logos, sdr-lib-warning; apt-pkgs.sha256 before 0.9). The
-# lost+found of a filesystem and the marks of a copy (.dawn-copy-*) are no part of it.
-holds_dawns_data() {
-  [ -f "$1/dawn.db" ] && return 0
-  [ -z "$(find "$1" -mindepth 1 -maxdepth 1 ! -name lost+found ! -name '.dawn-copy-*' ! -name media ! -name logos ! -name sdr-lib-warning ! -name apt-pkgs.sha256 -print -quit)" ]
+# What is at the top of Dawn's data directory (/var/lib/dawn), file by file and directory by directory: dawn-core's
+# database and what SQLite keeps beside it, the files dawn-core, dawn-timed, dawn-update and the installer keep there
+# (and kept there before 0.9: heat-restart.json, apt-pkgs.sha256), the temporary file of dawn-update's result
+# (mkstemp: 8 characters), the two marks of a copy; the media, the station logos, dawn-core's run directory and a
+# filesystem's lost+found. A test holds these lists to every name the code makes there.
+DAWNS_DATA_FILES=(dawn.db dawn.db-wal dawn.db-shm dawn.db-journal weather.json update.env update-result.json '.update-result.????????'
+  dab.env heat-poweroff.json heat-restart.json gps-timepulse.json gps-timepulse.tmp sdr-lib-warning apt-pkgs.sha256
+  .dawn-copy-unfinished .dawn-copy-complete)
+DAWNS_DATA_DIRS=(media logos run lost+found)
+# DAWNS_DATA_FIND: the find(1) test for one of those, each of its own type (a link is neither)
+DAWNS_DATA_FIND=('(' -false)
+for _n in "${DAWNS_DATA_FILES[@]}"; do DAWNS_DATA_FIND+=(-o '(' -type f -name "$_n" ')'); done
+for _n in "${DAWNS_DATA_DIRS[@]}"; do DAWNS_DATA_FIND+=(-o '(' -type d -name "$_n" ')'); done
+DAWNS_DATA_FIND+=(')'); unset _n
+# top_names <directory> [<find tests>...]: what at its top passes the tests, at most five, each on a line of its own
+# (control characters, a newline too, shown as ?: a name of nothing but newlines or spaces is still a line that is not
+# empty). A top that cannot be read is said to be, so it is never taken for one that holds nothing.
+top_names() {
+  local dir="$1" out; shift
+  out="$(set -o pipefail; find "$dir" -mindepth 1 -maxdepth 1 "$@" -printf '%f\0' 2>/dev/null \
+         | LC_ALL=C tr -c '[:print:]\000' '?' | tr '\000' '\n')" || { echo "(what is there cannot be read)"; return 0; }
+  [ -z "$out" ] || printf '%s\n' "$out" | awk 'NR <= 5'
 }
+# dawns_data_strangers <directory>: what at its top is none of Dawn's (top_names)
+dawns_data_strangers() { top_names "$1" ! "${DAWNS_DATA_FIND[@]}"; }
+# dawn_db_ok <directory>: status 0 when its dawn.db is a database, as far as can be told without opening it as one: a
+# plain file, not empty, that starts as an SQLite database does. It is read without following a link, and without
+# waiting on a pipe: the directory may be one the dawn user can change meanwhile.
+dawn_db_ok() {
+  local db="$1/dawn.db"
+  [ -f "$db" ] && [ ! -L "$db" ] && [ -s "$db" ] || return 1
+  [ "$(timeout 5 dd if="$db" iflag=nofollow,nonblock bs=15 count=1 status=none 2>/dev/null | tr -d '\000')" = "SQLite format 3" ]
+}
+# holds_dawns_data <directory>: status 0 when what is at its top is Dawn's data and nothing else: Dawn's database
+# (dawn_db_ok), and beside it nothing but what Dawn keeps there. Without a dawn.db no filesystem is Dawn's data, whatever
+# else it holds (a folder called media is not proof of anything); with anything beside it that is not Dawn's, it is
+# somebody's (mounted at /var/lib/dawn, all of it would become the dawn user's).
+holds_dawns_data() { dawn_db_ok "$1" && [ -z "$(dawns_data_strangers "$1")" ]; }
+# not_dawns_data <directory>: why what is at its top is not Dawn's data, in a few words; nothing when it is
+# (holds_dawns_data)
+not_dawns_data() {
+  local what
+  what="$(dawns_data_strangers "$1" | paste -sd , - | sed 's/,/, /g')"
+  if [ -n "$what" ]; then echo "files that are not Dawn's data ($what)"
+  elif [ -e "$1/dawn.db" ] || [ -L "$1/dawn.db" ]; then dawn_db_ok "$1" || echo "a dawn.db that is not Dawn's database (not an SQLite file, or a link)"
+  else echo "no dawn.db, Dawn's database"; fi
+}
+# data_is_empty <directory>: status 0 when nothing is at its top but a filesystem's lost+found, the marks of a copy
+# and directories with nothing in them: a filesystem Dawn's data can be copied onto
+data_is_empty() { [ -z "$(top_names "$1" ! -name lost+found ! -name .dawn-copy-unfinished ! -name .dawn-copy-complete ! '(' -type d -empty ')')" ]; }
 # fstab_old_dawn_line <fstab line>: status 0 when it is, word for word, a line that Dawn before 0.9 wrote for its data
 # (a device, by the name it was given, or the image), and so one the installer may bring up to date itself
 fstab_old_dawn_line() {

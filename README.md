@@ -224,10 +224,13 @@ does is listed under [Controls](#controls).
 
    `--data-device /dev/…` puts `/var/lib/dawn` on a partition of its own, and Dawn's data (alarms, settings,
    stations) is copied onto it, with Dawn stopped while it is: an empty partition is formatted; one that holds ext4
-   is used as it is when it is empty or holds Dawn's data from an earlier install, and refused when it holds other
-   files; one that holds anything else is refused unless `--format-data-device` says to erase it. Naming another
+   is used as it is when it is empty or holds Dawn's data from an earlier install and nothing else, and refused when
+   it holds other files (the first of them are named); one that holds anything else is refused unless
+   `--format-data-device` says to erase it. Naming another
    partition later moves the data there (the old one keeps its copy). A copy that did not finish is made again by
-   the next run.
+   the next run. A partition missing at boot leaves Dawn on the copy on the SD card (the line has `nofail`); the
+   next run mounts the partition once it is back, if it holds Dawn's data, and says so if Dawn wrote to the SD card
+   meanwhile.
 
    With the SHIM (default, `--audio shim`) the `config.txt` block gets `dtparam=audio=off`,
    `dtoverlay=hifiberry-dac` and `gpio=25=op,dh`; the mono filter chain
@@ -280,12 +283,17 @@ the 0–100 scale itself.
   previous commit, web UI, Python packages and system files (units, sudoers, udev rules, the PipeWire and chrony
   configuration, `config.txt`; the ones the update added are removed) and says so, with the installer's reason
   (*Settings*, *Diagnostics → System*, a toast on the face). It does not start while an `install.sh` is running.
+  Stopped part way (`sudo systemctl stop dawn-update`, its 45-minute limit, a shutdown), it is not rolled back: its
+  log says whether it had changed anything, and if it had, `sudo /opt/dawn/deploy/install.sh --update` finishes it.
   It will not start during an alarm, a snooze or a nap, or within `system.update_quiet_minutes` (60) of the next
   alarm. Log in `/var/log/dawn-update.log`. The version shown there goes up with every merged PR.
 - From a laptop: `make deploy HOST=dawn.local` builds the web UI, copies the repository to `~/dawn-deploy` on the Pi
   (as `DEPLOY_USER`, `pi` by default, who needs sudo there) and runs the installer from that copy, which puts it in
-  `/opt/dawn`. The files then differ from `/opt/dawn`'s git commit, so the UI update refuses to fast-forward until
-  they match `main` again.
+  `/opt/dawn`. The files then differ from `/opt/dawn`'s git commit: *Update now* fast-forwards over them when the
+  commits it brings touch none of them (they stay as deployed, beside `main`'s changes), and stops with
+  "fast-forward failed", changing nothing, when they do. To go back to `main` as it is (what was deployed is
+  discarded): `sudo -u dawn git -C /opt/dawn fetch origin main`,
+  `sudo -u dawn git -C /opt/dawn reset --hard origin/main`, then `sudo /opt/dawn/deploy/install.sh --update`.
 - On the Pi: `cd /opt/dawn && sudo -u dawn git pull --ff-only && sudo ./deploy/install.sh --update`.
 
 The UI update needs `/opt/dawn` to be a git checkout of `main`. An install made from a copied folder whose
@@ -667,10 +675,14 @@ set the tuner gain, poll the time sources, play a test tone):
 | *Diagnostics → System → Background tasks* warns | a background task raised; each one is in the journal with its traceback (`journalctl -u dawn-core \| grep "background task"`) |
 | *Update now* says "Not now" | an alarm, snooze or nap is on, or the next alarm is within `system.update_quiet_minutes` (60): try after it |
 | An update was rolled back | `/var/log/dawn-update.log` ends with `ROLLED BACK` and the reason (install failed, with the installer's own reason, or dawn-core did not report the new version healthy in 120 s); Dawn runs the previous version with the previous system files; `systemctl status dawn-update`; `/var/log/dawn-install.log` has the installer's whole run |
+| `/var/log/dawn-update.log` ends with `=== STOPPED` | the update was stopped (`systemctl stop dawn-update`, its 45-minute limit, a shutdown) and not rolled back. The line before says whether it had changed anything; if it had, `sudo /opt/dawn/deploy/install.sh --update` finishes it |
 | The installer ends with `FAILED` | its last lines say what failed, the usual causes and the command to run again; put the cause right and run that command: it goes on from what is already done. The whole run is in `/var/log/dawn-install.log` |
-| The installer says "another Dawn install or update is running" | one is (`systemctl status dawn-update`, `pgrep -af install.sh`): wait for it to finish and run it again |
+| The installer says "another Dawn install is running" or "an update started from the web page is running" | one is (`pgrep -af install.sh`, `systemctl status dawn-update`): wait for it to finish and run it again. An update that does not finish is stopped after 45 minutes; `sudo systemctl stop dawn-update` ends it at once, and the installer run after it installs over what it left |
 | The installer refuses the account `dawn` | `dawn` is a login account with sudo rights on this card (made in Raspberry Pi Imager): the web server would run with them. Log in as another user and remove it, or write the card again with another user name; `--allow-login-user` installs as it is |
 | The installer refuses `--data-device` | it says why: the partition is mounted, is a whole disk with partitions, or holds a filesystem that is not ext4 (`--format-data-device` erases that one), or files that are not Dawn's data (or, for a move, any files at all: name an empty one, or erase it with `sudo wipefs -a`). Nothing on it was changed |
+| The installer says Dawn's data was on a partition, `/var/lib/dawn` is not mounted now, and Dawn is left stopped | a move, or a mount, did not get to its end: started, Dawn would run on the copy on the SD card, with the alarms of the day the data moved off it. The fix it gives mounts the partition and starts Dawn (usually: run it again); it also says how to go on with the SD card's copy instead |
+| The installer warns that `/var/lib/dawn` is not mounted, or is left as it is | `/etc/fstab` names a disk that holds something other than Dawn's data (a line by `/dev/sdX` finds whichever disk has that name at boot): the warning names what is on it. Name the disk Dawn's data is on by its UUID in that line (`lsblk -f`), or move off it what is not Dawn's, and run it again |
+| The installer warns that changes on the SD card are hidden under the mount | Dawn ran on the copy on the SD card while its data partition was away (missing at boot), or the partition named holds Dawn's data from before: what was written to the SD card is still there, under the mount, and the warning says how to keep it (a backup made while it is unmounted, restored after) |
 | *Diagnostics → System → Logs* is empty | the `dawn` user reads the journal through one `sudo` rule from `/etc/sudoers.d/dawn`: re-run the installer; `sudo -u dawn sudo -n journalctl -u dawn-core -u dawn-dab -u dawn-timed -n 2000 --no-pager -o short-iso` must print the log |
 | A setting in `config.yaml` is ignored | *Diagnostics → System → Configuration*: a section that fails validation falls back to its defaults so dawn-core still starts; `dawn-core --check` prints the error |
 
