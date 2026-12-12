@@ -264,7 +264,7 @@ class SysInfoService(Service):
         armed = watchdog_armed()
         if armed and not cfg.system.watchdog and not self._watchdog_off_logged:
             self._watchdog_off_logged = True
-            log.warning("system.watchdog is off, but dawn-core.service has WatchdogSec: the keepalives are sent all the same (without them systemd restarts dawn-core every minute). To run without a watchdog, take WatchdogSec out of the unit.")
+            log.warning("system.watchdog is off, but dawn-core.service has WatchdogSec: the keepalives are sent all the same (without them systemd restarts dawn-core every minute). To run without a watchdog: sudo systemctl edit dawn-core, put WatchdogSec=0 under [Service], save, and sudo systemctl restart dawn-core (installs and updates leave that file as it is, unlike the unit).")
         if cfg.system.watchdog or armed:
             if feed:
                 sd_notify("WATCHDOG=1")

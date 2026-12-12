@@ -11,7 +11,8 @@ After a review of the installer against what Dawn uses at run time: what it inst
 machine that already has it, what it sets, and what it says when a step does not work. `deploy/install.sh` is
 rewritten around three rules. A run ends in one of three ways and says which. Every failure and warning says what
 does not work and what to do, and running the installer again is always the way on. A second run over a finished
-install writes nothing and restarts no sound.
+install writes none of the system files again, and restarts PipeWire only when its configuration changed; at its
+end it still restarts Dawn's services and the ones around them, as every run did, so what is playing stops then.
 
 ### Added
 - **The end of a run says how it went**: `installed` (exit status 0), `installed, with N warning(s)` (0; each
@@ -22,17 +23,38 @@ install writes nothing and restarts no sound.
 - **The installer checks that Dawn came up** (unless `--no-restart`, or where systemd is not running): it waits up
   to two minutes for dawn-core to answer `/api/health` with the alarm engine alive and the version just installed,
   on the port in `web.port`, and for dawn-timed, dawn-dab, dawn-face, chrony, NetworkManager, avahi, bluetooth,
-  nqptp and shairport-sync to be running. A unit that is not is a failure with its status and last log lines.
+  nqptp and shairport-sync to be running. dawn-core not coming up so is a failure; any of the others not running is
+  a warning, saying what does not work without it. Either way the unit's status and last log lines are shown.
 - **One install at a time** (`/run/dawn-install/lock`, in a directory only root can open): a second `install.sh`
-  says another is running and stops;
-  `dawn-update` (*Update now*) says so before it changes anything.
+  says another is running and stops. `dawn-update` (*Update now*) holds the same lock from before it changes
+  anything until its restarts, or its rollback, are done, so an install started by hand meanwhile changes nothing.
+- **A run goes on without its terminal, and Ctrl-C ends it with its summary.** A dropped SSH connection no longer
+  stops a run part way: it goes on to its end, all of it in `/var/log/dawn-install.log`. Ctrl-C (or a TERM) ends it
+  as `FAILED`, "interrupted", with the summary and the command to run again (exit status 130); the lock is held until
+  that is written, and the next run does again what this one left unfinished.
 - **`--format-data-device`**. `--data-device` formats a partition only when it is empty. One that holds ext4 is
   used as it is; one that holds another filesystem, a partition table, or is mounted is refused with the reason,
   unless `--format-data-device` says to erase it (a mounted one and a whole disk with partitions are refused even
-  then). What is in `/var/lib/dawn` is copied onto a newly formatted partition before it is mounted, so alarms and
-  settings come with it; `--data-image-mb` does the same. The fstab line names the filesystem by UUID and has
-  `nofail`, so a clock whose data partition has gone still boots; an existing line for `/var/lib/dawn` is left as it
-  is and a second one is never added.
+  then). The fstab line names the filesystem by UUID and has `nofail`, so a clock whose data partition has gone
+  still boots; a second line for `/var/lib/dawn` is never added.
+- **Dawn's data comes along onto a partition or an image of its own**: what is in `/var/lib/dawn` (alarms,
+  settings, stations) is copied onto it before `/var/lib/dawn` is mounted from it, with Dawn's services stopped
+  meanwhile and started again as soon as the data is in place, however the run ends. A copy that did not finish
+  (too little room, Ctrl-C, the power) is marked so on that filesystem and made again by the next run; it is never
+  mounted as Dawn's data, and a mount of it made by hand is a failure that says what to do. A partition that holds
+  Dawn's data already (a `dawn.db` at its top: kept from an earlier install) is used as it is; one that holds
+  anything else is refused, not handed to the `dawn` user. `--data-image-mb` makes the image under another name and
+  gives it its own only once the copy is complete.
+- **Moving Dawn's data to another partition**: `--data-device` naming another partition than the one in use copies
+  the data from the one in use (the copy on the SD card under it is as old as the first move), then puts the new
+  partition's line in the place of the old one in `/etc/fstab`, the file before kept as `/etc/fstab.dawn-bak`.
+  Should the new one not mount, the old one is mounted again and `/etc/fstab` put back. A partition that already
+  holds files is not moved onto.
+- **The fstab line an earlier Dawn wrote** (by device name and without `nofail`: a data partition missing at boot
+  stopped the Pi in emergency mode) is rewritten with `nofail`, `nosuid` and `nodev`, a partition by its UUID, and
+  the file before kept as `/etc/fstab.dawn-bak`. A line somebody else wrote is left as it is, with a warning and the
+  line to put in its place when it has no `nofail`. A line for `/var/lib/dawn` that is there but not mounted is
+  mounted, and what of Dawn is running is restarted on it.
 - **`--allow-login-user`**. A first install refuses an account called `dawn` that somebody logs in with (uid 1000
   or above, or in the `sudo` group: Raspberry Pi Imager makes one when asked to): the web server would run with
   that account's rights. The flag installs anyway; later runs warn.
@@ -69,7 +91,9 @@ install writes nothing and restarts no sound.
   run ends with `system files: N written, M already as they should be`. `config.txt` and `cmdline.txt` are
   rewritten only on a change, with the previous file kept beside them as `.dawn-bak`, and the run says a reboot
   is needed and for what. PipeWire and WirePlumber are restarted only when one of their files changed, journald
-  only when its drop-in did: an update no longer stops what is playing.
+  only when its drop-in did. (Dawn's own services, shairport-sync and the time and network services are still
+  restarted at the end of every run and every update.) `/etc/shairport-sync.conf` is written with the AirPlay name
+  in it, so it too is written only when that changes: it used to be written twice on every run.
 - **Packages**. `apt-get update` failing is not the end of a run when the packages are there. Each package apt does
   not know is named with what will not work without it; only one Dawn cannot run without stops the install. Added:
   `sudo`, `dnsmasq-base` (the setup hotspot), `wpasupplicant`, `polkitd`, `rfkill`, `python3-lgpio`, `liblgpio-dev`
@@ -80,7 +104,8 @@ install writes nothing and restarts no sound.
   extra on its own, with a warning naming what does not work without the one that failed.
 - **The web UI** is rebuilt when its sources or dependencies are newer than the bundle, not only when the bundle
   is missing. A build that fails is a failure of the run, not a line in the log; with `--update` it stops the run,
-  so `dawn-update` rolls back.
+  so `dawn-update` rolls back. Where it cannot be built (no npm, too little memory), the run says how to build it on
+  another computer and put it in place.
 - **chrony**: the file is checked with `chronyd -p` before it replaces the one in use; a GPS offset measured on
   this clock and written into the old file is carried over; the leap-second line is the one this chrony knows;
   `/etc/chrony/conf.d` and `sources.d` are read, so a local addition survives an update.
@@ -95,7 +120,8 @@ install writes nothing and restarts no sound.
   says so for the SDR library and welle-cli.
 - **The watchdog keepalive follows systemd, not only the setting**: dawn-core sends it whenever the unit has a
   watchdog armed (`WATCHDOG_USEC`), also with `system.watchdog: false`, and logs once that the setting is off.
-  With the setting off and the unit's `WatchdogSec=60`, systemd used to restart dawn-core every minute.
+  With the setting off and the unit's `WatchdogSec=60`, systemd used to restart dawn-core every minute. The log line
+  says how to switch the unit's watchdog off in a drop-in (`systemctl edit dawn-core`), which an update leaves alone.
 - *Diagnostics → System → Logs* reads the journal through one fixed `sudo` rule (`journalctl` for the three Dawn
   units, 2000 lines): units of a system account log to the system journal, which the `dawn` user cannot read, so
   the page was empty.
@@ -111,6 +137,9 @@ install writes nothing and restarts no sound.
 - The installer starts its work from `/`, with its own path made absolute: commands it runs as the `dawn` user keep
   the working directory, and started from root's home (which `dawn` may not enter) some of them failed.
 - Only a clear "up to date" keeps the web UI as it is: `sudo` failing was taken for "up to date" too.
+- `make deploy` copied the tree straight into `/opt/dawn` as the deploy user, who cannot write there (it is the
+  `dawn` user's). It copies it to `~/dawn-deploy` on the Pi and runs the installer from there, which puts it in
+  `/opt/dawn`, keeps its `.git` and restarts what it should (not the kiosk of a clock without a panel).
 
 ### Security
 A review of this release looked at what the `dawn` user (the web server's account), a device on the network, or a
@@ -152,9 +181,11 @@ runs at the next update. Closing that means a checkout owned by root; it is a ch
 
 ### Not tested on a clock
 Run in a container against the real `install.sh` with stand-ins for apt and systemd, real builds of the web UI and
-nqptp, a real dawn-core and real loop devices for the data-partition cases. Not run on a Pi: the RTC and I²C
-path, the effect of the WirePlumber seat setting, the restart of the dawn user's PipeWire, the journal through
-`sudo`, the restore of files on the FAT boot partition, and apt on Trixie and Bookworm themselves.
+nqptp, a real dawn-core and real loop devices for the data-partition cases (a copy that runs out of room, one cut
+off by Ctrl-C, a move, a move whose old mount is busy, old fstab lines), and a real terminal and `sudo` for Ctrl-C
+and a dropped connection. Not run on a Pi: the RTC and I²C path, the effect of the WirePlumber seat setting, the
+restart of the dawn user's PipeWire, the journal through `sudo`, the restore of files on the FAT boot partition,
+a USB disk that is slow to appear at boot, and apt on Trixie and Bookworm themselves.
 
 ## [0.8.0] - 2026-12-12
 

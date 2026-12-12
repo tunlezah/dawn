@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Set the AirPlay advertised name in /etc/shairport-sync.conf and restart shairport-sync.
-# Called by dawn-core via sudo (see deploy/sudoers/dawn), and by install.sh.
+# Called by dawn-core via sudo (see deploy/sudoers/dawn), when the name is changed in the web UI.
 #
 # The name is data from the web UI and this runs as root: nothing in it may become sed program text or end the
 # quoted string in the config file. So a quote, a backslash and every control character (a newline ends a sed
@@ -9,7 +9,8 @@
 # character, and tr, sed and the config file's reader would not agree on where characters begin.
 #
 #   dawn-airplay-name <name>
-#   DAWN_AIRPLAY_NO_RESTART=1 dawn-airplay-name <name>    write the name only (install.sh: it restarts later)
+# (install.sh puts the name in the file it installs itself: install-lib.sh, airplay_conf_with_name, which does what
+# this does, step for step)
 set -euo pipefail
 export LC_ALL=C
 name="${1:-Dawn}"
@@ -19,4 +20,4 @@ esc="$(printf '%s' "$name" | sed -e 's/[|&\\]/\\&/g')"
 conf=/etc/shairport-sync.conf
 [ -f "$conf" ] || exit 0
 sed -i -E "s|^(\s*name\s*=\s*)\"[^\"]*\"|\1\"${esc}\"|" "$conf"
-[ -n "${DAWN_AIRPLAY_NO_RESTART:-}" ] || systemctl try-restart shairport-sync.service
+systemctl try-restart shairport-sync.service

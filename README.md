@@ -214,16 +214,20 @@ does is listed under [Controls](#controls).
    does not work and how to put it right); or **FAILED**, with what failed, the usual causes and the command to run
    again. Running it again is always safe and goes on from what is already done. Before it says *installed* it
    waits for dawn-core to answer on its port with the alarm engine running, and checks the other services. The
-   whole run is in `/var/log/dawn-install.log`.
+   whole run is in `/var/log/dawn-install.log`. A dropped SSH connection does not stop a run (it goes on to its
+   end; read how it ended in the log), and Ctrl-C ends it with the same summary.
 
    Dawn runs as its own account, `dawn`, which the installer creates. If the SD card was written with a login user
    called `dawn` (Raspberry Pi Imager asks for a user name), use another name there: the first install refuses a
    `dawn` account that somebody logs in with, because the web server would run with that account's sudo rights
    (`--allow-login-user` installs anyway).
 
-   `--data-device /dev/…` puts `/var/lib/dawn` on a partition of its own: an empty one is formatted and the data
-   already there is moved onto it, one that holds ext4 is used as it is, and one that holds anything else is refused
-   unless `--format-data-device` says to erase it.
+   `--data-device /dev/…` puts `/var/lib/dawn` on a partition of its own, and Dawn's data (alarms, settings,
+   stations) is copied onto it, with Dawn stopped while it is: an empty partition is formatted; one that holds ext4
+   is used as it is when it is empty or holds Dawn's data from an earlier install, and refused when it holds other
+   files; one that holds anything else is refused unless `--format-data-device` says to erase it. Naming another
+   partition later moves the data there (the old one keeps its copy). A copy that did not finish is made again by
+   the next run.
 
    With the SHIM (default, `--audio shim`) the `config.txt` block gets `dtparam=audio=off`,
    `dtoverlay=hifiberry-dac` and `gpio=25=op,dh`; the mono filter chain
@@ -278,8 +282,10 @@ the 0–100 scale itself.
   (*Settings*, *Diagnostics → System*, a toast on the face). It does not start while an `install.sh` is running.
   It will not start during an alarm, a snooze or a nap, or within `system.update_quiet_minutes` (60) of the next
   alarm. Log in `/var/log/dawn-update.log`. The version shown there goes up with every merged PR.
-- From a laptop: `make deploy HOST=dawn.local` builds the web UI and rsyncs the repo. The files then differ from
-  `/opt/dawn`'s git commit, so the UI update refuses to fast-forward until they match `main` again.
+- From a laptop: `make deploy HOST=dawn.local` builds the web UI, copies the repository to `~/dawn-deploy` on the Pi
+  (as `DEPLOY_USER`, `pi` by default, who needs sudo there) and runs the installer from that copy, which puts it in
+  `/opt/dawn`. The files then differ from `/opt/dawn`'s git commit, so the UI update refuses to fast-forward until
+  they match `main` again.
 - On the Pi: `cd /opt/dawn && sudo -u dawn git pull --ff-only && sudo ./deploy/install.sh --update`.
 
 The UI update needs `/opt/dawn` to be a git checkout of `main`. An install made from a copied folder whose
@@ -664,7 +670,7 @@ set the tuner gain, poll the time sources, play a test tone):
 | The installer ends with `FAILED` | its last lines say what failed, the usual causes and the command to run again; put the cause right and run that command: it goes on from what is already done. The whole run is in `/var/log/dawn-install.log` |
 | The installer says "another Dawn install or update is running" | one is (`systemctl status dawn-update`, `pgrep -af install.sh`): wait for it to finish and run it again |
 | The installer refuses the account `dawn` | `dawn` is a login account with sudo rights on this card (made in Raspberry Pi Imager): the web server would run with them. Log in as another user and remove it, or write the card again with another user name; `--allow-login-user` installs as it is |
-| The installer refuses `--data-device` | it says why: the partition is mounted, is a whole disk with partitions, or holds a filesystem that is not ext4 (`--format-data-device` erases that one). Nothing on it was changed |
+| The installer refuses `--data-device` | it says why: the partition is mounted, is a whole disk with partitions, or holds a filesystem that is not ext4 (`--format-data-device` erases that one), or files that are not Dawn's data (or, for a move, any files at all: name an empty one, or erase it with `sudo wipefs -a`). Nothing on it was changed |
 | *Diagnostics → System → Logs* is empty | the `dawn` user reads the journal through one `sudo` rule from `/etc/sudoers.d/dawn`: re-run the installer; `sudo -u dawn sudo -n journalctl -u dawn-core -u dawn-dab -u dawn-timed -n 2000 --no-pager -o short-iso` must print the log |
 | A setting in `config.yaml` is ignored | *Diagnostics → System → Configuration*: a section that fails validation falls back to its defaults so dawn-core still starts; `dawn-core --check` prints the error |
 

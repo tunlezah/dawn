@@ -64,7 +64,7 @@ pkg_note() {
     cage|chromium|chromium-browser|fonts-dejavu-core) echo "the clock face cannot be shown on the panel";;
     logrotate) echo "/var/log/dawn-install.log and dawn-update.log grow without limit";;
     python3-systemd) echo "log lines reach the journal without their level";;
-    nodejs|npm) echo "the web UI cannot be built on this machine (ship it built: 'make deploy' from a laptop)";;
+    nodejs|npm) echo "the web UI cannot be built on this machine (one built on another computer can be put in place: the web UI step says how)";;
     *) echo "something Dawn uses is missing";;
   esac
 }
@@ -98,6 +98,48 @@ valid_git_ref() {
 }
 # fstab_line_for <fstab> <mount point>: the line that mounts there, comments left out ("" when none)
 fstab_line_for() { awk -v mp="$2" '$1 !~ /^#/ && $2 == mp { print; exit }' "$1" 2>/dev/null || true; }
+# fstab_with_line_for <fstab> <mount point> <line>: the file with its (first) line for that mount point replaced by the
+# line given, or with that line added at the end when there is none; every other line, comments too, as it was
+fstab_with_line_for() {
+  MP="$2" NEW="$3" awk '
+    !done && $1 !~ /^#/ && $2 == ENVIRON["MP"] { print ENVIRON["NEW"]; done = 1; next }
+    { print }
+    END { if (!done) print ENVIRON["NEW"] }
+  ' "$1"
+}
+# fstab_opts_missing <fstab line>: which of nofail, nosuid and nodev its options (the fourth field) lack, on one line
+fstab_opts_missing() {
+  local opts o missing=""
+  opts=",$(printf '%s\n' "$1" | awk '{ print $4 }'),"
+  for o in nofail nosuid nodev; do
+    case "$opts" in *",$o,"*) ;; *) missing="$missing $o";; esac
+  done
+  printf '%s\n' "${missing# }"
+}
+# airplay_conf_with_name <shairport-sync.conf> <name>: that file with the AirPlay name in it, as deploy/bin/dawn-airplay-name
+# writes it there: the same cleaning and quoting, byte by byte (a test holds the two to the same answer for every
+# name). The name comes from the config file, which the dawn user writes, and install.sh runs as root: nothing in it
+# may become sed program text or end the quoted string (dawn-airplay-name says how each step sees to that).
+airplay_conf_with_name() (
+  export LC_ALL=C
+  name="$(printf '%s' "$2" | tr -d '"\\' | tr -d '\000-\037\177')"
+  [ -n "$name" ] || name=Dawn
+  esc="$(printf '%s' "$name" | sed -e 's/[|&\\]/\\&/g')"
+  sed -E "s|^(\s*name\s*=\s*)\"[^\"]*\"|\1\"${esc}\"|" "$1"
+)
+# holds_dawns_data <directory>: status 0 when what is at its top is Dawn's data: a dawn.db, or nothing but what an
+# install puts there before Dawn first starts (media, logos, sdr-lib-warning; apt-pkgs.sha256 before 0.9). The
+# lost+found of a filesystem and the marks of a copy (.dawn-copy-*) are no part of it.
+holds_dawns_data() {
+  [ -f "$1/dawn.db" ] && return 0
+  [ -z "$(find "$1" -mindepth 1 -maxdepth 1 ! -name lost+found ! -name '.dawn-copy-*' ! -name media ! -name logos ! -name sdr-lib-warning ! -name apt-pkgs.sha256 -print -quit)" ]
+}
+# fstab_old_dawn_line <fstab line>: status 0 when it is, word for word, a line that Dawn before 0.9 wrote for its data
+# (a device, by the name it was given, or the image), and so one the installer may bring up to date itself
+fstab_old_dawn_line() {
+  [[ "$1" =~ ^[^[:space:]#]+\ /var/lib/dawn\ ext4\ defaults,noatime,data=journal\ 0\ 2$ ]] \
+    || [ "$1" = "/var/dawn-data.img /var/lib/dawn ext4 loop,defaults,noatime,data=journal 0 2" ]
+}
 
 # ---------------------------------------------------------------------------
 # Boot configuration

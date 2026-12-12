@@ -290,9 +290,6 @@ def test_the_airplay_name_script_treats_the_name_as_data(tmp_path: Path) -> None
     assert 'name = "Dawn";' in run_airplay_name(tmp_path, "")[1]
     assert 'name = "Dawn";' in run_airplay_name(tmp_path, '"\\\n')[1]
     assert (tmp_path / "lab" / "systemctl.log").read_text().splitlines() == ["try-restart shairport-sync.service"]
-    # install.sh asks for the name only: it restarts shairport-sync itself, once, at its end
-    r, line, _ = run_airplay_name(tmp_path, "Quiet", DAWN_AIRPLAY_NO_RESTART="1")
-    assert r.returncode == 0 and 'name = "Quiet";' in line and not (tmp_path / "lab" / "systemctl.log").exists()
     # bytes that are no text at all, in locales where a backslash can be half a character: still data, whatever the
     # locale of the caller (the script works byte by byte)
     raws = [b"caf\xe9|;e touch $MARK;#", b"\x81\\|;e touch $MARK;#", b"\x95\\&\\1|e touch $MARK", b"\xff\xfe|;e touch $MARK\n#", b"\xc2\x85|;e touch $MARK"]
@@ -304,38 +301,41 @@ def test_the_airplay_name_script_treats_the_name_as_data(tmp_path: Path) -> None
             assert other_lines(tmp_path / "lab" / "shairport-sync.conf") == before, (raw, locale)
 
 
-def install_sh_name_script(config: Path, airplay_name: Path, tmp: Path) -> str:
+def install_sh_name_script(config: Path, out: Path, tmp: Path, capture: bool = False) -> str:
     """The lines of install.sh that read the settings out of config.yaml (through dawn-core's own reader, as the
-    dawn user) and the ones that hand the name to dawn-airplay-name, as they stand in the file, made to run on
-    `config` and `airplay_name` in place of the installed ones. What the installer's helpers are is in the first
-    lines: `as_dawn` runs the command as it is (no dawn user here), `warn` prints."""
+    dawn user) and the one that installs shairport-sync.conf with the AirPlay name in it, as they stand in the file,
+    made to run on `config` and to write `out` in place of /etc/shairport-sync.conf. What the installer's helpers are
+    is in the first lines: `as_dawn` runs the command as it is (no dawn user here), `warn` prints, `put_gen` writes
+    what the command prints to `out`. With `capture`, airplay_conf_with_name records the arguments it is given
+    (in got and argc, beside `out`) instead."""
     text = (ROOT / "deploy" / "install.sh").read_text()
     read = re.search(r"^CFG_HOSTNAME=.*?^read_config$", text, re.S | re.M)
-    hand = re.search(r"^DAWN_AIRPLAY_NO_RESTART=1 /usr/local/bin/dawn-airplay-name \"\$CFG_AIRPLAY\"[^\n]*\n[ \t]*\|\| warn [^\n]*$", text, re.M)
-    assert read and hand, "install.sh no longer reads the name through dawn_core.config.get and sets it through dawn-airplay-name"
+    hand = re.search(r'^put_gen 0644 /etc/shairport-sync.conf airplay_conf_with_name "\$D/shairport-sync/shairport-sync.conf" "\$CFG_AIRPLAY"$', text, re.M)
+    assert read and hand, "install.sh no longer reads the name through dawn_core.config.get and installs it through airplay_conf_with_name"
     assert "dawn_core.config.get" in read.group(0) and " -I " in read.group(0)
     # the name is used in one place, as one quoted argument: not in a message, nor in a command somebody is told to run...
-    assert len(re.findall(r"\$\{?CFG_AIRPLAY\b", text)) == 1 and '/usr/local/bin/dawn-airplay-name "$CFG_AIRPLAY"' in text
+    assert len(re.findall(r"\$\{?CFG_AIRPLAY\b", text)) == 1
     assert all(m.startswith('"$CFG_HOSTNAME"') for m in re.findall(r'.\$\{?CFG_HOSTNAME\b.', text))  # the hostname: quoted, each time
     # ...and nothing read out of the config file is spliced into a sed program, or read with grep, sed or awk at all
     assert not re.search(r"sed [^\n]*\$\(grep[^\n]*config\.yaml", text)
     assert not re.search(r"\b(grep|awk)\b[^\n|]*(\$CONFIG\b|config\.yaml)", text)
+    record = "airplay_conf_with_name() { printf '%s' \"$2\" >\"$(dirname \"$OUT\")/got\"; printf '%s' \"$#\" >\"$(dirname \"$OUT\")/argc\"; }\n"
     prelude = f"""set -Eeuo pipefail
 . {shlex.quote(str(ROOT / "deploy" / "install-lib.sh"))}
 as_dawn() {{ "$@"; }}
 warn() {{ printf 'WARN: %s\\n' "$1" >&2; }}
-PY={shlex.quote(sys.executable)} CONFIG={shlex.quote(str(config))} TMP={shlex.quote(str(tmp))} DAWN_USER=dawn CFG_PORT=8080
+put_gen() {{ shift 2; "$@" >"$OUT"; }}
+{record if capture else ""}PY={shlex.quote(sys.executable)} CONFIG={shlex.quote(str(config))} TMP={shlex.quote(str(tmp))} DAWN_USER=dawn CFG_PORT=8080
+D={shlex.quote(str(ROOT / "deploy"))} OUT={shlex.quote(str(out))}
 """
-    return prelude + read.group(0) + "\n" + hand.group(0).replace("/usr/local/bin/dawn-airplay-name", shlex.quote(str(airplay_name))) + "\n"
+    return prelude + read.group(0) + "\n" + hand.group(0) + "\n"
 
 
 @needs_shell
 def test_install_sh_hands_the_name_over_as_an_argument(tmp_path: Path) -> None:
     lab = tmp_path / "lab"
     lab.mkdir()
-    (lab / "capture").write_text('#!/bin/sh\nprintf "%s" "$1" >"$(dirname "$0")/got"\nprintf "%s" "$#" >"$(dirname "$0")/argc"\n')
-    (lab / "capture").chmod(0o755)
-    script = install_sh_name_script(lab / "config.yaml", lab / "capture", lab)
+    script = install_sh_name_script(lab / "config.yaml", lab / "shairport-sync.conf", lab, capture=True)
     marker = lab / "pwned"
 
     def run() -> subprocess.CompletedProcess[str]:
@@ -346,11 +346,11 @@ def test_install_sh_hands_the_name_over_as_an_argument(tmp_path: Path) -> None:
         (lab / "config.yaml").write_text(dump_config(DawnConfig.model_validate({"general": {"name": name}})))
         r = run()
         assert r.returncode == 0 and "WARN" not in r.stderr, (name, r.stderr)
-        assert (lab / "got").read_text() == name and (lab / "argc").read_text() == "1", name
+        assert (lab / "got").read_text() == name and (lab / "argc").read_text() == "2", name  # the template, and the name
         # ...unless AirPlay has a name of its own (before 0.9 the installer put the clock's name back over it)
         (lab / "config.yaml").write_text(dump_config(DawnConfig.model_validate({"general": {"name": "Clock"}, "airplay": {"name": name}})))
         r = run()
-        assert r.returncode == 0 and (lab / "got").read_text() == name and (lab / "argc").read_text() == "1", (name, r.stderr)
+        assert r.returncode == 0 and (lab / "got").read_text() == name and (lab / "argc").read_text() == "2", (name, r.stderr)
         assert not marker.exists(), f"the name {name!r} ran a command"
     (lab / "config.yaml").write_text("version: 2\n")  # no name at all
     assert run().returncode == 0 and (lab / "got").read_text() == "Dawn"
@@ -361,8 +361,8 @@ def test_install_sh_hands_the_name_over_as_an_argument(tmp_path: Path) -> None:
 @needs_shell
 def test_install_sh_with_a_hand_edited_config_file(tmp_path: Path) -> None:
     """A config.yaml edited by hand (or by the dawn user, who owns it) goes through the real lines of install.sh and
-    the real dawn-airplay-name, as root does at every install: whatever the file holds stays data all the way, and
-    a file that cannot be read stops nothing."""
+    the real airplay_conf_with_name, as root does at every install: whatever the file holds stays data all the way,
+    and a file that cannot be read stops nothing."""
     before = other_lines(SHAIRPORT_CONF)
     single, double = "'", '"'
     raw_lines = ["  name: x|;e touch $MARK;#", '  name: "x\\"|;e touch $MARK;#"', "  name: 'x\\|;e touch $MARK;#'", '  name: "a\\nb|;e touch $MARK;#"',
@@ -376,7 +376,7 @@ def test_install_sh_with_a_hand_edited_config_file(tmp_path: Path) -> None:
             script, conf, marker = airplay_lab(tmp_path)
             cfg = script.parent / "config.yaml"
             cfg.write_text(f"version: 2\n{section}:\n{raw}\n  enabled: true\n" if section == "airplay" else f"version: 2\ngeneral:\n{raw}\n  timezone: UTC\n")
-            text = install_sh_name_script(cfg, script, script.parent)
+            text = install_sh_name_script(cfg, conf, script.parent)
             env = {**os.environ, "PATH": f"{script.parent}:{os.environ['PATH']}", "MARK": str(marker)}
             r = subprocess.run(["bash", "-c", text], env=env, capture_output=True, text=True, timeout=60, cwd=script.parent)
             assert r.returncode == 0, (raw, r.stderr)
@@ -385,6 +385,27 @@ def test_install_sh_with_a_hand_edited_config_file(tmp_path: Path) -> None:
             assert other_lines(conf) == before, raw
             # install.sh restarts shairport-sync itself, with the other services at its end: not here as well
             assert not (script.parent / "systemctl.log").exists(), raw
+
+
+@needs_shell
+def test_install_sh_puts_the_name_in_as_dawn_airplay_name_does(tmp_path: Path) -> None:
+    """install.sh installs shairport-sync.conf with the name in it (install-lib.sh, airplay_conf_with_name), and
+    dawn-airplay-name puts a name in the installed file when it is changed in the web UI: two copies of the same
+    cleaning and quoting, which must give the same file for every name, a payload or bytes that are no text at all,
+    whatever the caller's locale."""
+    names: list[str | bytes] = [*GOOD_NAMES, *BAD_NAMES, "", '"\\\n', 'Bedroom|;e touch "$MARK";#', "x|e touch $MARK\n", "a\\\ne touch $MARK\n#",
+                                '";\nrun_this_before_play_begins = "/bin/touch $MARK', "pipe|pipe", "a & b", "&&&", "-n", "--help",
+                                b"caf\xe9|;e touch $MARK;#", b"\x81\\|;e touch $MARK;#", b"\x95\\&\\1|e touch $MARK", b"\xff\xfe|;e touch $MARK\n#"]
+    for name in names:
+        for locale in ("C", "C.UTF-8", "ja_JP.SJIS"):
+            env = {**os.environ, "LC_ALL": locale, "LANG": locale}
+            r, _, marker = run_airplay_name(tmp_path, name, LC_ALL=locale, LANG=locale)
+            assert r.returncode == 0, (name, r.stderr)
+            by_script = (tmp_path / "lab" / "shairport-sync.conf").read_bytes()
+            mine = subprocess.run(["bash", "-c", '. "$0"; airplay_conf_with_name "$1" "$2"', str(ROOT / "deploy" / "install-lib.sh"), str(SHAIRPORT_CONF), name],
+                                  env={**env, "MARK": str(marker)}, capture_output=True, timeout=30)
+            assert mine.returncode == 0 and mine.stdout == by_script, (name, locale, mine.stderr)
+            assert not marker.exists(), name
 
 
 # ---- DAWN-03: settings that belong to the install -------------------------------------------------------------------

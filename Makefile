@@ -5,7 +5,6 @@ PY := $(VENV)/bin/python
 PIP := $(VENV)/bin/pip
 HOST ?= dawn.local
 DEPLOY_USER ?= pi
-DEPLOY_DIR ?= /opt/dawn
 
 .PHONY: help setup web-build sim test e2e screenshots lint gen-config deploy clean
 
@@ -47,9 +46,11 @@ lint: ## Ruff + tsc
 gen-config: ## Regenerate config/config.example.yaml from the schema
 	$(PY) scripts/gen_example_config.py
 
-deploy: web-build ## rsync the repo to the Pi and restart services (HOST=dawn.local)
-	rsync -az --delete --exclude .git --exclude node_modules --exclude .venv --exclude var --exclude '__pycache__' ./ $(DEPLOY_USER)@$(HOST):$(DEPLOY_DIR)/
-	ssh $(DEPLOY_USER)@$(HOST) 'cd $(DEPLOY_DIR) && sudo ./deploy/install.sh --update && sudo systemctl restart dawn-core dawn-timed dawn-face'
+# /opt/dawn is the dawn user's: the tree goes to the deploy user's home, and the installer, run from there, puts it in
+# /opt/dawn (keeping its .git) and restarts what it changed
+deploy: web-build ## copy the repo to the Pi and install it there (HOST=dawn.local, DEPLOY_USER=pi)
+	rsync -az --delete --exclude .git --exclude node_modules --exclude .venv --exclude var --exclude '__pycache__' ./ $(DEPLOY_USER)@$(HOST):dawn-deploy/
+	ssh $(DEPLOY_USER)@$(HOST) 'sudo ./dawn-deploy/deploy/install.sh --update --no-web'
 
 clean:
 	rm -rf web/dist var core/build dawn-timed/build sim/build

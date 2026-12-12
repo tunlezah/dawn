@@ -37,12 +37,6 @@ INSTALL_FAILURE="${DAWN_INSTALL_FAILURE:-/run/dawn-install.failure}"  # install.
 INSTALL_LOCK="${DAWN_INSTALL_LOCK_FILE:-/run/dawn-install/lock}"  # held by a running install.sh (root's directory)
 BEFORE="" AFTER="" WANT="" SNAP_OK=0
 
-# Under systemd the unit appends stdout to the log itself; run by hand (or by the tests) the script does it
-if [ -z "${DAWN_UPDATE_LOG_BY_SYSTEMD:-}" ]; then
-  mkdir -p "$(dirname "$LOG")" 2>/dev/null || true
-  exec > >(tee -a "$LOG") 2>&1
-fi
-
 version_of() { sed -n 's/^__version__ = "\(.*\)"/\1/p' "$DAWN_DIR/core/dawn_core/__init__.py" 2>/dev/null; }
 
 # The result goes into the dawn user's directory, where this (root) must never open a name: a link the dawn user put
@@ -197,6 +191,34 @@ rollback() {
   exit 1
 }
 
+# One install or update at a time, and this one holds the lock from before the code moves until after the restarts
+# or the rollback: an install.sh started by hand meanwhile says another is running and changes nothing (checked once
+# at the start and not held, an install started during the fetch had this update roll back the code, the system
+# files and the venv under it). The install.sh this runs is the lock's holder (DAWN_INSTALL_LOCK=held), as is
+# install.sh's own run under flock. flock holds it, not this shell: nothing started from here inherits it.
+if [ "${DAWN_INSTALL_LOCK:-}" != held ]; then
+  install -d -m 0700 "$(dirname "$INSTALL_LOCK")" 2>/dev/null || true
+  rc=0
+  DAWN_INSTALL_LOCK=held flock -n -o -E 75 "$INSTALL_LOCK" "$BASH" "$0" "$@" || rc=$?
+  case "$rc" in
+    0|1) exit "$rc";;  # the update's own ending, logged and written by it
+    75) msg="an install is running on this machine (deploy/install.sh, started by hand?): update again when it has finished"
+        write_result failed "an install is already running";;
+    6[4-9]|7[0-4]) msg="the install lock ($INSTALL_LOCK) could not be taken (flock ended with status $rc): nothing was changed"
+       write_result failed "the install lock could not be taken";;
+    *) msg="the update ended with status $rc, without saying how (stopped by a signal?): see the lines above; dawn-core says which version it runs at /api/health"
+       write_result failed "the update was stopped (status $rc)";;
+  esac
+  { echo "=== dawn-update $(date -Is) ==="; echo "$msg"; } | if [ -z "${DAWN_UPDATE_LOG_BY_SYSTEMD:-}" ]; then tee -a "$LOG"; else cat; fi
+  exit 1
+fi
+
+# Under systemd the unit appends stdout to the log itself; run by hand (or by the tests) the script does it
+if [ -z "${DAWN_UPDATE_LOG_BY_SYSTEMD:-}" ]; then
+  mkdir -p "$(dirname "$LOG")" 2>/dev/null || true
+  exec > >(tee -a "$LOG") 2>&1
+fi
+
 # The branch: the argument, else the one line of update.env that is exactly DAWN_UPDATE_BRANCH=<branch name>.
 # Anything else in that file is ignored. A name is ASCII letters, digits and . _ / - (at most 100), does not start
 # with one of . / - and holds no "..": it is handed to git, where a leading - would be read as an option.
@@ -220,15 +242,6 @@ fi
 
 echo "=== dawn-update $(date -Is) branch=$BRANCH ==="
 cd "$DAWN_DIR" || { echo "no $DAWN_DIR"; write_result failed "no $DAWN_DIR"; exit 1; }
-# An install.sh somebody is running by hand holds this lock. Found out now, nothing has been changed; found out by
-# this update's own install.sh, the code would already have moved and been rolled back under the other install.
-# (75 is flock's answer for "held"; anything else, a lock file that cannot be opened for one, is not that.)
-flock -n -E 75 "$INSTALL_LOCK" true 2>/dev/null
-if [ $? -eq 75 ]; then
-  echo "an install is running on this machine (deploy/install.sh, started by hand?): update again when it has finished"
-  write_result failed "an install is already running"
-  exit 1
-fi
 git config --system --get-all safe.directory 2>/dev/null | grep -qxF "$DAWN_DIR" || git config --system --add safe.directory "$DAWN_DIR" 2>/dev/null || true
 [ -d .git ] || { echo "$DAWN_DIR is not a git checkout; reinstall from a clone of $DAWN_REPO"; write_result failed "not a git checkout"; exit 1; }
 if ! git remote get-url origin >/dev/null 2>&1; then

@@ -87,7 +87,7 @@ async def test_check_reports_unrelated_history(github: Path, tmp_path: Path, mon
 
 
 # ---- the dawn-update script ------------------------------------------------------
-def run_dawn_update(install: Path, tmp_path: Path, repo_url: Path, *, health: str = "follow", face: str = "enabled") -> subprocess.CompletedProcess[str]:
+def run_dawn_update(install: Path, tmp_path: Path, repo_url: Path, *, health: str = "follow", face: str = "enabled", lock: str = "") -> subprocess.CompletedProcess[str]:
     """dawn-update with sudo, systemctl and curl stubbed: systemctl records each call that does something (in order)
     in calls.log and answers `is-enabled` with `face`, and curl answers /api/health with the version in the checkout
     ("follow"), an old version ("stale") or nothing ("down")."""
@@ -111,7 +111,7 @@ def run_dawn_update(install: Path, tmp_path: Path, repo_url: Path, *, health: st
            "DAWN_UPDATE_LOG": str(tmp_path / "update.log"), "DAWN_HEALTH_WAIT_S": "2", "DAWN_UPDATE_RESULT": str(tmp_path / "result.json"),
            "DAWN_SHARE": str(tmp_path / "share"), "DAWN_UPDATE_SNAPSHOT_DIR": str(tmp_path / "snapshot"), "DAWN_FS_ROOT": str(tmp_path / "root"),
            "DAWN_INSTALL_FAILURE": str(tmp_path / "install.failure"), "DAWN_UPDATE_ENV": str(tmp_path / "update.env"),
-           "DAWN_INSTALL_LOCK_FILE": str(tmp_path / "install.lock")}
+           "DAWN_INSTALL_LOCK_FILE": lock or str(tmp_path / "install.lock")}
     return subprocess.run(["bash", str(ROOT / "deploy/bin/dawn-update"), "main"], env=env, capture_output=True, text=True, timeout=60)
 
 
@@ -340,6 +340,34 @@ def test_dawn_update_waits_its_turn_behind_an_install_run_by_hand(github: Path, 
     assert json.loads((tmp_path / "result.json").read_text())["message"] == "an install is already running"
     r = run_dawn_update(install, tmp_path, tmp_path / "github.git")  # and when it has finished
     assert r.returncode == 0 and "(version 0.2.0)" in r.stdout, r.stdout
+
+
+def test_dawn_update_holds_the_install_lock_until_it_is_done(github: Path, tmp_path: Path) -> None:
+    """The sceptical review of 0.9.0: dawn-update only looked at the lock once, so an install.sh started by hand during
+    the fetch ran beside the update, which then rolled the code, the system files and the venv back under it. Now the
+    update holds the lock from the start to its end, and the install.sh it runs is the holder (it does not wait)."""
+    install = tmp_path / "opt-dawn"
+    subprocess.run(["git", "clone", "-q", str(tmp_path / "github.git"), str(install)], check=True)
+    seen = tmp_path / "seen-by-install"
+    (github / "deploy/install.sh").write_text(
+        '#!/bin/sh\necho "install.sh $*"\n'
+        f'flock -n -E 75 "$DAWN_INSTALL_LOCK_FILE" true; echo "lock=$? holder=$DAWN_INSTALL_LOCK" >"{seen}"\n')
+    push_new_version(github, "0.2.0")
+    r = run_dawn_update(install, tmp_path, tmp_path / "github.git")
+    assert r.returncode == 0, r.stdout
+    assert seen.read_text().strip() == "lock=75 holder=held"  # held by the update while its install.sh ran
+    assert subprocess.run(["flock", "-n", "-E", "75", str(tmp_path / "install.lock"), "true"]).returncode == 0  # and let go
+
+
+def test_an_update_that_cannot_take_the_lock_changes_nothing_and_says_so(github: Path, tmp_path: Path) -> None:
+    install = tmp_path / "opt-dawn"
+    subprocess.run(["git", "clone", "-q", str(tmp_path / "github.git"), str(install)], check=True)
+    before = git(install, "rev-parse", "HEAD")
+    push_new_version(github, "0.2.0")
+    r = run_dawn_update(install, tmp_path, tmp_path / "github.git", lock="/proc/nonexistent/install.lock")
+    assert r.returncode == 1 and "could not be taken (flock ended with status 66): nothing was changed" in r.stdout, r.stdout
+    assert git(install, "rev-parse", "HEAD") == before and systemctl_calls(tmp_path) == []
+    assert json.loads((tmp_path / "result.json").read_text())["message"] == "the install lock could not be taken"
 
 
 def test_dawn_update_does_not_start_the_kiosk_of_a_clock_without_a_panel(github: Path, tmp_path: Path) -> None:

@@ -78,6 +78,9 @@ HERE="$(cd "$(dirname "$SELF")/.." && pwd)"
 # Out of the directory it was started from: the commands run as the dawn user (sudo -u keeps the working directory)
 # would otherwise start in one that user may not enter (root's home, say), and some (find) then fail.
 cd /
+# A dropped SSH connection (SIGHUP) does not cut an install short: it goes on to its end, which is in its log
+# (/var/log/dawn-install.log). Everything started from here inherits this, flock (which holds the lock) among them.
+trap '' HUP
 
 usage() { sed -n '2,/^set -/{s/^# \{0,1\}//p}' "$SELF"; }
 bad_usage() { echo "$1 (see: $SELF --help)" >&2; exit 2; }
@@ -132,7 +135,14 @@ done
 if [ "${DAWN_INSTALL_LOCK:-}" != held ]; then
   install -d -m 0700 -o root -g root "$LOCK_DIR" || { echo "$LOCK_DIR could not be made (is /run full or read-only?)" >&2; exit 1; }
   rc=0
-  DAWN_INSTALL_LOCK=held flock -n -o -E 75 "$LOCK_DIR/lock" "$BASH" "$SELF" "$@" || rc=$?
+  if env --default-signal=INT true 2>/dev/null; then
+    # Ctrl-C (or TERM) reaches every process of the run, flock among them. flock does not end for either: it holds the
+    # lock until the run has ended, and so does sudo, which shows the run's summary until then. The run itself gets
+    # both back (from env), and ends with that summary.
+    ( trap '' INT TERM; export DAWN_INSTALL_LOCK=held; exec flock -n -o -E 75 "$LOCK_DIR/lock" env --default-signal=INT,TERM "$BASH" "$SELF" "$@" ) || rc=$?
+  else
+    DAWN_INSTALL_LOCK=held flock -n -o -E 75 "$LOCK_DIR/lock" "$BASH" "$SELF" "$@" || rc=$?
+  fi
   if [ "$rc" -eq 75 ]; then
     echo "another Dawn install or update is running. Wait for it to finish (tail -f $LOG, or /var/log/dawn-update.log for an update from the web page), then run this again:" >&2
     echo "  sudo $SELF$ORIG_ARGS" >&2
@@ -145,7 +155,10 @@ fi
 # What a run reports: steps, warnings, failures, and how it ended
 # ---------------------------------------------------------------------------
 mkdir -p "$(dirname "$LOG")"
-exec > >(tee -a "$LOG") 2>&1
+# The log is written by a tee that Ctrl-C (which reaches every process of the run) and a hang-up do not stop, and
+# that goes on into the log when the terminal is gone (-p): the run's last lines, which say how it ended and what it
+# left, reach the log and the screen.
+exec > >(trap '' INT TERM; exec tee -p -a "$LOG") 2>&1
 TEE_PID=$!
 RUN_STAMP="$(date -Is)"
 WARNINGS=() FAILURES=() REBOOT_WHY=() MANAGED=() CREATED_NOW=() CHANGED=()
@@ -170,9 +183,17 @@ die() { FATAL="$1"; FATAL_FIX="${2:-$STEP_HINT}"; exit 1; }
 on_error() {
   local rc="$1" line="$2" cmd="$3"
   [ "$BASH_SUBSHELL" -eq 0 ] || return 0  # a subshell's failure is reported once, by the line that ran the subshell
+  # Ctrl-C (or kill) reaches the command running now as well, and its end can be seen here before this shell's own
+  # trap for the signal runs: that end is the interruption, not a failure of the command
+  case "$rc" in 130|143) interrupted;; esac
   FATAL="the command \`$cmd\` ended with status $rc (deploy/install.sh line $line)"
   FATAL_FIX="$STEP_HINT"
   exit 1
+}
+interrupted() {
+  FATAL="interrupted (Ctrl-C, or the run was told to stop)"
+  FATAL_FIX="run it again when ready: what this run left unfinished is done again"
+  exit 130
 }
 write_manifest() {  # the lists dawn-update's rollback works from; an entry stays once it is there
   [ "${#MANAGED[@]}" -gt 0 ] || return 0
@@ -182,10 +203,17 @@ write_manifest() {  # the lists dawn-update's rollback works from; an entry stay
 }
 finish() {
   local rc=$? i host
-  trap - EXIT ERR INT TERM HUP
+  trap - EXIT ERR
+  trap '' INT TERM  # this is the end: a second Ctrl-C does not cut the summary off
   set +e
   write_manifest
   [ -n "$TMP" ] && rm -rf "$TMP"
+  # A run that ended while Dawn's data was being copied (see copy_data_onto): the copy's mount goes, and what was
+  # stopped for the copy starts again, on the data it ran on before (the next run makes the copy again)
+  if [ -n "$STAGE" ]; then
+    if umount "$STAGE" 2>/dev/null; then rmdir "$STAGE" 2>/dev/null; else echo "note: $STAGE, where the copy was being made, is still mounted (sudo umount $STAGE)"; fi
+  fi
+  start_after_data
   if [ "$rc" -eq 0 ] && [ "${#FAILURES[@]}" -gt 0 ]; then rc=1; fi
   rm -f "$FAILURE_NOTE"
   if [ "$rc" -ne 0 ]; then printf '%s\n' "${FATAL:-${FAILURES[0]:-it stopped in the step \"$STEP\"}}" | head -n 1 | cut -c1-300 >"$FAILURE_NOTE"; fi
@@ -229,9 +257,17 @@ finish() {
   for _ in $(seq 1 50); do kill -0 "$TEE_PID" 2>/dev/null || break; sleep 0.1; done
   exit "$rc"
 }
+STAGE="" STOPPED_FOR_DATA=()  # see copy_data_onto; finish() needs them from here on
+# start_after_data: what stop_for_data stopped is started again, as soon as Dawn's data is in place or the run ends
+start_after_data() {
+  [ "${#STOPPED_FOR_DATA[@]}" -gt 0 ] || return 0
+  if systemctl start "${STOPPED_FOR_DATA[@]}"; then echo "${STOPPED_FOR_DATA[*]}, stopped while Dawn's data was put in place, started again"
+  else warn "${STOPPED_FOR_DATA[*]}, stopped while Dawn's data was put in place, did not start again: no alarm rings until dawn-core runs" "sudo systemctl start ${STOPPED_FOR_DATA[*]}; journalctl -u dawn-core says why it does not"; fi
+  STOPPED_FOR_DATA=()
+}
 trap finish EXIT
 trap 'on_error "$?" "$LINENO" "$BASH_COMMAND"' ERR
-trap 'FATAL="interrupted"; FATAL_FIX="nothing is left half-written: run it again when ready"; exit 130' INT TERM HUP
+trap interrupted INT TERM
 echo "=== Dawn install $RUN_STAMP args:${ORIG_ARGS:- (none)} ==="
 
 TMP="$(mktemp -d /run/dawn-install.XXXXXX)"
@@ -430,60 +466,165 @@ INSTALLED_VERSION="$(sed -n 's/^__version__ = "\(.*\)"/\1/p' "$HERE/core/dawn_co
 mkdir -p "$DATA_MP" /etc/dawn
 # nosuid,nodev: nothing on Dawn's data needs either, and the dawn user writes all of it
 DATA_OPTS="defaults,noatime,nosuid,nodev,data=journal,nofail,x-systemd.device-timeout=30s"
-STOPPED_FOR_DATA=0
+# While Dawn's data is copied onto a filesystem of its own, a marker at the top of that filesystem says how far the copy
+# got: $UNFINISHED is put there before the first file is copied, and becomes $COPIED once the last one is on the disk.
+# $COPIED goes once $DATA_MP is mounted from that filesystem for good (adopt_copy). Found by a later run on a filesystem
+# not mounted there, either one says that the copy is not Dawn's data: it did not finish (too little space, Ctrl-C, the
+# power), or it did and Dawn went on with the data it had, so the copy is older. Either way the copy is made again.
+UNFINISHED=.dawn-copy-unfinished COPIED=.dawn-copy-complete
 blk() {  # blk <TYPE|PTTYPE|UUID> <device or image>: what blkid finds there ("" for nothing); status 1 when it cannot tell
   local out rc=0
   out="$(blkid -p -o value -s "$1" "$2" 2>/dev/null)" || rc=$?
   case "$rc" in 0|2) printf '%s' "$out";; *) return 1;; esac
 }
-# copy_data_onto <device or image> [<mount options>]: when the filesystem there is empty, what is in $DATA_MP now
-# (alarms, settings, stations: on the SD card) is copied onto it. One that already holds files is used as it is.
-copy_data_onto() {
-  local dev="$1" stage n
-  [ -n "$(ls -A "$DATA_MP" 2>/dev/null)" ] || return 0
-  stage="$(mktemp -d /run/dawn-data.XXXXXX)"
-  if ! mount -o "nosuid,nodev${2:+,$2}" "$dev" "$stage"; then rmdir "$stage"; die "the filesystem on $dev does not mount" "dmesg | tail shows why; sudo fsck $dev checks it"; fi
-  n="$(find "$stage" -mindepth 1 -maxdepth 1 ! -name lost+found | wc -l)"
-  if [ "$n" -eq 0 ]; then
-    echo "copying Dawn's data (alarms, settings, stations) from the SD card onto $dev"
-    if [ "$SYSTEMD_UP" -eq 1 ]; then systemctl stop dawn-core dawn-timed dawn-dab 2>/dev/null || true; STOPPED_FOR_DATA=1; fi
-    # copied by the dawn user, whose files these are: root copying a tree the dawn user can change while it is being
-    # copied could be led (a directory swapped for a link) into copying root's own files, which are then dawn's
-    chown "$DAWN_USER:$DAWN_USER" "$stage"
-    if ! as_dawn cp -a "$DATA_MP"/. "$stage"/; then umount "$stage"; rmdir "$stage"; die "copying $DATA_MP onto $dev failed (cp's message above names the file); $DATA_MP itself is as it was" "df -h shows whether $dev is large enough; a file in $DATA_MP that the $DAWN_USER user cannot read is the other cause (sudo chown -R $DAWN_USER: $DATA_MP)"; fi
-    sync
-    echo "the copy on the SD card stays where it was, under the mount: Dawn starts from it should $dev ever be missing at boot"
-  else
-    echo "note: $dev already holds files ($n entries) and is used as it is; what is in $DATA_MP on the SD card now is hidden under it, not copied"
-  fi
-  umount "$stage"; rmdir "$stage"
+src_name() {  # src_name <what findmnt names>: a loop device by the image behind it
+  case "$1" in /dev/loop*) losetup -n -O BACK-FILE "$1" 2>/dev/null | head -n 1 | grep . || echo "$1";; *) echo "$1";; esac
 }
-# mount_data <what /etc/fstab should name> <options>: the fstab line (one that is there is not rewritten) and the mount
-mount_data() {
-  local spec="$1" opts="$2" line
-  line="$(fstab_line_for /etc/fstab "$DATA_MP")"
-  if [ -z "$line" ]; then
-    echo "$spec $DATA_MP ext4 $opts 0 2" >>/etc/fstab
-  else
-    case "$line" in
-      *nofail*) ;;
-      *) warn "the /etc/fstab line for $DATA_MP has no 'nofail': were that device missing or damaged at boot, the Pi would stop in emergency mode and no alarm would ring" \
-              "replace that line in /etc/fstab with: $spec $DATA_MP ext4 $opts 0 2";;
-    esac
+# stage_mount <device or image> [<mount options>] / stage_unmount: the filesystem the data is copied onto, mounted for
+# the copy at $STAGE (finish() unmounts it should the run end in between)
+stage_mount() {
+  STAGE="$(mktemp -d /run/dawn-data.XXXXXX)"
+  if ! mount -o "nosuid,nodev${2:+,$2}" "$1" "$STAGE"; then rmdir "$STAGE"; STAGE=""; die "the filesystem on $1 does not mount" "dmesg | tail shows why; sudo fsck $1 checks it"; fi
+}
+stage_unmount() {
+  umount "$STAGE" || die "$STAGE, where the copy was made, could not be unmounted" "sudo fuser -vm $STAGE shows what uses it; stop that, and run this again"
+  rmdir "$STAGE"; STAGE=""
+}
+# stop_for_data: nothing may write Dawn's data while it is copied. What is running of dawn-core, dawn-timed and
+# dawn-dab stops, and of dawn-face, whose restart would start dawn-core (it wants it); start_after_data starts them
+# again, at the end of this step or of the run, whichever comes first.
+stop_for_data() {
+  local u
+  [ "${#STOPPED_FOR_DATA[@]}" -eq 0 ] && [ "$SYSTEMD_UP" -eq 1 ] || return 0
+  for u in dawn-face dawn-core dawn-timed dawn-dab; do
+    case "$(systemctl is-active "$u" 2>/dev/null || true)" in active|activating|reloading|refreshing) STOPPED_FOR_DATA+=("$u");; esac
+  done
+  [ "${#STOPPED_FOR_DATA[@]}" -gt 0 ] || return 0
+  echo "stopping ${STOPPED_FOR_DATA[*]} while Dawn's data is put in place"
+  systemctl stop "${STOPPED_FOR_DATA[@]}" || die "${STOPPED_FOR_DATA[*]} did not stop, so Dawn's data is not copied while it can still be written" "systemctl status ${STOPPED_FOR_DATA[*]} says why; then run this again"
+}
+# copy_data_onto <device or image> <mount options> <1 for a move: the data in use is on another device>: what is in
+# $DATA_MP now (alarms, settings, stations: the copy on the SD card, or, for a move, the device in use) is copied onto
+# the filesystem there when that is empty, or holds a copy that was never put to use (see $UNFINISHED). One that holds
+# Dawn's data already (a dawn.db at its top: kept from an earlier install of the system, say) is used as it is, but not
+# for a move, which needs it empty; one that holds other files is left alone (mounted, they would all be dawn's).
+copy_data_onto() {
+  local dev="$1" moving="$3" n from="the SD card" marked=0 room
+  if [ "$moving" = 1 ]; then from="$(src_name "$(findmnt -n -o SOURCE --mountpoint "$DATA_MP")")"; fi
+  stage_mount "$dev" "$2"
+  n="$(find "$STAGE" -mindepth 1 -maxdepth 1 ! -name lost+found ! -name "$UNFINISHED" ! -name "$COPIED" | wc -l)"
+  if [ -e "$STAGE/$UNFINISHED" ] || [ -e "$STAGE/$COPIED" ]; then
+    marked=1
+  elif [ "$n" -gt 0 ] && [ "$moving" = 1 ]; then
+    die "$dev already holds files ($n entries), so Dawn's data in use (on $from) is not moved onto it" "name an empty device, or erase this one (sudo wipefs -a $dev: everything on it is lost) and run this again"
+  elif [ "$n" -gt 0 ] && ! holds_dawns_data "$STAGE"; then
+    die "$dev holds files ($n entries) that are not Dawn's data (there is no dawn.db at its top), so it is left as it is" "name an empty device, or erase this one (sudo wipefs -a $dev: everything on it is lost) and run this again"
   fi
+  # From here until $DATA_MP is mounted from $dev, nothing writes Dawn's data: written to what is there now, it would
+  # be left out of the copy, or hidden under the mount
+  stop_for_data
+  if [ "$marked" -eq 1 ]; then
+    echo "$dev holds a copy of Dawn's data that was never put to use (a run that did not get to its end made it): it is made again"
+  elif [ "$n" -gt 0 ]; then
+    echo "note: $dev holds Dawn's data already (from an earlier install) and is used as it is; what is in $DATA_MP on the SD card now is hidden under it, not copied"
+    stage_unmount; return 0
+  elif [ -z "$(ls -A "$DATA_MP" 2>/dev/null)" ]; then
+    stage_unmount; return 0  # nothing to copy yet (a first install)
+  fi
+  chown "$DAWN_USER:$DAWN_USER" "$STAGE"
+  # The dawn user makes the copy, of files that are its own (what in $DATA_MP is not yet becomes so here, as it does
+  # further down in every run): root copying a tree the dawn user can change while it is copied could be led (a
+  # directory swapped for a link) into copying root's own files, which would then be dawn's.
+  chown -R "$DAWN_USER:$DAWN_USER" "$DATA_MP"
+  # marked unfinished before a file of the copy is written, or of an earlier one removed
+  { as_dawn touch -- "$STAGE/$UNFINISHED" && as_dawn rm -f -- "$STAGE/$COPIED" && sync -f "$STAGE"; } \
+    || die "nothing can be written on $dev (the message above says why)" "sudo fsck $dev checks it"
+  if [ "$marked" -eq 1 ] && [ "$n" -gt 0 ]; then
+    as_dawn find "$STAGE" -mindepth 1 -maxdepth 1 ! -name lost+found ! -name "$UNFINISHED" -exec rm -rf -- {} + \
+      || die "the earlier copy on $dev could not be removed (the message above names the file)" "sudo fsck $dev checks it; or erase it (sudo wipefs -a $dev: everything on it is lost) and run this again"
+  fi
+  echo "copying Dawn's data (alarms, settings, stations) from $from onto $dev"
+  # (the lost+found at the top of a device in use is no part of the data)
+  if ! as_dawn find "$DATA_MP" -mindepth 1 -maxdepth 1 ! -name lost+found ! -name "$UNFINISHED" ! -name "$COPIED" -exec cp -a -t "$STAGE" -- {} +; then
+    case "$dev" in
+      *.new) room="ask for a larger image (--data-image-mb): it is made again, at that size";;
+      /var/dawn-data.img) room="sudo rm $dev (it holds nothing but this copy), and ask for a larger image (--data-image-mb)";;
+      *) room="name a larger device ($dev holds $(( ( $(lsblk -dnbo SIZE "$dev" 2>/dev/null | tr -dc 0-9) + 0 ) / 1048576 )) MB)";;
+    esac
+    die "copying Dawn's data onto $dev failed (cp's message above names the file); the data in use, on $from, is as it was" \
+        "if there was no space left: Dawn's data is $(du -sm "$DATA_MP" 2>/dev/null | cut -f1) MB, so $room, or make room in $DATA_MP. Then run this again: the copy is made again"
+  fi
+  # marked complete once every file of the copy is on the disk
+  { sync -f "$STAGE" && as_dawn mv -f -- "$STAGE/$UNFINISHED" "$STAGE/$COPIED" && sync -f "$STAGE"; } \
+    || die "the copy on $dev could not be marked complete (the message above says why)" "sudo fsck $dev checks it; then run this again: the copy is made again"
+  stage_unmount
+  if [ "$moving" != 1 ]; then echo "the copy on the SD card stays where it was, under the mount: Dawn starts from it should ${dev%.new} ever be missing at boot"; fi
+}
+# adopt_copy: once $DATA_MP is mounted, for good, from a filesystem the data was copied onto, that copy is Dawn's data
+# and its marker goes (as the dawn user: the top of that filesystem is its directory). It must: a run that found it
+# there with $DATA_MP not mounted would replace the data on it. Mounted there with the copy unfinished (which only a
+# mount, or a line in /etc/fstab, made by hand can do), Dawn runs without what the copy did not get to.
+adopt_copy() {
+  local src again
+  mountpoint -q "$DATA_MP" || return 0
+  if [ -e "$DATA_MP/$UNFINISHED" ]; then
+    src="$(src_name "$(findmnt -n -o SOURCE --mountpoint "$DATA_MP")")"
+    again="--data-device $src"
+    if [ "$src" = /var/dawn-data.img ]; then again="--data-image-mb $(( $(stat -c %s "$src") / 1048576 ))"; fi
+    fail_later "$DATA_MP is mounted from $src, which holds a copy of Dawn's data that did not finish: alarms, settings and stations may be missing (the whole of the data is still in $DATA_MP on the SD card, under the mount)" \
+      "sudo systemctl stop dawn-face dawn-core dawn-timed dawn-dab && sudo umount $DATA_MP, then run this again with $again: the copy is made again"
+  elif [ -e "$DATA_MP/$COPIED" ]; then
+    { as_dawn rm -f -- "$DATA_MP/$COPIED" && sync -f "$DATA_MP"; } \
+      || fail_later "$DATA_MP/$COPIED could not be removed: were $DATA_MP not mounted at a later run with --data-device or --data-image-mb, Dawn's data on that filesystem would be taken for an old copy and replaced" "sudo rm $DATA_MP/$COPIED (if it cannot be removed, sudo fsck the device $DATA_MP is mounted from)"
+  fi
+}
+# mount_data <what /etc/fstab should name> <options>: the fstab line (one that is there is kept: see
+# check_data_fstab_line) and the mount
+mount_data() {
+  local spec="$1" opts="$2"
+  if [ -z "$(fstab_line_for /etc/fstab "$DATA_MP")" ]; then echo "$spec $DATA_MP ext4 $opts 0 2" >>/etc/fstab; fi
   if [ "$SYSTEMD_UP" -eq 1 ]; then systemctl daemon-reload || true; fi
   # with nofail, mount says nothing and succeeds when the device is not there: the mount point itself is asked
   mount "$DATA_MP" || true
   mountpoint -q "$DATA_MP" || die "$DATA_MP does not mount with its line in /etc/fstab ($(fstab_line_for /etc/fstab "$DATA_MP"))" "dmesg | tail shows why; correct or remove that line in /etc/fstab and run this again"
 }
+# move_data_mount <the device in use> <its successor's fstab line>: once the copy is made, $DATA_MP is unmounted from
+# the one and mounted from the other, whose line takes the place of the old one in /etc/fstab (the file before is kept
+# as /etc/fstab.dawn-bak). Should that not work, the device in use is mounted again and /etc/fstab left as it was.
+move_data_mount() {
+  local from="$1" newline="$2"
+  if ! { fstab_with_line_for /etc/fstab "$DATA_MP" "$newline" >/etc/fstab.dawn-new && cp -p /etc/fstab /etc/fstab.dawn-bak; }; then
+    rm -f /etc/fstab.dawn-new
+    die "/etc/fstab could not be changed (is / full or read-only?)" "df -h /; nothing was changed, and Dawn's data is still on $from"
+  fi
+  if ! umount "$DATA_MP"; then
+    rm -f /etc/fstab.dawn-new
+    die "$DATA_MP could not be unmounted from $from: something still has files open there" "sudo fuser -vm $DATA_MP shows what; stop it, and run this again (the copy is made again then). Dawn's data is still on $from, and /etc/fstab is as it was"
+  fi
+  mv -f /etc/fstab.dawn-new /etc/fstab
+  if [ "$SYSTEMD_UP" -eq 1 ]; then systemctl daemon-reload || true; fi
+  mount "$DATA_MP" || true
+  if ! mountpoint -q "$DATA_MP"; then
+    local back="/etc/fstab is as it was" again="mounted there again"
+    { cp -p /etc/fstab.dawn-bak /etc/fstab.dawn-new && mv -f /etc/fstab.dawn-new /etc/fstab; } || back="/etc/fstab could not be put back as it was: sudo cp -p /etc/fstab.dawn-bak /etc/fstab"
+    if [ "$SYSTEMD_UP" -eq 1 ]; then systemctl daemon-reload || true; fi
+    mount "$DATA_MP" || true
+    mountpoint -q "$DATA_MP" || again="which did not mount again either, so Dawn runs on the copy on the SD card until it does: sudo mount $DATA_MP, then sudo systemctl restart dawn-core dawn-timed dawn-dab"
+    die "$DATA_DEVICE did not mount at $DATA_MP, so Dawn's data stays on $from ($again; $back)" "dmesg | tail shows why"
+  fi
+  echo "Dawn's data moved from $from onto $DATA_DEVICE: /etc/fstab mounts it from there now (the file before is /etc/fstab.dawn-bak); $from keeps its copy, as it was before the move"
+}
 data_device() {
-  local real cur fstype pttype mounted children plan uuid line spec named
+  local real cur fstype pttype mounted children plan uuid line spec named from=""
   [ -b "$DATA_DEVICE" ] || die "--data-device $DATA_DEVICE is not a block device" "lsblk -f lists the disks and partitions on this machine"
   real="$(readlink -f "$DATA_DEVICE")"
   cur="$(findmnt -n -o SOURCE --mountpoint "$DATA_MP" 2>/dev/null || true)"
   if [ -n "$cur" ]; then
     if [ "$(readlink -f "$cur")" = "$real" ]; then echo "$DATA_MP is already mounted from $DATA_DEVICE"; return 0; fi
-    die "$DATA_MP is already mounted from $cur, not from $DATA_DEVICE" "to move Dawn's data to another device: stop Dawn (sudo systemctl stop dawn-core dawn-timed dawn-dab), sudo umount $DATA_MP, take its line out of /etc/fstab, and run this again"
+    # Dawn's data is on another device: it moves, copied from that device as it is now. (The copy on the SD card under
+    # it is as old as the day the data first moved off the card: copied instead, it would lose everything since.)
+    from="$(src_name "$cur")"
+    echo "Dawn's data is on $from now: it is copied onto $DATA_DEVICE, which $DATA_MP is then mounted from instead"
   fi
   line="$(fstab_line_for /etc/fstab "$DATA_MP")"
   fstype="$(blk TYPE "$real")" && pttype="$(blk PTTYPE "$real")" \
@@ -495,10 +636,11 @@ data_device() {
   uuid=""
   if [ "$plan" = use ]; then
     uuid="$(blk UUID "$real")" || true
-    echo "$DATA_DEVICE holds an ext4 filesystem: it is used as it is and nothing on it is erased"
+    echo "$DATA_DEVICE holds an ext4 filesystem: it is used, not formatted"
   fi
-  if [ -n "$line" ]; then
+  if [ -z "$from" ] && [ -n "$line" ]; then
     # a line from an earlier run is kept when it names this very filesystem; anything else is not this script's to edit
+    # (for a move, the line is the device in use's, and the new device's takes its place)
     spec="${line%%[[:space:]]*}"
     case "$spec" in /dev/*) named="$spec";; *=*) named="$(findfs "$spec" 2>/dev/null || true)";; *) named="";; esac
     if [ "$plan" != use ] || [ -z "$named" ] || [ "$(readlink -f "$named")" != "$real" ]; then
@@ -512,30 +654,87 @@ data_device() {
     uuid="$(blk UUID "$real")" || true
   fi
   [ -n "$uuid" ] || die "the filesystem on $DATA_DEVICE has no UUID to put in /etc/fstab" "sudo tune2fs -U random $DATA_DEVICE gives it one"
-  copy_data_onto "$real"
-  mount_data "UUID=$uuid" "$DATA_OPTS"
+  if [ -n "$from" ]; then
+    copy_data_onto "$real" "" 1
+    move_data_mount "$from" "UUID=$uuid $DATA_MP ext4 $DATA_OPTS 0 2"
+  else
+    copy_data_onto "$real" "" 0
+    mount_data "UUID=$uuid" "$DATA_OPTS"
+  fi
 }
 data_image() {
-  local img=/var/dawn-data.img free line
-  if mountpoint -q "$DATA_MP"; then echo "$DATA_MP is already a mount of its own ($(findmnt -n -o SOURCE --mountpoint "$DATA_MP")): left as it is"; return 0; fi
+  local img=/var/dawn-data.img free line size
+  if mountpoint -q "$DATA_MP"; then echo "$DATA_MP is already a mount of its own ($(src_name "$(findmnt -n -o SOURCE --mountpoint "$DATA_MP")")): left as it is"; return 0; fi
   line="$(fstab_line_for /etc/fstab "$DATA_MP")"
   if [ -n "$line" ] && [ "${line%%[[:space:]]*}" != "$img" ]; then
     die "/etc/fstab already has a line for $DATA_MP that is not the image $img: $line" "take that line out of /etc/fstab (nothing is mounted there now) and run this again"
   fi
   if [ -f "$img" ] && [ "$(blk TYPE "$img" || true)" != ext4 ]; then
-    die "$img is there but holds no ext4 filesystem (a run that was cut short while making it?)" "it holds no data: sudo rm $img, and run this again"
+    die "$img is there but holds no ext4 filesystem" "nothing uses it: sudo rm $img, and run this again"
   fi
+  # A new image is made and filled under another name, and given its own only once the copy onto it is complete: what a
+  # run that did not finish leaves is never taken for Dawn's data, and the next run makes it again, at the size asked for
+  rm -f "$img.new"
   if [ ! -f "$img" ]; then
     free="$(df --output=avail -m /var | tail -n 1 | tr -d ' ')"
     [ "$free" -gt $((DATA_IMAGE_MB + 200)) ] || die "there are $free MB free in /var, not enough for a $DATA_IMAGE_MB MB image" "ask for a smaller one or free some space (df -h /var)"
-    rm -f "$img.new"
     fallocate -l "${DATA_IMAGE_MB}M" "$img.new"
     mkfs.ext4 -q -F -L dawn-data "$img.new"
-    mv "$img.new" "$img"  # there under its name only once it is a filesystem
+    copy_data_onto "$img.new" loop 0
+    mv "$img.new" "$img"
+  else
+    size=$(( $(stat -c %s "$img") / 1048576 ))
+    if [ "$size" -ne "$DATA_IMAGE_MB" ]; then echo "note: $img is already there ($size MB), and is used as it is: --data-image-mb $DATA_IMAGE_MB does not change its size"; fi
+    copy_data_onto "$img" loop 0
   fi
-  copy_data_onto "$img" loop
   mount_data "$img" "loop,$DATA_OPTS"
 }
+# check_data_fstab_line: the /etc/fstab line for Dawn's data, mounted now or not, and whoever wrote it. Without nofail,
+# a device missing or damaged at boot stops the Pi in emergency mode, and no alarm rings. A line that Dawn itself wrote
+# before 0.9 is brought up to date here (a device by its UUID, which does not change when another disk is plugged in);
+# any other is its owner's, and what to put in its place is said.
+check_data_fstab_line() {
+  local line missing spec src uuid new=""
+  line="$(fstab_line_for /etc/fstab "$DATA_MP")"
+  [ -n "$line" ] || return 0
+  missing="$(fstab_opts_missing "$line")"
+  [ -n "$missing" ] || return 0
+  spec="${line%%[[:space:]]*}"
+  if fstab_old_dawn_line "$line"; then
+    if [ "$spec" = /var/dawn-data.img ]; then
+      new="$spec $DATA_MP ext4 loop,$DATA_OPTS 0 2"
+    elif [ -b "$spec" ]; then
+      # by its UUID, when the device that name finds is the one mounted there now (or nothing is)
+      src="$(findmnt -n -o SOURCE --mountpoint "$DATA_MP" 2>/dev/null || true)"
+      if [ -z "$src" ] || [ "$(readlink -f "$src")" = "$(readlink -f "$spec")" ]; then
+        uuid="$(blk UUID "$spec" || true)"
+        if [ -n "$uuid" ]; then new="UUID=$uuid $DATA_MP ext4 $DATA_OPTS 0 2"; fi
+      fi
+    fi
+    if [ -n "$new" ] && fstab_with_line_for /etc/fstab "$DATA_MP" "$new" >/etc/fstab.dawn-new \
+       && cp -p /etc/fstab /etc/fstab.dawn-bak && mv -f /etc/fstab.dawn-new /etc/fstab; then
+      if [ "$SYSTEMD_UP" -eq 1 ]; then systemctl daemon-reload || true; fi
+      echo "the /etc/fstab line an earlier Dawn wrote for $DATA_MP had no ${missing// /, }: from the next start it is '$new' (the file before is /etc/fstab.dawn-bak)"
+      return 0
+    fi
+    rm -f /etc/fstab.dawn-new
+    new="$spec $DATA_MP ext4 $DATA_OPTS 0 2"
+  else
+    new="$(printf '%s\n' "$line" | awk -v add="${missing// /,}" '{ $4 = $4 "," add; print }')"
+  fi
+  case " $missing " in
+    *" nofail "*) warn "the /etc/fstab line for $DATA_MP has no nofail: were that device missing or damaged at boot, the Pi would stop in emergency mode and no alarm would ring" \
+                       "put this line in its place in /etc/fstab: $new";;
+    *) echo "note: the /etc/fstab line for $DATA_MP has no ${missing// /, }, which Dawn's data needs neither of; with them: $new";;
+  esac
+}
+# A run killed outright (kill -9) while it copied leaves the filesystem it copied onto mounted: this run holds the
+# lock, so whatever is mounted at a /run/dawn-data.* now is such a leftover
+for d in /run/dawn-data.*; do
+  [ -d "$d" ] || continue
+  if mountpoint -q "$d"; then umount "$d" 2>/dev/null || true; fi
+  rmdir "$d" 2>/dev/null || true
+done
 if [ -n "$DATA_DEVICE" ]; then data_device
 elif [ "$DATA_IMAGE_MB" -gt 0 ]; then data_image
 elif [ -n "$(fstab_line_for /etc/fstab "$DATA_MP")" ] && ! mountpoint -q "$DATA_MP"; then
@@ -544,12 +743,18 @@ elif [ -n "$(fstab_line_for /etc/fstab "$DATA_MP")" ] && ! mountpoint -q "$DATA_
   mount "$DATA_MP" 2>/dev/null || true
   if mountpoint -q "$DATA_MP"; then
     echo "$DATA_MP was not mounted, although /etc/fstab mounts it: mounted now"
+    # what of Dawn is running has the files of the copy underneath open: it starts again, on the data now mounted
+    if [ "$SYSTEMD_UP" -eq 1 ]; then systemctl try-restart dawn-core dawn-timed dawn-dab || true; fi
   else
     warn "/etc/fstab mounts Dawn's data at $DATA_MP (from $(fstab_line_for /etc/fstab "$DATA_MP" | awk '{print $1}')), but it is not mounted and does not mount: Dawn is running on the copy on the SD card, which is as old as the day the data was moved there" \
-      "see that the device is connected (lsblk -f) and sound (sudo fsck <device>), then: sudo mount $DATA_MP && sudo systemctl restart dawn-core"
+      "see that the device is connected (lsblk -f) and sound (sudo fsck <device>), then: sudo mount $DATA_MP && sudo systemctl restart dawn-core dawn-timed dawn-dab"
   fi
 fi
-if [ "$STOPPED_FOR_DATA" -eq 1 ] && [ "$NO_RESTART" -eq 1 ]; then systemctl start dawn-timed dawn-dab dawn-core 2>/dev/null || true; fi
+adopt_copy
+check_data_fstab_line
+# Dawn runs again as soon as its data is in place, not only at the end of the run: the builds that follow can take an
+# hour on a first install, and an alarm set for that hour still rings
+start_after_data
 # (chown -R changes links themselves, never what they point to)
 chown -R "$DAWN_USER:$DAWN_USER" "$DATA_MP" /etc/dawn
 as_dawn mkdir -p "$DATA_MP/media" "$DATA_MP/logos"
@@ -690,7 +895,9 @@ web_needs_build() {
   as_dawn timeout 120 bash -c '. "$1" || exit 3; if web_stale "$2"; then exit 10; fi; exit 11' web_stale "$DAWN_DIR/deploy/install-lib.sh" "$WEB" || rc=$?
   [ "$rc" -ne 11 ]
 }
-WEB_FIX="build it on another computer and send it over (make deploy HOST=<this Pi>), or put right what the build complained about above (no network for npm: ping -c1 registry.npmjs.org; killed for lack of memory on a small board: dmesg | grep -i 'out of memory') and run this again"
+# A web UI built elsewhere does here: web/dist is not in git, and is the dawn user's
+WEB_ELSEWHERE="build it on another computer, from the same version of Dawn (./deploy/build-web.sh web: it needs bash and npm), copy it here (scp -r web/dist <you>@<this Pi>:/tmp/), put it in place as the $DAWN_USER user (sudo -u $DAWN_USER rsync -a --delete /tmp/dist/ $WEB/dist/) and run this again with --no-web"
+WEB_FIX="put right what the build complained about above (no network for npm: ping -c1 registry.npmjs.org; killed for lack of memory on a small board: dmesg | grep -i 'out of memory') and run this again; or $WEB_ELSEWHERE"
 if [ "$NO_WEB" -eq 1 ]; then
   echo "--no-web: the web UI in $WEB/dist is used as it is"
 elif ! web_needs_build; then
@@ -708,8 +915,8 @@ else
   fi
 fi
 if [ ! -f "$WEB/dist/index.html" ] || [ ! -f "$WEB/dist/face/index.html" ]; then
-  if [ "$NO_WEB" -eq 1 ]; then WEB_FIX="run this again without --no-web to build it here (needs nodejs and npm), or build it on another computer and send it over (make deploy HOST=<this Pi>)"
-  elif ! command -v npm >/dev/null 2>&1; then WEB_FIX="install nodejs and npm (sudo apt-get install nodejs npm) and run this again, or build it on another computer and send it over (make deploy HOST=<this Pi>)"; fi
+  if [ "$NO_WEB" -eq 1 ]; then WEB_FIX="run this again without --no-web to build it here (needs nodejs and npm); or $WEB_ELSEWHERE"
+  elif ! command -v npm >/dev/null 2>&1; then WEB_FIX="install nodejs and npm (sudo apt-get install nodejs npm) and run this again; or $WEB_ELSEWHERE"; fi
   [ "${WEB_REPORTED:-0}" -eq 1 ] || fail_later "there is no built web UI in $WEB/dist: the clock face and the control page have nothing to show" "$WEB_FIX"
 fi
 
@@ -1017,8 +1224,10 @@ if [ -n "$AUDIO_ARG" ] || [ "$CONFIG_NEW" -eq 1 ]; then
 fi
 dawn_write "$AUDIO_FILE" "$AUDIO" || warn "the speaker output could not be remembered in $AUDIO_FILE: a later run without --audio takes the default (the Audio Amp SHIM)" "ls -l $AUDIO_FILE; then run this again"
 if [ -f /etc/shairport-sync.conf ] && [ ! -f /etc/shairport-sync.conf.dawn-orig ]; then cp /etc/shairport-sync.conf /etc/shairport-sync.conf.dawn-orig; fi
-# (dawn-airplay-name writes the configured name into it just below)
-put 0644 "$D/shairport-sync/shairport-sync.conf" /etc/shairport-sync.conf
+# With the AirPlay name in it already, so that a run that changes nothing does not rewrite it: airplay.name, or
+# general.name when that is not set, as dawn-core reads them. The name is handed over as an argument: text from the
+# config file never becomes part of a sed program here. (shairport-sync is restarted with the other services at the end.)
+put_gen 0644 /etc/shairport-sync.conf airplay_conf_with_name "$D/shairport-sync/shairport-sync.conf" "$CFG_AIRPLAY"
 put 0644 "$D/dbus/dawn-shairport-sync.conf" /etc/dbus-1/system.d/dawn-shairport-sync.conf
 put 0644 "$D/logrotate/dawn" /etc/logrotate.d/dawn
 put 0644 "$D/polkit/50-dawn.rules" /etc/polkit-1/rules.d/50-dawn.rules
@@ -1035,12 +1244,6 @@ if command -v visudo >/dev/null 2>&1; then
   visudo -cf "$D/sudoers/dawn" >/dev/null || die "deploy/sudoers/dawn does not pass visudo's check, so it was not installed; the rules in use are unchanged" "this is a fault in the repository, not on this machine: report it, or go back to the previous version (git -C $DAWN_DIR log --oneline -3)"
 fi
 put 0440 "$D/sudoers/dawn" /etc/sudoers.d/dawn
-# The AirPlay name is airplay.name, or general.name when that is not set, as dawn-core reads them. It is handed to
-# dawn-airplay-name as an argument: text from the config file never becomes part of a sed program here.
-# the name only: shairport-sync is restarted with the other services at the end, as it always was
-DAWN_AIRPLAY_NO_RESTART=1 /usr/local/bin/dawn-airplay-name "$CFG_AIRPLAY" >/dev/null 2>&1 \
-  || warn "the AirPlay name could not be written to /etc/shairport-sync.conf: AirPlay keeps the name it had" \
-          "the name is airplay.name, else general.name, in $CONFIG; 'sudo bash -x /usr/local/bin/dawn-airplay-name NAME' (with that name) shows the step that fails"
 udevadm control --reload-rules && udevadm trigger || true
 
 # chrony SHM units: gpsd creates 0 and 1; make sure unit 2 (dawn-timed) can be created unprivileged

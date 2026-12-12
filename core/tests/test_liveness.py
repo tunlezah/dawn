@@ -175,6 +175,29 @@ async def test_a_gating_loop_that_keeps_dying_starves_the_watchdog_and_the_face_
     assert "display-loop" in h["loops_dead"] and h["alarms_alive"] is False
 
 
+async def test_a_watchdog_systemd_armed_is_fed_with_the_setting_off(app_ctx, monkeypatch, caplog) -> None:
+    """dawn-core.service has WatchdogSec=60. With system.watchdog off, no keepalives were sent, and systemd killed
+    dawn-core, and a ringing alarm with it, every minute. Armed, the watchdog is fed whatever the setting says; the
+    log says so once, with how to turn the watchdog off for good. Not armed and off: nothing is sent."""
+    app, ctx = app_ctx
+    ctx.config.system.watchdog = False
+    told: list[str] = []
+    monkeypatch.setattr(sysinfo, "sd_notify", lambda msg: told.append(msg))
+    monkeypatch.setenv("WATCHDOG_USEC", "60000000")
+    monkeypatch.setenv("WATCHDOG_PID", str(__import__("os").getpid()))
+    si: SysInfoService = ctx.svc(SysInfoService)
+    with caplog.at_level("WARNING", logger="dawn.sysinfo"):
+        await si._tick()
+        await si._tick()
+    assert told.count("WATCHDOG=1") == 2
+    said = [r.getMessage() for r in caplog.records if "system.watchdog is off" in r.getMessage()]
+    assert len(said) == 1 and "WatchdogSec=0" in said[0] and "systemctl edit dawn-core" in said[0]
+    monkeypatch.delenv("WATCHDOG_USEC")
+    told.clear()
+    await si._tick()
+    assert "WATCHDOG=1" not in told
+
+
 async def test_a_dead_loop_that_does_not_gate_still_feeds_the_watchdog(app_ctx, monkeypatch) -> None:
     app, ctx = app_ctx
     ctx.config.system.watchdog = True

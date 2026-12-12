@@ -153,6 +153,68 @@ def test_fstab_line_for_a_mount_point(tmp_path: Path) -> None:
     assert out("fstab_line_for", str(fstab), "/mnt") == "" and out("fstab_line_for", str(tmp_path / "none"), "/mnt") == ""
 
 
+def test_a_line_for_a_mount_point_takes_the_place_of_the_one_there(tmp_path: Path) -> None:
+    fstab = tmp_path / "fstab"
+    before = ("# /dev/sda1 /var/lib/dawn ext4 defaults 0 2\nproc /proc proc defaults 0 0\n/dev/sda1\t/var/lib/dawn\text4\tdefaults 0 2\n"
+              "/dev/sdb1 /var/lib/dawn-old ext4 defaults 0 2\n/dev/sdc1 /var/lib/dawn ext4 defaults 0 2\n")
+    fstab.write_text(before)
+    new = "UUID=12-34 /var/lib/dawn ext4 defaults,nofail 0 2"
+    assert out("fstab_with_line_for", str(fstab), "/var/lib/dawn", new) == before.replace("/dev/sda1\t/var/lib/dawn\text4\tdefaults 0 2", new)
+    assert fstab.read_text() == before  # the file itself is not touched
+    # none there: the line is added, after a last line without its newline too
+    fstab.write_text("proc /proc proc defaults 0 0")
+    assert out("fstab_with_line_for", str(fstab), "/var/lib/dawn", new) == f"proc /proc proc defaults 0 0\n{new}\n"
+    # a line given with characters awk would take for escapes is written as it is
+    odd = r"/dev/disk/by-label/a\x20b /var/lib/dawn ext4 defaults 0 2"
+    assert out("fstab_with_line_for", str(fstab), "/var/lib/dawn", odd).splitlines()[-1] == odd
+
+
+@pytest.mark.parametrize(("names", "dawns"), [
+    ([], True),
+    (["dawn.db", "media", "photos"], True),  # a dawn.db: Dawn's, whatever is beside it
+    (["media", "logos", "sdr-lib-warning", "apt-pkgs.sha256", "lost+found", ".dawn-copy-unfinished"], True),  # an install's, Dawn never started
+    (["photos"], False),
+    (["media", "holiday.jpg"], False),
+    (["dawn.db/"], False),  # a directory of that name is not the database
+    ([".hidden"], False),
+])
+def test_what_counts_as_dawns_data_on_a_device(tmp_path: Path, names: list[str], dawns: bool) -> None:
+    for name in names:
+        if name.endswith("/") or name in ("media", "logos", "lost+found"):
+            (tmp_path / name.rstrip("/")).mkdir()
+        else:
+            (tmp_path / name).write_text("x")
+    assert (lib("holds_dawns_data", str(tmp_path)).returncode == 0) is dawns
+
+
+@pytest.mark.parametrize(("line", "missing"), [
+    ("UUID=1 /var/lib/dawn ext4 defaults,noatime,nosuid,nodev,data=journal,nofail,x-systemd.device-timeout=30s 0 2", ""),
+    ("/dev/sda1 /var/lib/dawn ext4 defaults,noatime,data=journal 0 2", "nofail nosuid nodev"),
+    ("/dev/sda1\t/var/lib/dawn\text4\tnofail,defaults 0 2", "nosuid nodev"),
+    ("/dev/sda1 /var/lib/dawn ext4 defaults,nosuid,nodev,x-nofail 0 2", "nofail"),  # a part of a word is not the option
+    ("/dev/sda1 /var/lib/dawn ext4 nodev,nosuid,nofail", ""),
+])
+def test_the_options_dawns_data_should_be_mounted_with(line: str, missing: str) -> None:
+    assert out("fstab_opts_missing", line) == missing + "\n"
+
+
+@pytest.mark.parametrize(("line", "old"), [
+    ("/dev/sda1 /var/lib/dawn ext4 defaults,noatime,data=journal 0 2", True),
+    ("/dev/disk/by-id/usb-X_Y-0:0-part1 /var/lib/dawn ext4 defaults,noatime,data=journal 0 2", True),
+    ("/var/dawn-data.img /var/lib/dawn ext4 loop,defaults,noatime,data=journal 0 2", True),
+    # anything else is not this script's to rewrite: changed by hand, or written by 0.9 and later
+    ("/dev/sda1\t/var/lib/dawn\text4\tdefaults,noatime,data=journal 0 2", False),
+    ("/dev/sda1 /var/lib/dawn ext4 defaults,noatime,data=journal 0 1", False),
+    ("/dev/sda1 /var/lib/dawn ext4 defaults,noatime,data=journal,nofail 0 2", False),
+    ("/srv/other.img /var/lib/dawn ext4 loop,defaults,noatime,data=journal 0 2", False),
+    ("/dev/sda1 /var/lib/dawn ext4 defaults,noatime,data=journal 0 2 # mine", False),
+    ("# /dev/sda1 /var/lib/dawn ext4 defaults,noatime,data=journal 0 2", False),
+    ("/dev/sda1 /var/lib/dawn2 ext4 defaults,noatime,data=journal 0 2", False),
+])
+def test_a_line_an_earlier_dawn_wrote_is_known_word_for_word(line: str, old: bool) -> None:
+    assert (lib("fstab_old_dawn_line", line).returncode == 0) is old
+
+
 # ---- boot configuration ---------------------------------------------------------------
 STOCK = "# For more options see http://rptl.io/configtxt\ndtparam=audio=on\ndtoverlay=vc4-kms-v3d\n\n[cm4]\notg_mode=1\n\n[all]\n"
 BLOCK = "[all]\ndtparam=i2c_arm=on\ndtoverlay=vc4-kms-dsi-7inch"
@@ -487,11 +549,128 @@ def test_root_does_not_write_into_the_dawn_users_places() -> None:
 
 
 def test_root_chowns_dawns_places_only_recursively() -> None:
-    """chown -R changes a link itself and never follows it; a plain chown follows. The one plain chown is of the
-    root of a filesystem this run made, at a mount point under /run that only root can reach."""
+    """chown -R changes a link itself and never follows it; a plain chown follows. The one plain chown is of the top
+    of the filesystem Dawn's data is copied onto, mounted by this run at a mount point under /run only root can reach."""
     plain = [(n, ln.strip()) for n, ln in code_lines(INSTALL.read_text()) if re.search(r"\bchown (?!-R)", ln)]
     assert [ln for _, ln in plain] == ['if [ -f "$dst" ] && cmp -s "$src" "$dst"; then chown root:root "$dst"; chmod "$mode" "$dst"; return 0; fi',
-                                       'chown "$DAWN_USER:$DAWN_USER" "$stage"'], plain
+                                       'chown "$DAWN_USER:$DAWN_USER" "$STAGE"'], plain
+    text = INSTALL.read_text()
+    assert 'STAGE="$(mktemp -d /run/dawn-data.XXXXXX)"' in text
+
+
+def function_body(text: str, name: str) -> str:
+    return re.search(rf"^{name}\(\) \{{\n.*?^\}}\n", text, re.S | re.M).group(0)
+
+
+def test_a_copy_of_dawns_data_is_marked_until_it_is_in_use() -> None:
+    """A copy that a run did not finish, or that Dawn never used (it went on with the data it had), must never be taken
+    for Dawn's data: it is marked unfinished before its first file is written, complete once its last one is on the
+    disk, and the mark goes only once Dawn's data is mounted from it."""
+    text = INSTALL.read_text()
+    body = function_body(text, "copy_data_onto")
+    order = ['stage_mount "$dev" "$2"', "stop_for_data", 'as_dawn touch -- "$STAGE/$UNFINISHED"', 'as_dawn rm -f -- "$STAGE/$COPIED"',
+             "-exec rm -rf -- {} +", "-exec cp -a -t \"$STAGE\" -- {} +", 'as_dawn mv -f -- "$STAGE/$UNFINISHED" "$STAGE/$COPIED"', "stage_unmount\n"]
+    at = [body.index(s) for s in order]
+    assert at == sorted(at), order
+    assert 'if [ -e "$STAGE/$UNFINISHED" ] || [ -e "$STAGE/$COPIED" ]; then' in body  # either mark: the copy is made again
+    assert '! -name "$UNFINISHED" ! -name "$COPIED" -exec cp' in body  # a mark is never copied along
+    adopt = function_body(text, "adopt_copy")
+    assert adopt.index('mountpoint -q "$DATA_MP" || return 0') < adopt.index('as_dawn rm -f -- "$DATA_MP/$COPIED"')
+    assert 'fail_later "$DATA_MP is mounted from $src, which holds a copy of Dawn\'s data that did not finish' in adopt
+    # a new image gets its name only once the copy onto it is complete
+    image = function_body(text, "data_image")
+    assert image.index('copy_data_onto "$img.new" loop 0') < image.index('mv "$img.new" "$img"') < image.index('mount_data "$img"')
+    # and the step ends with the mark taken away and Dawn started again
+    chain = text[text.index('if [ -n "$DATA_DEVICE" ]; then data_device'):]
+    assert chain.index("adopt_copy\n") < chain.index("check_data_fstab_line\n") < chain.index("start_after_data\n")
+
+
+def test_a_move_puts_the_old_mount_back_when_the_new_one_does_not_mount() -> None:
+    body = function_body(INSTALL.read_text(), "move_data_mount")
+    order = ['>/etc/fstab.dawn-new && cp -p /etc/fstab /etc/fstab.dawn-bak', 'if ! umount "$DATA_MP"; then', "mv -f /etc/fstab.dawn-new /etc/fstab",
+             'mount "$DATA_MP" || true', "cp -p /etc/fstab.dawn-bak /etc/fstab.dawn-new && mv -f /etc/fstab.dawn-new /etc/fstab"]
+    at = [body.index(s) for s in order]
+    assert at == sorted(at), order
+
+
+def test_dawn_is_stopped_for_its_data_and_started_again_however_the_run_ends() -> None:
+    text = INSTALL.read_text()
+    stop = function_body(text, "stop_for_data")
+    assert "for u in dawn-face dawn-core dawn-timed dawn-dab; do" in stop  # dawn-face too: it wants dawn-core
+    assert 'STOPPED_FOR_DATA+=("$u")' in stop  # only what was running is started again
+    assert 'start_after_data\n' in function_body(text, "finish")
+    assert text.index('STAGE="" STOPPED_FOR_DATA=()') < text.index("trap finish EXIT")
+
+
+@pytest.mark.skipif(shutil.which("flock") is None or subprocess.run(["env", "--default-signal=INT", "true"], capture_output=True).returncode != 0,
+                    reason="needs flock and an env with --default-signal")
+def test_ctrl_c_ends_the_run_with_its_summary_while_the_lock_is_still_held(tmp_path: Path) -> None:
+    """The line of install.sh that runs the install under the lock, run as it is: Ctrl-C reaches every process of the
+    run, flock among them. flock must not end then (the lock would go, and so would sudo, and the summary with it):
+    the run gets the signal, says how it ended, and only then does flock end, with the run's status."""
+    line = re.search(r"^\s*(\( trap '' INT TERM; .*\) \|\| rc=\$\?)$", INSTALL.read_text(), re.M).group(1)
+    report = tmp_path / "report"
+    run = tmp_path / "run.sh"
+    run.write_text(f"""trap 'echo "interrupted, summary follows" >>"{report}"; sleep 1; flock -n "{tmp_path}/lock" true; echo "lock while the summary is written: $?" >>"{report}"; exit 130' INT
+echo started >>"{report}"; while :; do sleep 0.05; done
+""")
+    script = f'LOCK_DIR="{tmp_path}"; SELF="{run}"; rc=0; {line}; echo "the outer shell carries on: rc=$rc" >>"{report}"'
+    p = subprocess.Popen(["bash", "-c", script], start_new_session=True)
+    try:
+        for _ in range(100):
+            if report.exists() and "started" in report.read_text():
+                break
+            subprocess.run(["sleep", "0.05"])
+        os.killpg(p.pid, 2)  # Ctrl-C: the terminal sends it to the whole group
+        p.wait(timeout=15)
+    finally:
+        if p.poll() is None:
+            os.killpg(p.pid, 9)
+    assert report.read_text().splitlines() == ["started", "interrupted, summary follows", "lock while the summary is written: 1", "the outer shell carries on: rc=130"]
+    assert p.returncode == 0
+
+
+def test_a_hang_up_and_ctrl_c_do_not_stop_the_log() -> None:
+    text = INSTALL.read_text()
+    # a dropped connection does not end the run, and that is so before the run under the lock starts (it inherits it)
+    assert text.index("\ntrap '' HUP\n") < text.index('if [ "${DAWN_INSTALL_LOCK:-}" != held ]; then')
+    # the log is written by a tee that Ctrl-C does not end and that goes on when the terminal is gone
+    assert """exec > >(trap '' INT TERM; exec tee -p -a "$LOG") 2>&1""" in text
+    assert "trap interrupted INT TERM" in text and "case \"$rc\" in 130|143) interrupted;; esac" in text
+
+
+@pytest.mark.parametrize(("health", "inactive", "want"), [
+    ("ok", "dawn-timed", ["WARN dawn-timed is not running (failed): the time from DAB radio does not reach chrony"]),
+    ("ok", "dawn-face", ["WARN dawn-face is not running (failed): the panel shows no clock"]),
+    ("ok", "", []),
+    ("old", "", ["FAIL dawn-core did not come up healthy on http://127.0.0.1:8080/api/health within 2 s: no alarm will ring until it does (its state and last log lines are above)"]),
+    ("down", "dawn-dab", ["FAIL dawn-core did not come up healthy on http://127.0.0.1:8080/api/health within 2 s: no alarm will ring until it does (its state and last log lines are above)",
+                          "WARN dawn-dab is not running (failed): there is no DAB radio. That is as it should be while no RTL-SDR stick is plugged in, or if welle-cli did not build"]),
+])
+def test_only_dawn_core_not_coming_up_fails_the_run(health: str, inactive: str, want: list[str]) -> None:
+    """The check at the end of a run, as install.sh has it, with curl, systemctl and journalctl stood in for: dawn-core
+    not answering as the version just installed with its alarm engine alive fails the run (no alarm rings); any other
+    unit that is not running is a warning, which the run ends "installed, with warnings" on (the CHANGELOG says so)."""
+    text = INSTALL.read_text()
+    funcs = "".join(function_body(text, f) for f in ("health", "check_unit", "verify"))
+    funcs += re.search(r"^show_unit\(\) .*\n", text, re.M).group(0)
+    bodies = {"ok": '{"alarms_alive": true, "version": "0.9.0"}', "old": '{"alarms_alive": true, "version": "0.8.0"}'}
+    script = f"""set -Eeuo pipefail
+step() {{ :; }}; sleep() {{ :; }}; unit_known() {{ return 0; }}
+warn() {{ echo "WARN $1"; }}; fail_later() {{ echo "FAIL $1"; }}
+curl() {{ [ -n "$BODY" ] && printf '%s' "$BODY"; }}
+systemctl() {{ if [ "$1" = is-active ]; then if [ "$2" = "$INACTIVE" ]; then echo failed; return 3; fi; echo active; else echo "status of $2"; fi; }}
+journalctl() {{ :; }}
+command() {{ if [ "$1 $2" = "-v shairport-sync" ]; then return 1; fi; builtin command "$@"; }}
+{funcs}
+CFG_PORT=8080 INSTALLED_VERSION=0.9.0 HEALTH_WAIT_S=2 PANEL=hdmi CONFIG=/etc/dawn/config.yaml
+verify
+"""
+    r = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=30,
+                       env={**os.environ, "BODY": bodies.get(health, ""), "INACTIVE": inactive})
+    assert r.returncode == 0, r.stderr
+    assert [line for line in r.stdout.splitlines() if line.startswith(("WARN ", "FAIL "))] == want, r.stdout
+    assert ("NOT HEALTHY" in r.stdout) == (health != "ok")
 
 
 def test_what_root_installs_comes_from_the_tree_it_runs() -> None:
@@ -633,18 +812,20 @@ def test_a_value_is_one_line() -> None:
 
 
 # ---- app-side fixes that came out of the same review -------------------------------------------
-def test_a_ublox_receiver_on_usb_is_seen(tmp_path: Path) -> None:
+async def test_a_ublox_receiver_on_usb_is_seen(tmp_path: Path, monkeypatch) -> None:
     """diagnostics/host.py imports hw.gps_on_usb for the GPS's presence; the function was gone and the ImportError
-    swallowed, so the answer was always no."""
+    swallowed (by timesync), so the answer was always no. Asked here as timesync asks it: through the host."""
+    from dawn_core.diagnostics.host import Host
+
     for name, vid in (("1-1", "0bda"), ("1-2", "1546"), ("usb1", "1d6b")):
         (tmp_path / name).mkdir()
         (tmp_path / name / "idVendor").write_text(vid + "\n")
-    assert hw.gps_on_usb(str(tmp_path)) is True
+    monkeypatch.setattr(hw.gps_on_usb, "__defaults__", (str(tmp_path),))  # the sysfs it reads
+    host = Host(None)  # type: ignore[arg-type]  # (gps_on_usb needs no context)
+    assert await host.gps_on_usb() is True
     (tmp_path / "1-2" / "idVendor").write_text("0403\n")
-    assert hw.gps_on_usb(str(tmp_path)) is False and hw.gps_on_usb(str(tmp_path / "missing")) is False
-    from dawn_core.diagnostics import host
-
-    assert "gps_on_usb" in host.__dict__.get("RealHost", host).__dict__ or hasattr(hw, "gps_on_usb")
+    assert await host.gps_on_usb() is False
+    assert hw.gps_on_usb(str(tmp_path / "missing")) is False
 
 
 @pytest.mark.parametrize(("env", "armed"), [({}, False), ({"WATCHDOG_USEC": "60000000"}, True), ({"WATCHDOG_USEC": "0"}, False),
