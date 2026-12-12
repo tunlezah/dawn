@@ -355,7 +355,9 @@ def test_a_uuid_on_two_disks_is_never_put_in_fstab() -> None:
     assert body.index('[ -n "$uuid" ] || die') < body.index('others="$(spec_others "UUID=$uuid" "$real"') < body.index('copy_data_onto "$real"')
     assert 'die "the filesystem on $DATA_DEVICE has the same UUID ($uuid) as $others' in body
     # the advice is for the device given, which is not mounted (the other one may be: the SD card's root, cloned)
-    assert '"give $DATA_DEVICE a UUID of its own, sudo tune2fs -U random $DATA_DEVICE (it is not mounted)' in body
+    assert '"give $DATA_DEVICE a UUID of its own (it is not mounted): sudo e2fsck -f $DATA_DEVICE && sudo tune2fs -U random $DATA_DEVICE, and run this again' in body
+    # (tune2fs -U refuses a filesystem mounted since its last check: every UUID advice runs e2fsck -f first)
+    assert INSTALL.read_text().count("tune2fs -U random") == INSTALL.read_text().count("e2fsck -f") == 3
     assert "<it>" not in body
 
 
@@ -852,7 +854,7 @@ def test_dawn_is_stopped_for_its_data_and_started_again_however_the_run_ends() -
     assert "for u in dawn-face dawn-core dawn-timed dawn-dab; do" in stop  # dawn-face too: it wants dawn-core
     assert 'STOPPED_FOR_DATA+=("$u")' in stop  # only what was running is started again
     assert 'start_after_data\n' in function_body(text, "finish")
-    assert text.index('STAGE="" STOPPED_FOR_DATA=() SRC_COPY="" DATA_WAS_ON="" LEFT_STOPPED=""') < text.index("trap finish EXIT")
+    assert text.index('STAGE="" STOPPED_FOR_DATA=() SRC_COPY="" DATA_WAS_ON="" DATA_AT_START="" LEFT_STOPPED=""') < text.index("trap finish EXIT")
 
 
 @pytest.mark.skipif(shutil.which("flock") is None or subprocess.run(["env", "--default-signal=INT", "true"], capture_output=True).returncode != 0,
@@ -1176,7 +1178,8 @@ def test_what_fstab_names_is_mounted_first_only_when_it_is_dawns_data(tmp_path: 
     assert (f"others asked for {spec} beside {dev}" in r.stdout) is (spec.split("=")[0] in ("UUID", "PARTUUID") and case != "missing"), r.stdout
     if case in two:
         # the advice names the disk Dawn's data is on, which is not mounted, not the other (the SD card's root, say)
-        assert f"FIX give the disk Dawn's data is on a UUID of its own (sudo tune2fs -U random <it>, while it is not mounted) and put that in the line for {sd} in /etc/fstab in place of {spec}" in r.stdout
+        # (tune2fs -U refuses a filesystem mounted since its last check, as Dawn's has been: e2fsck -f first)
+        assert f"FIX give the disk Dawn's data is on a UUID of its own (while it is not mounted: sudo e2fsck -f <it> && sudo tune2fs -U random <it>) and put that in the line for {sd} in /etc/fstab in place of {spec}" in r.stdout
     if case in ("empty", "unfinished"):
         assert f"FIX run this again with --data-device {dev}" in r.stdout
     assert (f"staged {dev} loop" in r.stdout) is (case == "the image") or case in ("no line", "missing", "no ext4"), r.stdout

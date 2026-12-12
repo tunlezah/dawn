@@ -779,7 +779,7 @@ bring_up_fstab_data() {
       others="$(spec_others "$spec" "$dev" | paste -sd ' ' -)"
       if [ -n "$others" ]; then
         DATA_NOT_UP="$spec, which /etc/fstab mounts there, is on more than one disk ($dev $others): which of them boot mounts is chance"
-        DATA_NOT_UP_FIX="give the disk Dawn's data is on a UUID of its own (sudo tune2fs -U random <it>, while it is not mounted) and put that in the line for $DATA_MP in /etc/fstab in place of $spec (sudo blkid <it> shows it), or take the other one out; then run this again"
+        DATA_NOT_UP_FIX="give the disk Dawn's data is on a UUID of its own (while it is not mounted: sudo e2fsck -f <it> && sudo tune2fs -U random <it>) and put that in the line for $DATA_MP in /etc/fstab in place of $spec (sudo blkid <it> shows it), or take the other one out; then run this again"
         return 1
       fi;;
   esac
@@ -891,10 +891,10 @@ data_device() {
     mkfs.ext4 -q -F -L dawn-data "$real" || die "mkfs.ext4 could not format $DATA_DEVICE" "its message is above; a device in use (swap, part of a RAID or LVM) cannot be formatted"
     uuid="$(blk UUID "$real")" || true
   fi
-  [ -n "$uuid" ] || die "the filesystem on $DATA_DEVICE has no UUID to put in /etc/fstab" "sudo tune2fs -U random $DATA_DEVICE gives it one"
+  [ -n "$uuid" ] || die "the filesystem on $DATA_DEVICE has no UUID to put in /etc/fstab" "sudo e2fsck -f $DATA_DEVICE && sudo tune2fs -U random $DATA_DEVICE gives it one"
   others="$(spec_others "UUID=$uuid" "$real" | paste -sd ' ' -)"
   [ -z "$others" ] || die "the filesystem on $DATA_DEVICE has the same UUID ($uuid) as $others: whichever boot found first would be mounted as Dawn's data" \
-                          "give $DATA_DEVICE a UUID of its own, sudo tune2fs -U random $DATA_DEVICE (it is not mounted), and run this again; or take the other one out, if it is not wanted"
+                          "give $DATA_DEVICE a UUID of its own (it is not mounted): sudo e2fsck -f $DATA_DEVICE && sudo tune2fs -U random $DATA_DEVICE, and run this again; or take the other one out, if it is not wanted"
   if [ -n "$from" ]; then
     copy_data_onto "$real" "" 1
     move_data_mount "$from" "UUID=$uuid $DATA_MP ext4 $DATA_OPTS 0 2"

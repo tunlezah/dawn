@@ -251,9 +251,9 @@ unmount and its mount, old fstab lines, disks that are somebody else's mounted a
 disk missing at boot while Dawn wrote to the SD card, two disks with one UUID), and a real terminal and `sudo` for
 Ctrl-C and a dropped connection. Not run on a Pi: the RTC and I²C path, the effect of the WirePlumber seat setting,
 the restart of the dawn user's PipeWire, the journal through `sudo`, the restore of files on the FAT boot partition,
-a USB disk that is slow to appear at boot or missing (the order systemd starts dawn-core and dawn-dab in, after the
-data partition's mount, comes from the unit files and systemd's documentation), and apt on Trixie and Bookworm
-themselves.
+a USB disk that is slow to appear at boot or missing (what systemd makes of the units and the data partition's line
+was checked with its own test mode, which starts nothing: a start of dawn-core pulls in nothing else, and at boot
+both units are ordered after the mount, which is not required), and apt on Trixie and Bookworm themselves.
 
 ## [0.8.0] - 2026-12-12
 
