@@ -1,6 +1,7 @@
 [Unit]
 Description=Dawn DAB+ decoder (welle-cli web interface)
-After=network.target
+# dab.env is in Dawn's data: on a partition of its own, waited for at boot (not required: see dawn-core.service)
+After=network.target var-lib-dawn.mount
 StartLimitIntervalSec=0
 
 [Service]

@@ -177,6 +177,34 @@ not_dawns_data() {
 # data_is_empty <directory>: status 0 when nothing is at its top but a filesystem's lost+found, the marks of a copy
 # and directories with nothing in them: a filesystem Dawn's data can be copied onto
 data_is_empty() { [ -z "$(top_names "$1" ! -name lost+found ! -name .dawn-copy-unfinished ! -name .dawn-copy-complete ! '(' -type d -empty ')')" ]; }
+# data_kind <path>: "disk" for a block device, "image" for a plain file (mounted through a loop device), else nothing
+data_kind() { if [ -b "$1" ]; then echo disk; elif [ -f "$1" ]; then echo image; fi; }
+# spec_others <UUID=... or LABEL=...> <device>: the devices other than <device> that carry the same UUID or label (a
+# copy of a disk made with dd, say): boot would mount whichever it finds first
+spec_others() {
+  local d
+  blkid -c /dev/null -o device -t "$1" 2>/dev/null | while read -r d; do
+    [ "$(readlink -f -- "$d")" = "$(readlink -f -- "$2")" ] || echo "$d"
+  done
+}
+# root_only_path <file>: status 0 when only root can change <file> (links resolved), or put another in its place: it
+# and every directory above it are root's, and no group or other user can write to them (but for a directory with
+# the sticky bit, such as /tmp, where nobody else can rename or remove root's names). Root looks at, and mounts, no
+# image that anyone else could have written: a filesystem made to break the kernel's ext4 would do it as root.
+root_only_path() {
+  local p mode
+  p="$(readlink -f -- "$1")" && [ -f "$p" ] || return 1
+  while :; do
+    [ "$(stat -c %u -- "$p")" = 0 ] || return 1
+    mode="$(stat -c %A -- "$p")"
+    case "$mode" in
+      d????????[tT]) ;;
+      ?????w*|????????w?) return 1;;
+    esac
+    [ "$p" != / ] || return 0
+    p="$(dirname -- "$p")"
+  done
+}
 # fstab_old_dawn_line <fstab line>: status 0 when it is, word for word, a line that Dawn before 0.9 wrote for its data
 # (a device, by the name it was given, or the image), and so one the installer may bring up to date itself
 fstab_old_dawn_line() {

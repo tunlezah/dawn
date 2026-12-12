@@ -46,7 +46,10 @@ end it still restarts Dawn's services and the ones around them, as every run did
   used as it is; one that holds another filesystem, a partition table, or is mounted is refused with the reason,
   unless `--format-data-device` says to erase it (a mounted one and a whole disk with partitions are refused even
   then). The fstab line names the filesystem by UUID and has `nofail`, so a clock whose data partition has gone
-  still boots; a second line for `/var/lib/dawn` is never added.
+  still boots, and Dawn runs on the copy on the SD card (dawn-core and the DAB decoder wait for the partition at
+  boot, up to 30 s, but do not need it); a second line for `/var/lib/dawn` is never added. A partition whose UUID
+  another disk carries as well (a copy made with `dd`) is refused: boot would mount whichever it found first. The
+  directory on the SD card is the `dawn` user's before the partition is mounted over it, so Dawn can run there.
 - **Dawn's data comes along onto a partition or an image of its own**: what is in `/var/lib/dawn` (alarms,
   settings, stations) is copied onto it before `/var/lib/dawn` is mounted from it, with Dawn's services stopped
   meanwhile and started again as soon as the data is in place, however the run ends (unless it is killed outright),
@@ -75,10 +78,16 @@ end it still restarts Dawn's services and the ones around them, as every run did
   the line to put in its place when it has no `nofail`. A line for `/var/lib/dawn` that is there but not mounted
   (the disk was missing at boot, say) is seen to first, before anything else is done with Dawn's data: what it
   finds is mounted where nobody else can reach it and looked at, and mounted at `/var/lib/dawn` (`nosuid,nodev`,
-  with Dawn's services stopped meanwhile and started again on it) only when it holds Dawn's data and nothing else.
-  If Dawn wrote to the copy on the SD card while the disk was away, the run warns that those changes are hidden
-  under the mount now, and how to keep them. Anything else is left unmounted, with a warning that says what is on
-  it and what to do.
+  with Dawn's services stopped meanwhile and started again on it) only when it holds Dawn's data and nothing else:
+  the very device that was looked at, not what the line finds once more. A UUID or a label (`UUID=`, `LABEL=`,
+  `PARTUUID=`, `PARTLABEL=`) that more than one disk carries is not mounted at all, and an image only when nobody but
+  root could have written it.
+  If Dawn ran on the copy on the SD card while the disk was away (its database there was written later), the run
+  warns that anything changed then is hidden under the mount now, and how to see it and keep it (a restore of a
+  backup made of it puts its alarms, stations and settings in place of all of the disk's). Anything else is left
+  unmounted, with a warning that says what is on it and what to do. A disk mounted there as the run begins that
+  holds nothing at all is used (there is nothing on it to lose), with a warning that Dawn starts afresh on it: the
+  one sign, should it be the wrong disk.
 - **`--allow-login-user`**. A first install refuses an account called `dawn` that somebody logs in with (uid 1000
   or above, or in the `sudo` group: Raspberry Pi Imager makes one when asked to): the web server would run with
   that account's rights. The flag installs anyway; later runs warn.
@@ -209,7 +218,15 @@ value in `config.yaml` could make the root-run installer and updater do. What it
   `/var/lib/dawn` at boot (by an fstab line that names `/dev/sdX`, say) that holds anything more than Dawn's data is
   not handed to `dawn` either: with files Dawn does not keep and no database of Dawn's the install stops there;
   otherwise it warns, and the disk and the owners of what is on it are left as they are. No fstab line is pinned to
-  a UUID by the run: which disk is Dawn's is said, not guessed.
+  a UUID by the run: which disk is Dawn's is said, not guessed. Root looks at, and mounts, no image that anyone
+  else could have written or put in its place: one made to break the kernel's ext4 would do it as root.
+- **systemd no longer hands whatever is at `/var/lib/dawn` to `dawn`.** `dawn-core.service` had
+  `StateDirectory=dawn`: at every start of dawn-core, systemd made all of `/var/lib/dawn` the `dawn` user's,
+  recursively, whenever the top of it was not, a disk mounted there at boot by a line that names `/dev/sdX` included,
+  whatever was on it. It also made dawn-core need that mount: a data partition missing at boot kept Dawn from
+  starting at all (not what `nofail` is there for), and starting dawn-core mounted what the line found, a disk the
+  installer had just refused included. dawn-core and dawn-dab are ordered after the mount instead (waited for at
+  boot, not required), and the installer makes `/var/lib/dawn`.
 - **Root no longer writes into `/opt/dawn` when it installs from another tree** (`make deploy`): it copied the tree
   in with `rsync --delete`, inside a directory `dawn` owns, where a link `dawn` put in place of a directory would
   have had root write, or delete, wherever it pointed. The tree is copied to a directory of root's under `/var/tmp`
@@ -231,10 +248,12 @@ Run in a container against the real `install.sh` with stand-ins for apt and syst
 nqptp, a real dawn-core and real loop devices for the data-partition cases (a copy that runs out of room, one cut
 off by Ctrl-C, a move, a move whose old mount is busy, a move cut off by Ctrl-C and by `kill -9` between its
 unmount and its mount, old fstab lines, disks that are somebody else's mounted at boot or found by an old line, a
-disk missing at boot while Dawn wrote to the SD card), and a real terminal and `sudo` for Ctrl-C and a dropped
-connection. Not run on a Pi: the RTC and I²C path, the effect of the WirePlumber seat setting, the
-restart of the dawn user's PipeWire, the journal through `sudo`, the restore of files on the FAT boot partition,
-a USB disk that is slow to appear at boot, and apt on Trixie and Bookworm themselves.
+disk missing at boot while Dawn wrote to the SD card, two disks with one UUID), and a real terminal and `sudo` for
+Ctrl-C and a dropped connection. Not run on a Pi: the RTC and I²C path, the effect of the WirePlumber seat setting,
+the restart of the dawn user's PipeWire, the journal through `sudo`, the restore of files on the FAT boot partition,
+a USB disk that is slow to appear at boot or missing (the order systemd starts dawn-core and dawn-dab in, after the
+data partition's mount, comes from the unit files and systemd's documentation), and apt on Trixie and Bookworm
+themselves.
 
 ## [0.8.0] - 2026-12-12
 

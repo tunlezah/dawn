@@ -288,6 +288,95 @@ def test_why_a_filesystem_is_not_dawns_data_and_whether_it_holds_anything(tmp_pa
     assert lib("data_is_empty", str(tmp_path / "missing")).returncode != 0
 
 
+@pytest.mark.parametrize(("case", "want"), [
+    ("root's", True), ("a link to root's", True), ("a directory", False), ("missing", False),
+    ("root's, in a directory of root's", True), ("writable by others", False), ("in a directory others write", False),
+    ("in a directory with the sticky bit", True), ("somebody else's", False),
+])
+def test_root_looks_only_at_an_image_that_only_root_can_change(tmp_path: Path, case: str, want: bool) -> None:
+    """The security review: an image that /etc/fstab names is mounted by root, to be looked at and then at
+    /var/lib/dawn. One the dawn user, or anyone else, could have written, or put in its place, could be made to break
+    the kernel's ext4. root_only_path: the file and every directory above it are root's, and writable by nobody else
+    (but for a directory with the sticky bit, where nobody else can rename or remove root's names)."""
+    if case == "root's":
+        path = Path("/etc/passwd")
+    elif case == "a link to root's":
+        path = tmp_path / "img"
+        path.symlink_to("/etc/passwd")  # what is mounted is what it points to, resolved first
+    elif case == "a directory":
+        path = tmp_path
+    elif case == "missing":
+        path = tmp_path / "nothing"
+    else:
+        if os.geteuid() != 0:
+            pytest.skip("files of root's own: as root only")
+        d = tmp_path / "images"
+        d.mkdir()
+        d.chmod(0o755)
+        path = d / "data.img"
+        path.write_bytes(b"x")
+        path.chmod(0o644)
+        if case == "writable by others":
+            path.chmod(0o666)
+        elif case == "in a directory others write":
+            d.chmod(0o777)
+        elif case == "in a directory with the sticky bit":
+            d.chmod(0o1777)
+        elif case == "somebody else's":
+            os.chown(path, 65534, 65534)
+    assert (lib("root_only_path", str(path)).returncode == 0) is want
+
+
+def test_what_kind_a_data_device_is_and_which_disks_share_its_uuid(tmp_path: Path) -> None:
+    """data_kind tells a disk from an image (bring_up_fstab_data looks at an image only when it is root's alone);
+    spec_others names the other disks that carry the same UUID or label, which boot could mount in its place."""
+    (tmp_path / "data.img").write_bytes(b"x")
+    assert out("data_kind", str(tmp_path / "data.img")).strip() == "image"
+    assert out("data_kind", "/dev/null").strip() == ""  # a character device
+    assert out("data_kind", str(tmp_path)).strip() == ""
+    block = next((str(p) for p in sorted(Path("/dev").glob("loop[0-9]*")) if p.is_block_device()), None)
+    if block:
+        assert out("data_kind", block).strip() == "disk"
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "blkid").write_text('#!/bin/sh\necho "$*" >>"$BLKID_LOG"\nprintf "%s\\n" $BLKID_FINDS\n')
+    (bin_dir / "blkid").chmod(0o755)
+    env = {"PATH": f"{bin_dir}:{os.environ['PATH']}", "BLKID_LOG": str(tmp_path / "blkid.log")}
+    assert out("spec_others", "UUID=ab-12", "/dev/sda1", env={**env, "BLKID_FINDS": "/dev/sda1 /dev/sdb1"}).split() == ["/dev/sdb1"]
+    assert out("spec_others", "LABEL=dawn-data", "/dev/sda1", env={**env, "BLKID_FINDS": "/dev/sda1"}).split() == []
+    # every disk probed afresh (-c /dev/null): a cache could have missed one plugged in since
+    assert (tmp_path / "blkid.log").read_text().splitlines() == ["-c /dev/null -o device -t UUID=ab-12", "-c /dev/null -o device -t LABEL=dawn-data"]
+
+
+def test_a_uuid_on_two_disks_is_never_put_in_fstab() -> None:
+    """--data-device on a disk whose UUID another disk carries as well (a copy made with dd): boot would mount whichever
+    it found first. Refused once the UUID is known, before Dawn is stopped or anything is copied."""
+    body = function_body(INSTALL.read_text(), "data_device")
+    assert body.index('[ -n "$uuid" ] || die') < body.index('others="$(spec_others "UUID=$uuid" "$real"') < body.index('copy_data_onto "$real"')
+    assert 'die "the filesystem on $DATA_DEVICE has the same UUID ($uuid) as $others' in body
+    # the advice is for the device given, which is not mounted (the other one may be: the SD card's root, cloned)
+    assert '"give $DATA_DEVICE a UUID of its own, sudo tune2fs -U random $DATA_DEVICE (it is not mounted)' in body
+    assert "<it>" not in body
+
+
+def test_no_unit_hands_dawns_data_to_dawn_or_needs_it_to_start() -> None:
+    """The security review: dawn-core.service had StateDirectory=dawn. At every start, systemd gave the dawn user,
+    recursively, all that was at /var/lib/dawn whenever its top was not dawn's: a disk the installer had left as it is,
+    mounted at boot by a line that names /dev/sdX, became dawn's all the same. It also made dawn-core require that mount
+    (Requires= and After=, as RequiresMountsFor= does): a data partition missing at boot kept Dawn from starting at all,
+    and starting dawn-core mounted a disk the installer had refused to. Dawn's units wait for the mount at boot, no
+    more."""
+    for unit in sorted((DEPLOY / "systemd").glob("*.service")):
+        lines = [ln.strip() for ln in unit.read_text().splitlines() if ln.strip() and not ln.strip().startswith(("#", ";"))]
+        keys = [(ln.split("=", 1)[0], ln.split("=", 1)[-1]) for ln in lines]
+        assert not [k for k, _ in keys if k in ("StateDirectory", "RequiresMountsFor", "WantsMountsFor")], unit.name
+        assert not [k for k, v in keys if k in ("Requires", "BindsTo", "Requisite", "Wants", "PartOf") and "var-lib-dawn.mount" in v], unit.name
+        assert not [v for k, v in keys if k == "WorkingDirectory" and v.startswith("/var/lib/dawn")], unit.name
+    for name in ("dawn-core", "dawn-dab"):  # dawn-dab reads dab.env from Dawn's data
+        text = (DEPLOY / f"systemd/{name}.service").read_text()
+        assert "var-lib-dawn.mount" in " ".join(ln[len("After="):] for ln in text.splitlines() if ln.startswith("After=")).split(), name
+
+
 def data_dir_names_in_the_code() -> set[str]:
     """Every name dawn-core, dawn-timed, dawn-update and the installer make at the top of the data directory, from the
     code itself: `data_dir / "name"`, `data_dir / CONSTANT` (and CONSTANT = "name" in that file), "/var/lib/dawn/name",
@@ -699,10 +788,12 @@ def test_root_does_not_write_into_the_dawn_users_places() -> None:
 
 
 def test_root_chowns_dawns_places_only_recursively() -> None:
-    """chown -R changes a link itself and never follows it; a plain chown follows. The one plain chown is of the top
-    of the filesystem Dawn's data is copied onto, mounted by this run at a mount point under /run only root can reach."""
+    """chown -R changes a link itself and never follows it, and so does chown -h; a plain chown follows. The one plain
+    chown is of the top of the filesystem Dawn's data is copied onto, mounted by this run at a mount point under /run
+    only root can reach; chown -h, of the directory on the SD card that Dawn's data is mounted over, when nothing is."""
     plain = [(n, ln.strip()) for n, ln in code_lines(INSTALL.read_text()) if re.search(r"\bchown (?!-R)", ln)]
     assert [ln for _, ln in plain] == ['if [ -f "$dst" ] && cmp -s "$src" "$dst"; then chown root:root "$dst"; chmod "$mode" "$dst"; return 0; fi',
+                                       'if ! mountpoint -q "$DATA_MP"; then chown -h "$DAWN_USER:$DAWN_USER" "$DATA_MP"; fi',
                                        'chown "$DAWN_USER:$DAWN_USER" "$STAGE"'], plain
     text = INSTALL.read_text()
     assert "STAGE_ROOT=/run/dawn-stage\n" in text
@@ -1013,12 +1104,22 @@ def seed_disk(d: Path, names: list[str]) -> None:
     # /etc/fstab names a loop device itself, which findmnt names too, and DATA_WAS_ON the image behind it: the check
     # took the image for something else mounted there (found end to end), and the data on it was made again from the SD
     ("a loop device by name", ["dawn.db"], "0 mounted now, from /srv/backing.img"),
+    # The security review: what was looked at is what is mounted, not what the line finds once more (a UUID or a label
+    # on a second disk, a copy of this one, say); a UUID or label on two disks is not mounted at all; and an image
+    # others than root could have written (or put in its place) is not even looked at
+    ("by uuid", ["dawn.db"], "0 mounted now, from DEV"),
+    ("a uuid on two disks", ["dawn.db"], "1 UUID=abcd-1234, which /etc/fstab mounts there, is on more than one disk (DEV /dev/sdz9)"),
+    ("a partuuid on two disks", ["dawn.db"], "1 PARTUUID=0a1b2c3d-01, which /etc/fstab mounts there, is on more than one disk (DEV /dev/sdz9)"),
+    ("a link to the disk", ["dawn.db"], "0 mounted now, from DEV"),
+    ("an image others can change", ["dawn.db"], "1 DEV, which /etc/fstab mounts there, is an image that others than root could have written"),
+    ("neither", ["dawn.db"], "1 DEV, which /etc/fstab mounts there, is neither a disk nor an image"),
 ])
 def test_what_fstab_names_is_mounted_first_only_when_it_is_dawns_data(tmp_path: Path, case: str, disk: list[str] | None, want: str) -> None:
     """bring_up_fstab_data, which runs before anything else is done with Dawn's data, and at the end of a run that
     unmounted it: it mounts what /etc/fstab names, as boot would, but only once it is known (looked at where nobody else
     can get at it) to hold Dawn's data and nothing else. The sceptical review: the installer mounted, at /var/lib/dawn,
     a disk found by a line that names it as /dev/sdX (whichever disk has that name today), and handed it to Dawn."""
+    tmp_path = tmp_path.resolve()  # (the device is named with its links resolved)
     dev = tmp_path / ("loop7" if case == "a loop device by name" else "sdb1")
     other = tmp_path / "sdc1"
     sd = tmp_path / "sd"
@@ -1027,7 +1128,14 @@ def test_what_fstab_names_is_mounted_first_only_when_it_is_dawns_data(tmp_path: 
     if case != "missing":
         dev.write_text("")
     fstab = tmp_path / "fstab"
-    fstab.write_text("" if case == "no line" else f"{dev} {sd} ext4 {'loop,' if case == 'the image' else ''}defaults,nofail 0 2\n")
+    image = case in ("the image", "an image others can change")
+    two = ("a uuid on two disks", "a partuuid on two disks")
+    spec = {"by uuid": "UUID=abcd-1234", "a uuid on two disks": "UUID=abcd-1234", "a partuuid on two disks": "PARTUUID=0a1b2c3d-01",
+            "a link to the disk": str(tmp_path / "by-id-usb-disk")}.get(case, str(dev))
+    if case == "a link to the disk":
+        (tmp_path / "by-id-usb-disk").symlink_to(dev)
+    opts = f"{'loop,' if image else ''}defaults,nofail"
+    fstab.write_text("" if case == "no line" else f"{spec} {sd} ext4 {opts} 0 2\n")
     staged = tmp_path / "staged"
     if disk is not None:
         seed_disk(staged, disk)
@@ -1035,7 +1143,8 @@ def test_what_fstab_names_is_mounted_first_only_when_it_is_dawns_data(tmp_path: 
         os.utime(staged / "dawn.db", (500_000, 500_000))
     state = tmp_path / "mounted"
     env = stand_ins(tmp_path, umount='/bin/rm -f "$STATE"', mount='echo "$NEWSRC" >"$STATE"',
-                    findmnt='[ -e "$STATE" ] && cat "$STATE"', mountpoint='[ -e "$STATE" ]', findfs="exit 1",
+                    findmnt='[ -e "$STATE" ] && cat "$STATE"', mountpoint='[ -e "$STATE" ]',
+                    findfs='case "$1" in UUID=abcd-1234|PARTUUID=0a1b2c3d-01) echo "$IMG";; *) exit 1;; esac',
                     losetup='if [ "$4" = /dev/loop5 ]; then echo "$IMG"; elif [ "$4" = "$IMG" ]; then echo /srv/backing.img; else exit 1; fi')
     env.update(STATE=str(state), NEWSRC=str(other if case == "something else mounted" else "/dev/loop5" if case == "the image" else dev), IMG=str(dev))
     stage = "return 1" if case == "no ext4" else f'STAGE="{staged}"; echo "staged $*"'
@@ -1045,6 +1154,11 @@ def test_what_fstab_names_is_mounted_first_only_when_it_is_dawns_data(tmp_path: 
         funcs = funcs.replace("/dev/loop*)", f"{tmp_path}/loop*)")
     script = (PART_HEAD.format(lib=LIB, mp=sd) + 'UNFINISHED=.dawn-copy-unfinished COPIED=.dawn-copy-complete DATA_WAS_ON=""\n' + funcs
               + f'stage_try_mount() {{ {stage}; }}\nstop_for_data() {{ {stop}; }}\n'
+              # (the disks here are plain files: what kind each stands for, whether it is root's alone, and which
+              # other disks carry its UUID, are said for it)
+              + f'data_kind() {{ echo "{"image" if image else "" if case == "neither" else "disk"}"; }}\n'
+              + f'root_only_path() {{ {"return 1" if case == "an image others can change" else "return 0"}; }}\n'
+              + f'spec_others() {{ echo "others asked for $1 beside $2" >&2; {"echo /dev/sdz9" if case in two else ":"}; }}\n'
               + 'rc=0; bring_up_fstab_data || rc=$?\necho "RESULT $rc ${DATA_NOT_UP:-mounted now, from $DATA_WAS_ON}"\necho "FIX $DATA_NOT_UP_FIX"\n')
     r = run_part(script, env, fstab=fstab)
     assert r.returncode == 0, r.stdout
@@ -1052,15 +1166,28 @@ def test_what_fstab_names_is_mounted_first_only_when_it_is_dawns_data(tmp_path: 
     assert result.startswith(want.replace("SPEC", str(dev)).replace("DEV", str(dev)).replace("OTHER", str(other))), (result, r.stdout)
     mounted_at = [a for c, a, _ in ran(tmp_path) if c == "mount"]
     if want.startswith("0") or case in ("something else mounted",):
-        assert "stop_for_data" in r.stdout and mounted_at == [f"-o nosuid,nodev {sd}"], r.stdout
+        # the device itself, as it was looked at, with the line's options and nosuid,nodev
+        assert "stop_for_data" in r.stdout and mounted_at == [f"-t ext4 -o {opts},nosuid,nodev {dev} {sd}"], r.stdout
     else:
         assert mounted_at == [] and ("stop_for_data" not in r.stdout or case == "dawn does not stop"), r.stdout
+    if case in (*two, "an image others can change", "neither"):
+        assert "staged" not in r.stdout, r.stdout  # not looked at either
+    # which other disks carry the UUID or label is asked for every line that names one, of the device itself
+    assert (f"others asked for {spec} beside {dev}" in r.stdout) is (spec.split("=")[0] in ("UUID", "PARTUUID") and case != "missing"), r.stdout
+    if case in two:
+        # the advice names the disk Dawn's data is on, which is not mounted, not the other (the SD card's root, say)
+        assert f"FIX give the disk Dawn's data is on a UUID of its own (sudo tune2fs -U random <it>, while it is not mounted) and put that in the line for {sd} in /etc/fstab in place of {spec}" in r.stdout
     if case in ("empty", "unfinished"):
         assert f"FIX run this again with --data-device {dev}" in r.stdout
     assert (f"staged {dev} loop" in r.stdout) is (case == "the image") or case in ("no line", "missing", "no ext4"), r.stdout
     if case == "something else mounted":
         assert not state.exists()  # taken off again
     assert ("ran on the copy on the SD card while" in r.stdout) is (case == "sd card newer"), r.stdout
+    if case == "sd card newer":
+        # the sceptic's second review: dawn-core writes its database with nothing changed (events, metrics), and the
+        # warning said that alarms, settings and stations had been changed
+        assert "Any alarm, station or setting changed in that time was changed there" in r.stdout
+        assert "(Dawn writes its database when nothing is changed too, so there may be none)" in r.stdout
 
 
 def tree(d: Path) -> list[str]:
@@ -1120,6 +1247,38 @@ def test_what_is_copied_onto_a_data_device_and_what_is_refused(tmp_path: Path, c
         assert not (staged / ".dawn-copy-unfinished").exists() and not (staged / "media/old.mp3").exists()
 
 
+def test_the_way_to_the_sd_cards_copy_says_what_a_restore_does() -> None:
+    """The sceptic's second review: the advice for keeping what Dawn wrote on the SD card while its data partition was
+    away said that only "what it changed then" would be kept, but a restore puts a backup's alarms, stations and DAB
+    lists in place of all of those there are (system/backup.py). It now says so, and starts all of Dawn's units on the
+    SD card's copy (which mounts nothing: see test_no_unit_hands_dawns_data_to_dawn_or_needs_it_to_start)."""
+    r = subprocess.run(["bash", "-c", "set -Eeuo pipefail\nDATA_MP=/var/lib/dawn\n" + install_fns("sd_copy_fix") + "sd_copy_fix /dev/sdb1\n"],
+                       capture_output=True, text=True, timeout=30)
+    assert r.returncode == 0, r.stderr
+    assert "sudo umount /var/lib/dawn && sudo systemctl start dawn-core dawn-timed dawn-dab dawn-face" in r.stdout
+    assert "until /dev/sdb1 is mounted again (by the next reboot, or the next run of this installer)" in r.stdout
+    assert "a restore puts the SD card's alarms, stations and settings in place of all of those on /dev/sdb1" in r.stdout
+    backup = (ROOT / "core/dawn_core/system/backup.py").read_text()
+    assert "s.exec(delete(model))" in backup and 'TABLES = {"alarms": AlarmRow, "presets": PresetRow' in backup  # what that is
+    # the way to go on with the SD card's copy instead, when the data partition is not mounted: systemd reads the
+    # /etc/fstab without that line before Dawn starts
+    assert "take the line for $DATA_MP out of /etc/fstab, then sudo systemctl daemon-reload && sudo systemctl start $units" in function_body(
+        INSTALL.read_text(), "start_after_data")
+
+
+def test_the_directory_on_the_sd_card_is_dawns_before_a_partition_is_mounted_over_it() -> None:
+    """A first install with --data-device made /var/lib/dawn as root, mounted the partition over it, and made only the
+    partition the dawn user's: with that partition missing at boot (nofail), dawn-core ran on a directory it could not
+    write. The directory itself is made the dawn user's first, when nothing is mounted there (it is the SD card's
+    then)."""
+    text = INSTALL.read_text()
+    chown = 'if ! mountpoint -q "$DATA_MP"; then chown -h "$DAWN_USER:$DAWN_USER" "$DATA_MP"; fi'
+    order = ['useradd --system', 'mkdir -p "$DATA_MP" /etc/dawn', chown, '! mountpoint -q "$DATA_MP" && ! bring_up_fstab_data; then',
+             'if [ -n "$DATA_DEVICE" ]; then data_device', 'chown -R "$DAWN_USER:$DAWN_USER" ${DATA_OWNED:+"$DATA_OWNED"} /etc/dawn']
+    at = [text.index(s) for s in order]
+    assert at == sorted(at) and text.count(chown) == 1, order
+
+
 def test_the_main_flow_brings_up_what_fstab_names_before_anything_else() -> None:
     text = INSTALL.read_text()
     flow = text[text.index("# Where Dawn's data is as this run begins"):text.index("\nadopt_copy\n")]
@@ -1128,6 +1287,9 @@ def test_the_main_flow_brings_up_what_fstab_names_before_anything_else() -> None
              'if [ -n "$DATA_DEVICE" ]; then data_device', 'elif [ "$DATA_IMAGE_MB" -gt 0 ]; then data_image']
     at = [flow.index(s) for s in order]
     assert at == sorted(at), order
+    # what was mounted as the run began is kept apart from where the data is later (the empty disk's warning asks it)
+    assert 'if mountpoint -q "$DATA_MP"; then DATA_WAS_ON="$(src_name "$(findmnt -n -o SOURCE --mountpoint "$DATA_MP")")" DATA_AT_START="$DATA_WAS_ON"; fi' in flow
+    assert text.count("DATA_AT_START=") == 2  # that, and empty before it
     # and once mounted, where the data is is known to start_after_data
     for fn in ("mount_data", "move_data_mount", "bring_up_fstab_data"):
         assert "DATA_WAS_ON=" in function_body(text, fn), fn
@@ -1174,21 +1336,26 @@ def test_an_old_data_line_is_brought_up_to_date_without_choosing_a_disk(tmp_path
     assert "UUID=1234-abcd /var/lib/dawn" not in fstab.read_text()
 
 
-@pytest.mark.parametrize(("mounted", "names", "owned", "ends"), [
-    (False, ["dawn.db", "photos/"], True, None),  # the SD card: Dawn's directory, whatever is in it
-    (True, [], True, None),  # a new disk: nothing on it yet
-    (True, ["lost+found/", "media/"], True, None),
-    (True, ["dawn.db", "media/", "logos/"], True, None),
-    (True, ["dawn.db", "backups/"], False, "warn"),  # Dawn's database and somebody's backups: Dawn's kept, nothing handed over
-    (True, ["media/", "song.mp3"], False, "die"),  # somebody's music and no database: plainly not Dawn's
-    (True, ["dawn.db=text", "notes.txt"], False, "die"),
-    (True, ["media/", "logos/", "weather.json"], False, "warn"),  # Dawn's names only, but no database: may be, may not
+@pytest.mark.parametrize(("mounted", "names", "owned", "ends", "start"), [
+    (False, ["dawn.db", "photos/"], True, None, ""),  # the SD card: Dawn's directory, whatever is in it
+    (True, [], True, None, ""),  # a new disk, mounted by this run: nothing on it yet
+    (True, ["lost+found/", "media/"], True, None, ""),
+    (True, ["dawn.db", "media/", "logos/"], True, None, "/dev/sda1"),
+    (True, ["dawn.db", "backups/"], False, "warn", "/dev/sda1"),  # Dawn's database and somebody's backups: Dawn's kept, nothing handed over
+    (True, ["media/", "song.mp3"], False, "die", "/dev/sda1"),  # somebody's music and no database: plainly not Dawn's
+    (True, ["dawn.db=text", "notes.txt"], False, "die", "/dev/sda1"),
+    (True, ["media/", "logos/", "weather.json"], False, "warn", "/dev/sda1"),  # Dawn's names only, but no database: may be, may not
+    # The sceptic's second review: an empty disk mounted at boot (the wrong one, found by /dev/sdX) was handed over and
+    # Dawn started afresh on it with no sign at all. Handed over still (nothing on it to lose), and said, once
+    (True, [], True, "empty", "/dev/sda1"),
+    (True, ["lost+found/", "media/"], True, "empty", "/dev/sda1"),
+    (True, ["lost+found/"], True, None, "/dev/sdb1"),  # what was mounted as the run began is not what is now (a move)
 ])
-def test_a_disk_that_may_not_be_dawns_is_not_handed_to_dawn(tmp_path: Path, mounted: bool, names: list[str], owned: bool, ends: str | None) -> None:
+def test_a_disk_that_may_not_be_dawns_is_not_handed_to_dawn(tmp_path: Path, mounted: bool, names: list[str], owned: bool, ends: str | None, start: str) -> None:
     """The sceptical review and the security review: a disk mounted at /var/lib/dawn by a line that names it as /dev/sdX
     (whichever disk has that name today) was handed to the dawn user (chown -R) unless it held no dawn.db and files Dawn
     does not keep; a disk of somebody's music in a folder called media was. Only Dawn's data, or a disk with nothing on
-    it yet, is made the dawn user's."""
+    it yet, is made the dawn user's; one that holds nothing and was mounted as the run began is said to."""
     data = tmp_path / "data"
     seed_disk(data, names)
     if (data / "media").is_dir() and "song.mp3" in names:
@@ -1197,7 +1364,7 @@ def test_a_disk_that_may_not_be_dawns_is_not_handed_to_dawn(tmp_path: Path, moun
     text = INSTALL.read_text()
     block = text[text.index('DATA_OWNED="$DATA_MP"\n'):text.index("# config.yaml is the dawn user's file")]
     env = stand_ins(tmp_path, mountpoint="exit 0" if mounted else "exit 1", findmnt="echo /dev/sda1", losetup="exit 1", chown="true")
-    script = (PART_HEAD.format(lib=LIB, mp=data) + 'DAWN_USER=dawn\n' + install_fns("die", "warn", "fail_later", "src_name")
+    script = (PART_HEAD.format(lib=LIB, mp=data) + f'DAWN_USER=dawn DATA_AT_START="{start}"\n' + install_fns("die", "warn", "fail_later", "src_name")
               + 'as_dawn() { "$@"; }\n' + PART_TAIL.replace("trap interrupted INT TERM\n", "") + block + 'echo "went on"\n')
     r = run_part(script, env)
     chowns = [a for c, a, _ in ran(tmp_path) if c == "chown"]
@@ -1207,6 +1374,9 @@ def test_a_disk_that_may_not_be_dawns_is_not_handed_to_dawn(tmp_path: Path, moun
     assert r.returncode == 0 and "went on" in r.stdout, r.stdout
     assert chowns == ([f"-R dawn:dawn {data} /etc/dawn"] if owned else ["-R dawn:dawn /etc/dawn"]), chowns
     assert ("it is left as it is, and what is on it is not made the dawn user's" in r.stdout) is (ends == "warn"), r.stdout
+    assert ("which holds nothing: Dawn starts there afresh" in r.stdout) is (ends == "empty"), r.stdout
+    if ends == "empty":
+        assert "/var/lib/dawn is mounted from /dev/sda1, which holds nothing" in r.stdout.replace(str(data), "/var/lib/dawn"), r.stdout
 
 
 @pytest.mark.parametrize("owned", ["unset", "/var/lib/dawn", ""])

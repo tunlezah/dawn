@@ -1,7 +1,10 @@
 [Unit]
 Description=Dawn core (state, alarms, audio arbiter, API)
 Documentation=https://github.com/tunlezah/dawn
-After=network.target chrony.service bluetooth.service user@@UID@.service
+# Dawn's data, when it is on a partition of its own (a line in /etc/fstab, with nofail): waited for at boot, up to that
+# line's device timeout, but not required. Without it Dawn runs on the copy on the SD card, and nothing here has systemd
+# mount whatever the line finds, or hand it to the dawn user (see StateDirectory= below)
+After=network.target chrony.service bluetooth.service user@@UID@.service var-lib-dawn.mount
 Wants=user@@UID@.service
 # never give up restarting: the alarms live here (systemd's default stops after 5 starts in 10 s)
 StartLimitIntervalSec=0
@@ -35,7 +38,11 @@ RuntimeDirectoryMode=0755
 # kept until reboot (systemd deletes it whenever the service stops by default): a ring stopped while the
 # database could not be written leaves a marker here, so the restart does not bring it back
 RuntimeDirectoryPreserve=yes
-StateDirectory=dawn
+# No StateDirectory=dawn. At every start systemd gives the dawn user, recursively, all that is at /var/lib/dawn when its
+# top is not the dawn user's (a disk the installer left as it is, mounted at boot by a line that names /dev/sdX, say),
+# and it makes this unit require that mount: Requires= and After= on it, as RequiresMountsFor= would, so a data
+# partition missing at boot kept Dawn from starting at all, and starting dawn-core mounted what the installer refused.
+# The installer makes /var/lib/dawn, the dawn user's.
 # modest hardening (GPIO/I2C/audio need device access, so no PrivateDevices)
 NoNewPrivileges=false
 ProtectHome=read-only
