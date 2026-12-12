@@ -80,9 +80,14 @@ class AudioBackend:
         return []
     async def default_sink(self) -> str | None:
         return None
-    async def set_default_sink(self, sink: Sink) -> None: ...
-    async def set_volume(self, percent: int) -> None: ...
-    async def set_mute(self, muted: bool) -> None: ...
+    # These three say how it went, for the caller that wants to know (AudioService looks at the outputs again after a
+    # refusal): True done, False refused at once (what it was aimed at is gone), None not known.
+    async def set_default_sink(self, sink: Sink) -> bool | None:
+        return None
+    async def set_volume(self, percent: int) -> bool | None:
+        return None
+    async def set_mute(self, muted: bool) -> bool | None:
+        return None
     async def set_eq(self, bass_db: float, treble_db: float, highpass_hz: float | None = None) -> None: ...
     async def stream_running(self, client_name: str) -> bool | None:
         """True/False when known, None when the backend cannot tell."""
@@ -101,10 +106,26 @@ class PipeWireBackend(AudioBackend):
     def __init__(self) -> None:
         self._eq_present = False
         self._hw_sink: Sink | None = None
+        self.instance: str | None = None  # the running PipeWire's cookie (a new one after every restart of it)
+        self._refused: str | None = None  # the last refusal logged
 
     @property
     def eq_present(self) -> bool:
         return self._eq_present
+
+    async def _wpctl(self, *args: str) -> bool | None:
+        """True: done. False: refused at once (the node it names is gone, or PipeWire is not there to ask). None: no
+        answer in time, or no wpctl: nothing that looking at the outputs again would mend."""
+        rc, out = await run("wpctl", *args)
+        if rc == 0:
+            self._refused = None
+            return True
+        text = out.strip().splitlines()
+        msg = f"wpctl {' '.join(args)}: {text[0] if text else f'exit {rc}'}"
+        if msg != self._refused:
+            self._refused = msg
+            log.warning("%s", msg)
+        return None if rc in (124, 127) else False
 
     async def start(self) -> None:
         rc, _ = await run("wpctl", "status")
@@ -135,6 +156,8 @@ class PipeWireBackend(AudioBackend):
         for n in await self._dump():
             info = n.get("info") or {}
             props = info.get("props") or {}
+            if n.get("type") == "PipeWire:Interface:Core" and info.get("cookie") is not None:
+                self.instance = str(info["cookie"])
             if props.get("media.class") != "Audio/Sink":
                 continue
             name = props.get("node.name", "")
@@ -151,17 +174,22 @@ class PipeWireBackend(AudioBackend):
         m = re.search(r'node\.name = "([^"]+)"', out)
         return m.group(1) if m else None
 
-    async def set_default_sink(self, sink: Sink) -> None:
+    async def set_default_sink(self, sink: Sink) -> bool | None:
         self._hw_sink = sink
         if self._eq_present:
             # everything plays into the EQ sink; its output stream targets the hardware sink
             eq_id, out_id = await self._eq_nodes()
+            ok: bool | None = True
             if eq_id:
-                await run("wpctl", "set-default", eq_id)
+                ok = await self._wpctl("set-default", eq_id)
             if out_id:
-                await run("pw-metadata", "-n", "default", out_id, "target.object", sink.name)
-        else:
-            await run("wpctl", "set-default", sink.id)
+                rc, _ = await run("pw-metadata", "-n", "default", out_id, "target.object", sink.name)
+                if rc != 0 and ok:
+                    ok = None if rc in (124, 127) else False
+            if not eq_id or not out_id:
+                return False  # the chain's nodes are not in the graph (yet, after a restart): to be done again
+            return ok
+        return await self._wpctl("set-default", sink.id)
 
     async def _eq_nodes(self) -> tuple[str | None, str | None]:
         eq_id = out_id = None
@@ -175,13 +203,13 @@ class PipeWireBackend(AudioBackend):
                 out_id = str(n.get("id"))
         return eq_id, out_id
 
-    async def set_volume(self, percent: int) -> None:
+    async def set_volume(self, percent: int) -> bool | None:
         target = self._hw_sink.id if self._hw_sink else "@DEFAULT_AUDIO_SINK@"
-        await run("wpctl", "set-volume", "-l", "1.0", target, f"{max(0, min(100, percent)) / 100:.3f}")
+        return await self._wpctl("set-volume", "-l", "1.0", target, f"{max(0, min(100, percent)) / 100:.3f}")
 
-    async def set_mute(self, muted: bool) -> None:
+    async def set_mute(self, muted: bool) -> bool | None:
         target = self._hw_sink.id if self._hw_sink else "@DEFAULT_AUDIO_SINK@"
-        await run("wpctl", "set-mute", target, "1" if muted else "0")
+        return await self._wpctl("set-mute", target, "1" if muted else "0")
 
     async def set_eq(self, bass_db: float, treble_db: float, highpass_hz: float | None = None) -> None:
         if not self._eq_present:
@@ -237,23 +265,26 @@ class AlsaBackend(AudioBackend):
             sinks.append(Sink(id=card, name=name, description=desc.strip(), kind=classify_sink(name, desc)))
         return sinks
 
-    async def set_default_sink(self, sink: Sink) -> None:
+    async def set_default_sink(self, sink: Sink) -> bool | None:
         self.card = sink.id
         rc, out = await run("amixer", "-c", sink.id, "scontrols")
         for cand in ("Master", "PCM", "Digital", "Headphone", "Speaker"):
             if f"'{cand}'" in out:
                 self.control = cand
                 break
+        return None
 
-    async def set_volume(self, percent: int) -> None:
+    async def set_volume(self, percent: int) -> bool | None:
         if self.card is None:
-            return
+            return None
         await run("amixer", "-q", "-c", self.card, "sset", self.control, f"{percent}%")
+        return None
 
-    async def set_mute(self, muted: bool) -> None:
+    async def set_mute(self, muted: bool) -> bool | None:
         if self.card is None:
-            return
+            return None
         await run("amixer", "-q", "-c", self.card, "sset", self.control, "mute" if muted else "unmute")
+        return None
 
 
 class SimBackend(AudioBackend):
@@ -280,15 +311,18 @@ class SimBackend(AudioBackend):
     async def default_sink(self) -> str | None:
         return self.default
 
-    async def set_default_sink(self, sink: Sink) -> None:
+    async def set_default_sink(self, sink: Sink) -> bool | None:
         self.default = sink.name
         log.info("sim: default sink -> %s", sink.description)
+        return True
 
-    async def set_volume(self, percent: int) -> None:
+    async def set_volume(self, percent: int) -> bool | None:
         self.volume = percent
+        return True
 
-    async def set_mute(self, muted: bool) -> None:
+    async def set_mute(self, muted: bool) -> bool | None:
         self.muted = muted
+        return True
 
     async def set_eq(self, bass_db: float, treble_db: float, highpass_hz: float | None = None) -> None:
         self.eq = (bass_db, treble_db)

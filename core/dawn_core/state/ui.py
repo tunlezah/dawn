@@ -183,6 +183,7 @@ class RingingInfo(BaseModel):
     fallback_reason: str | None = None  # why it left the rung above
     audible: bool | None = None  # audio confirmed flowing on this rung (None: not known yet)
     face_beep: bool = False  # the face beeps too: core's own sound may not be getting out
+    piezo: str | None = None  # why the GPIO buzzer has joined in beside the ring's own sound (None: it has not)
     volume_target: int = 70
     ends_at: str | None = None
 

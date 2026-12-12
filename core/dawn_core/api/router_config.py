@@ -50,7 +50,7 @@ def get_defaults() -> dict[str, Any]:
 @router.patch("")
 async def patch_config(patch: dict[str, Any], ctx: DawnContext = Depends(get_ctx)) -> dict[str, Any]:
     """Deep-merge a partial document into the config, validate, write and hot-apply. A change to a setting that
-    belongs to the install (programs, paths, addresses: config/policy.py) is refused with 403."""
+    belongs to the install (programs, paths, addresses, wiring: config/policy.py) is refused with 403."""
     try:
         new = await ctx.cfg_mgr.update(policy.unmask(ctx.config, patch), policy=policy.refuse_locked)
     except ValidationError as e:

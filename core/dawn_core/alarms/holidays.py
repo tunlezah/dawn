@@ -10,8 +10,8 @@ import holidays as _holidays
 
 log = logging.getLogger("dawn.holidays")
 
-# Holidays the `holidays` package lists for a state that only apply in part of it.
-# They count only when holiday_scope == "include_regional".
+# Holidays that only apply in part of a state. They count only when holiday_scope == "include_regional".
+# Older releases of the `holidays` package list them under the state itself, so they are known by name...
 REGIONAL_ONLY: dict[str, tuple[str, ...]] = {
     "QLD": ("The Royal Queensland Show",),
     "NT": ("Alice Springs Show Day", "Tennant Creek Show Day", "Katherine Show Day", "Darwin Show Day", "Borroloola Show Day"),
@@ -19,6 +19,11 @@ REGIONAL_ONLY: dict[str, tuple[str, ...]] = {
         "Royal Hobart Regatta", "Recreation Day", "Launceston Cup", "King Island Show", "Devonport Cup",
         "Burnie Show", "Royal Launceston Show", "Royal Hobart Show", "Flinders Island Show", "Devonport Show", "Agfest",
     ),
+}
+# ...newer ones moved them to lists of their own under the state (the Ekka to "Brisbane"); a day found only there
+# is regional. A name the installed release does not have is simply not asked for.
+REGIONAL_LISTS: dict[str, tuple[str, ...]] = {
+    "QLD": ("Brisbane",),
 }
 
 
@@ -29,6 +34,30 @@ def _calendar(region: str, year: int) -> dict[date, str]:
     except Exception as e:  # noqa: BLE001
         log.error("holiday calendar for %s/%s failed: %s", region, year, e)
         return {}
+
+
+@lru_cache(maxsize=64)
+def _regional(region: str, year: int) -> dict[date, str]:
+    """The days that are holidays in part of `region` only, from the package's regional lists: what such a list has
+    that the state's own calendar has not."""
+    out: dict[date, str] = {}
+    state = _calendar(region, year)
+    try:
+        known = set(getattr(_holidays.AU, "subdivisions", ()) or ())
+    except Exception:  # noqa: BLE001
+        known = set()
+    for sub in REGIONAL_LISTS.get(region, ()):
+        if sub not in known:
+            continue
+        try:
+            days = dict(_holidays.AU(subdiv=sub, years=year).items())
+        except Exception as e:  # noqa: BLE001
+            log.error("regional holiday list %s/%s failed: %s", sub, year, e)
+            continue
+        for d, name in days.items():
+            if d not in state:
+                out.setdefault(d, name)
+    return out
 
 
 class HolidayCalendar:
@@ -50,6 +79,13 @@ class HolidayCalendar:
             if is_regional and self.scope != "include_regional":
                 continue
             out.append((d, name, is_regional))
+        if self.scope == "include_regional":
+            have = {d for d, _, _ in out}
+            for d, name in sorted(_regional(self.region, year).items()):
+                if d in have or any(x in name.lower() for x in self.exclude):
+                    continue
+                out.append((d, name, True))
+            out.sort(key=lambda h: h[0])
         for d in sorted(self.extra):
             if d.year == year:
                 out.append((d, "Custom holiday", False))

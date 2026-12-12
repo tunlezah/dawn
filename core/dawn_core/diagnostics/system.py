@@ -16,6 +16,26 @@ from .host import Host
 UNITS = ["dawn-core", "dawn-dab", "dawn-timed", "dawn-face", "gpsd", "chrony", "shairport-sync", "nqptp", "bluetooth", "NetworkManager", "avahi-daemon"]
 
 
+def _piezo(ctx: DawnContext, alarms: Any) -> dict[str, Any] | None:
+    """The GPIO buzzer: its pin, whether it is held, and what went wrong taking it."""
+    b = ctx.config.alarm_defaults.buzzer
+    try:
+        from ..alarms.buzzer import pin_also
+
+        g = alarms.buzzer.gpio
+        return {"pin": b.gpio_pin, "active_high": b.gpio_active_high, "claimed": bool(g.claimed), "beeping": bool(g.beeping),
+                "problem": g.problem, "unanswered_min": b.unanswered_after_minutes, "also": pin_also(b.gpio_pin)}
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _listen(alarms: Any) -> dict[str, Any] | None:
+    try:
+        return alarms.listener.status()
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def _svc(ctx: DawnContext, module: str, cls: str) -> Any:
     import importlib
 
@@ -80,6 +100,7 @@ async def collect(ctx: DawnContext, host: Host) -> dict[str, Any]:
             "missed_24h": [e for e in events if e["kind"] == "alarm_missed"],
             "restored_24h": [e for e in events if e["kind"] == "ring_restored"],
             "backup_tone_problem": alarms.buzzer.problem if alarms else None, "gpio_buzzer": cfg.alarm_defaults.buzzer.gpio_pin,
+            "piezo": _piezo(ctx, alarms) if alarms else None, "listen": _listen(alarms) if alarms else None,
         },
         "airplay": {"enabled": cfg.airplay.enabled, "available": st.airplay.available, "name": st.airplay.name, "active": st.airplay.active,
                     "pipe": await host.exists(cfg.airplay.metadata_pipe)},
@@ -194,6 +215,8 @@ def checks(f: dict[str, Any]) -> list[Check]:
     r = al.get("ringing")
     if r and r["tier"] != "source":
         alarm("ringing", "Ringing now", "warn" if r["tier"] == "chime" else "fail", f"{r['label']} is ringing on {tier_name[r['tier']]}: {r.get('fallback_reason') or 'its source gave no audio'}.")
+    if r and r.get("piezo"):
+        alarm("piezo", "GPIO buzzer joined in", "warn", f"{r['label']} is ringing and the GPIO buzzer beeps with it: {r['piezo']}.")
     p = al.get("prepare")
     if p:
         when = p["at"][11:16]
@@ -209,7 +232,9 @@ def checks(f: dict[str, Any]) -> list[Check]:
         n = len(al["backup_tone_24h"])
         alarm("backup", "Alarm sound", "fail", f"{n} alarm{'s' if n > 1 else ''} in the last 24 hours fell back to the backup tone: neither the alarm's source nor the chime could be heard."
               + (f" Backup tone: {al['backup_tone_problem']}." if al["backup_tone_problem"] else ""),
-              "Check the output and Audio flowing above, and play a test tone. A buzzer on a GPIO pin (alarm_defaults.buzzer.gpio_pin) sounds even when the speaker cannot.",
+              "Check the output and Audio flowing above, and play a test tone. "
+              + ("The GPIO buzzer beeps with the backup tone, speaker or no speaker." if al.get("gpio_buzzer") is not None
+                 else "A piezo buzzer on a GPIO pin (alarm_defaults.buzzer.gpio_pin) would sound even when the speaker cannot."),
               ["audio.test_tone"])
     if al.get("missed_24h"):
         n = len(al["missed_24h"])
@@ -218,6 +243,67 @@ def checks(f: dict[str, Any]) -> list[Check]:
     if al.get("restored_24h"):
         alarm("restored", "Rings carried over a restart", "warn", f"dawn-core restarted during a ring {len(al['restored_24h'])} time(s) in the last 24 hours; the ring carried on.",
               "See System → Logs for why it restarted.")
+    sim = bool((f.get("system") or {}).get("sim"))
+    pz = al.get("piezo")
+    if pz and not sim:
+        pin = pz.get("pin")
+        if pin is None:
+            alarm("buzzer", "GPIO buzzer", "info", "None is set: the backup tone has only the speaker, so nothing can sound when the speaker cannot.",
+                  "With an active piezo buzzer on a pin (26 is header pin 37, its − to pin 39), set alarm_defaults.buzzer.gpio_pin in /etc/dawn/config.yaml on the clock.")
+        elif pz.get("also"):
+            alarm("buzzer", "GPIO buzzer", "warn", f"Set to GPIO{pin}, which on the reference build is {pz['also']}: driving a buzzer there gets in its way"
+                  + (" and can leave the speaker silent." if pin in (18, 19, 20, 21, 25) else "."),
+                  "Move the buzzer to a free pin (26 is header pin 37) and set alarm_defaults.buzzer.gpio_pin in /etc/dawn/config.yaml on the clock to match. "
+                  "If this clock has nothing on that pin (another sound card, no I2C parts), this can be left as it is.",
+                  ["audio.test_buzzer"])
+        elif pz.get("problem") and not pz.get("claimed"):
+            alarm("buzzer", "GPIO buzzer", "fail", f"GPIO{pin} cannot be used: {pz['problem']}.",
+                  "Check the pin number and that nothing else is on it (the encoder, the big button, the display's backlight). It is tried again whenever an alarm needs it.",
+                  ["audio.test_buzzer"])
+        elif pz.get("claimed"):
+            after = pz.get("unanswered_min") or 0
+            alarm("buzzer", "GPIO buzzer", "ok", f"Ready on GPIO{pin} ({'active high' if pz.get('active_high') else 'active low'})"
+                  + (", beeping now" if pz.get("beeping") else "") + ". It beeps with the backup tone, and joins a ring whose pinned output is missing"
+                  + (f" or that nobody has answered for {after} min." if after else "."),
+                  "Beep it once to know that it is heard.", ["audio.test_buzzer"])
+        else:
+            alarm("buzzer", "GPIO buzzer", "info", f"Set to GPIO{pin}; its pin is taken a few seconds after dawn-core starts.", None, ["audio.test_buzzer"])
+    li = al.get("listen")
+    if li and not sim:
+        rec = li.get("record") or {}
+        when = str(rec.get("at") or "")[:16].replace("T", " ")
+        check = ["audio.test_microphone"]
+        if not li.get("enabled"):
+            alarm("microphone", "Microphone check", "off", "Off: nothing listens to the room, so an alarm playing into an amplifier without power or a loose speaker wire is not noticed.",
+                  "With a USB microphone near the speaker, set alarm_defaults.listen.enabled to true in /etc/dawn/config.yaml on the clock, then check the microphone here.")
+        elif not li.get("card"):
+            alarm("microphone", "Microphone check", "warn", "No USB microphone found: rings are not listened to." if not li.get("device")
+                  else f"No sound card {li['device']!r} that can record: rings are not listened to.",
+                  "Plug it in (it shows in /proc/asound/cards), or name the card in alarm_defaults.listen.device (in /etc/dawn/config.yaml on the clock).")
+        elif li.get("trusted"):
+            alarm("microphone", "Microphone check", "warn" if li.get("problem") else "ok",
+                  f"{li['card']} heard the chime {rec.get('rise_db')} dB above the room at volume {rec.get('volume')} ({when}). "
+                  f"A ring at volume {li.get('judge_volume')} or above that it cannot hear for {li.get('after_s')} s has the GPIO buzzer join in; "
+                  "one it still cannot hear after that, or with no GPIO buzzer set, goes to the backup tone."
+                  + (f" Last trouble: {li['problem']}." if li.get("problem") else ""),
+                  "Only loudness is measured, while a ring sounds and for a few seconds before an alarm; nothing is recorded.", check)
+        elif rec.get("dropped_at"):
+            alarm("microphone", "Microphone check", "warn",
+                  f"{li['card']} is not believed since {str(rec['dropped_at'])[:16].replace('T', ' ')}: {rec.get('note') or 'it did not hear the backup tone'}. Rings are not judged by it.",
+                  "See that it is plugged in, not muted (alsamixer, F4) and near the speaker, then check it again.", check)
+        elif rec and li.get("other_card"):
+            alarm("microphone", "Microphone check", "warn", f"{li['card']} is not the microphone that was checked ({rec.get('name')}): rings are not judged by it.", "Check this one.", check)
+        elif li.get("other_output"):
+            alarm("microphone", "Microphone check", "warn",
+                  f"The output, or the ceiling on its volume, is not what it was when {li['card']} was checked ({when}): rings are not judged by it.",
+                  "Check it again with the output as it is now. (While PipeWire is restarting this shows for a moment and goes by itself.)", check)
+        elif rec:
+            alarm("microphone", "Microphone check", "warn",
+                  f"{li['card']} heard the chime only {rec.get('rise_db')} dB above the room at volume {rec.get('volume')} ({when}); it needs {rec.get('need_db')} dB. Rings are not judged by it.",
+                  "Move it nearer the speaker, or raise alarm_defaults.listen.min_volume, and check again.", check)
+        else:
+            alarm("microphone", "Microphone check", "warn", f"{li['card']} has not been checked against the speaker yet: rings are not judged by it.",
+                  "The check plays the chime for a few seconds at alarm_defaults.listen.min_volume and listens for it.", check)
     # ---- airplay
     ap = f["airplay"]
     if not ap["enabled"]:

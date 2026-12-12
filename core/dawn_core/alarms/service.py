@@ -39,6 +39,7 @@ from ..state.ui import AlarmPrep, AlarmSummary, NextAlarm
 from ..tasks import spawn
 from .buzzer import Buzzer, BuzzerSource
 from .holidays import HolidayCalendar
+from .listener import Listener
 from .ringing import MAX_RING_MINUTES, RingRequest, RingSession, ring_limit_s
 from .scheduler import AlarmSpec, due_occurrence, next_occurrence, parse_stamp
 from .schemas import AlarmIn, AlarmOut
@@ -50,6 +51,7 @@ PREP_EVERY_S = 20.0  # re-check a prepared alarm this often
 PREP_RETRY_S = 5.0  # and this often while something is not ready
 PREP_FRESH_S = 60.0  # a check older than this does not decide where a ring starts
 PREP_TIMEOUT_S = 150.0  # a check still running after this (a decoder restart that never returns) is given up on
+AMBIENT_TIMEOUT_S = 8.0  # the microphone's few seconds of the room, at the end of a check, may not hold the next check up
 RESUME_MAX_AGE = timedelta(hours=4)  # a saved ring older than this is not carried on after a restart
 
 
@@ -117,6 +119,7 @@ class AlarmService(Service):
         self.ctx = ctx
         self.ring: RingSession | None = None
         self.buzzer = Buzzer(ctx)
+        self.listener = Listener(ctx)  # the microphone check (off unless alarm_defaults.listen.enabled)
         self._task: asyncio.Task[None] | None = None
         self._calendars: dict[tuple[str, str], HolidayCalendar] = {}
         self._light_wake_alarm: int | None = None
@@ -174,7 +177,37 @@ class AlarmService(Service):
             log.exception("cannot read the leave setting")
         self.publish_safe(force=True)
         self._migrate_max_ring()
+        if self.buzzer.piezo_pin() is not None:
+            spawn(self._claim_piezo_at_start(), name="piezo-claim", owner="alarms")
         await self._resume_ring()
+
+    async def _claim_piezo_at_start(self) -> None:
+        """Take the GPIO buzzer's pin now, not at the first alarm that needs it: a pin that cannot be used (wrong
+        number, something else on it, no GPIO access) then shows under Diagnostics today. Once the inputs have set
+        GPIO up (they start after this service and choose the pin factory, inputs.pin_factory), so the buzzer is on
+        the same one as when its pin was first taken at the first backup tone."""
+        for _ in range(30):
+            try:
+                from ..inputs.service import InputService
+
+                if self.ctx.svc(InputService).backend is not None:
+                    break
+            except Exception:  # noqa: BLE001
+                break  # no input service: nothing to wait for
+            await asyncio.sleep(0.5)
+        self._claim_piezo()
+
+    async def _claim_piezo_later(self) -> None:
+        await asyncio.sleep(1.0)
+        self._claim_piezo()
+
+    def _claim_piezo(self) -> None:
+        try:
+            pin = self.buzzer.piezo_pin()
+            if self.buzzer.piezo_claim():
+                log.info("GPIO buzzer ready on GPIO%s", pin[0] if pin else "?")
+        except Exception:  # noqa: BLE001
+            log.exception("the GPIO buzzer's pin could not be taken")
 
     def _migrate_max_ring(self) -> None:
         """Once: alarms saved before the hour's limit, on the old default of 30 min or above an hour, move to 60."""
@@ -208,6 +241,11 @@ class AlarmService(Service):
     async def on_config(self, old: DawnConfig, new: DawnConfig) -> None:
         if old.holidays != new.holidays or old.general.timezone != new.general.timezone:
             self._calendars.clear()
+        if old.alarm_defaults.buzzer != new.alarm_defaults.buzzer or old.inputs != new.inputs:
+            self._claim_piezo()  # another pin, or none: taken (or let go of) now
+            if self.buzzer.piezo_pin() is not None and not self.buzzer.gpio.claimed:
+                # the pin may be one the inputs are about to let go of (they take this change in after the alarms)
+                spawn(self._claim_piezo_later(), name="piezo-claim", owner="alarms")
         self.publish_safe(force=True)
 
     async def _make_buzzer(self, arg: str, level: str = "alarm") -> BuzzerSource:
@@ -673,6 +711,12 @@ class AlarmService(Service):
             else:
                 (log.info if self._prep.pending else log.warning)("%s at %s: %s (starts on the %s)", row.label, at.strftime("%H:%M"), "; ".join(problems), start)
             self.ctx.db.log_event("alarm_prepare", id=key[0], label=row.label, occurrence=key[1], ready=not problems, problems=problems, start_tier=start)
+        # last, and bounded: the room's own noise for the microphone check to compare the ring with (it does nothing
+        # unless a checked microphone is in use, and never while anything plays)
+        try:
+            await asyncio.wait_for(self.listener.sample_ambient(), AMBIENT_TIMEOUT_S)
+        except Exception as e:  # noqa: BLE001
+            log.debug("listening to the room ahead of %s failed: %s", row.label, e)
 
     async def _check(self, row: AlarmRow, key: tuple[int, str], ref: str) -> tuple[list[str], bool, str]:
         """(what is not ready, whether that is a step under way rather than a fault, the rung the ring would start on)."""
@@ -774,7 +818,7 @@ class AlarmService(Service):
         if cur is not None:
             log.info("replacing active ring %s with %s", cur.req.label, req.label)
             await cur.stop("replaced")
-        session = RingSession(self.ctx, req, self._ring_done, buzzer=self.buzzer, persist=self._persist_ring)
+        session = RingSession(self.ctx, req, self._ring_done, buzzer=self.buzzer, persist=self._persist_ring, listener=self.listener)
         self.ring = session
         await session.start()
         return session
@@ -828,7 +872,7 @@ class AlarmService(Service):
         req.start_reason = data.get("fallback_reason")
         log.warning("carrying on with %s after a restart (%s)", req.label, "snoozed" if snoozed and snoozed > now else "ringing")
         self.ctx.db.log_event("ring_restored", ring_kind=req.kind, label=req.label, alarm_id=req.alarm_id, snoozed_until=data.get("snoozed_until"))
-        session = RingSession(self.ctx, req, self._ring_done, buzzer=self.buzzer, persist=self._persist_ring)
+        session = RingSession(self.ctx, req, self._ring_done, buzzer=self.buzzer, persist=self._persist_ring, listener=self.listener)
         session.started_at = started
         session.snooze_count = int(data.get("snooze_count") or 0)
         session.prev_volume = int(data.get("prev_volume", session.prev_volume))

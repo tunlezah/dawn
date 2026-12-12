@@ -7,6 +7,11 @@ dawn-core run a program of their choosing or read any file it can, and the API h
 settings are *locked*: they are read and shown like the rest, and changed only in /etc/dawn/config.yaml on the clock
 (over SSH), which is where the installer and a hand edit put them.
 
+Two pieces of wiring are locked for the same reason, since 0.8.0. The GPIO buzzer's pin is driven as an output from
+the moment dawn-core starts: pointed at a pin something else uses (GPIO25 holds the I2S amplifier switched on) it
+silences every alarm while everything reads healthy. And the microphone: whether one is listened to at all is for
+whoever has the clock in their hands to say, not for any device on the network.
+
   PATCH /api/config    a locked setting that would change is refused (LockedSetting -> 403). Sending one with the
                        value it already has is fine, so a client can send back a whole section it read.
   PUT /api/config,     the locked settings keep the values the clock has now; the rest of the document applies
@@ -70,6 +75,11 @@ LOCKED: tuple[str, ...] = (
     "system.update_repo_dir",
     "system.sudo_binary",
     "diagnostics.timed_status_file",
+    # wiring: a pin it drives as an output from start-up, and whether (and on which card) it opens a microphone
+    "alarm_defaults.buzzer.gpio_pin",
+    "alarm_defaults.buzzer.gpio_active_high",
+    "alarm_defaults.listen.enabled",
+    "alarm_defaults.listen.device",
 )
 
 

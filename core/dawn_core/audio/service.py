@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from collections.abc import Awaitable, Callable, Iterable
 from contextlib import suppress
 from datetime import timedelta
@@ -33,6 +34,10 @@ log = logging.getLogger("dawn.audio")
 
 SourceFactory = Callable[[str, str], Awaitable[AudioSource]]  # (argument, level) -> source
 
+FAST_LOOKS = 15  # looks, one every 2 s, while the output (or the pinned one) is missing; after that the usual pace
+LOOK_AGAIN_EVERY_S = 5.0  # a refused volume or mute command has the outputs looked at again at most this often
+ROUTE_RETRIES = 12  # periodic refreshes (10 s apart) that set an output up again while the backend says it is not done
+
 
 class AudioService(Service):
     name = "audio"
@@ -54,6 +59,13 @@ class AudioService(Service):
         self._last_published_level: str | None = None
         self._pinned_missing_logged: str | None = None
         self._last_source: str | None = None  # `last-played`, as last read or set
+        self._sink_lock = asyncio.Lock()  # one look at the outputs at a time
+        self._instance: str | None = None  # the backend's PipeWire instance when the output was last set up
+        self._route_retry = 0  # refreshes left that set the output up again (the backend said it was not done)
+        self._looked_again = 0.0  # monotonic time the last look after a refused command ended
+        self._look_task: asyncio.Task[None] | None = None  # that look, while it runs (never awaited by a command)
+        self._eq_stale = False  # PipeWire restarted and the EQ chain's values have not been set again since
+        self.missing_looks = 0  # looks at the outputs in a row that found none, or not the pinned one
         self.register_factory("chime", self._make_chime)
         self.register_factory("url", self._make_url)
         self.register_factory("playlist", self._make_playlist)
@@ -89,6 +101,8 @@ class AudioService(Service):
     async def stop(self) -> None:
         if self._task:
             self._task.cancel()
+        if self._look_task and not self._look_task.done():
+            self._look_task.cancel()
         await self.arbiter.release_all()
         for p in self.players.values():
             try:
@@ -119,12 +133,18 @@ class AudioService(Service):
             try:
                 if n % 15 == 0:
                     await self._retry_pipewire()
-                if n % (30 if self._cool() else 5) == 0:  # every 10 s, every minute in cool mode
+                if self._look_due(n):
                     await self.refresh_sinks()
                 self.ctx.store.state.audio.audio_flowing = await self.audio_flowing()
                 self.publish()
             except Exception:  # noqa: BLE001
                 log.exception("audio loop")
+
+    def _look_due(self, n: int) -> bool:
+        """Every 10 s, every minute in cool mode. And at every turn (2 s) for the first half minute that there is no
+        output, or not the pinned one: after PipeWire restarted the amp's node is back seconds later (an alarm must
+        not stay on the next output for a minute), and a ring's guard wants a second look before it believes the first."""
+        return n % (30 if self._cool() else 5) == 0 or 0 < self.missing_looks <= FAST_LOOKS
 
     async def _retry_pipewire(self) -> None:
         """PipeWire not answering when core started means the ALSA fallback (or no backend) for the whole run, and
@@ -169,6 +189,10 @@ class AudioService(Service):
 
     def has_output(self) -> bool:
         return self.backend.name != "none" and bool(self._sinks)
+
+    def output_name(self) -> str | None:
+        """The output in use, by the name it keeps across restarts (None: there is none)."""
+        return self._sink.name if self._sink else None
 
     async def player(self, client_name: str) -> Player:
         p = self.players.get(client_name)
@@ -292,8 +316,8 @@ class AudioService(Service):
             self.hand_changes += 1
         if self.muted and volume > 0:
             self.muted = False
-            await self.backend.set_mute(False)
-        await self.backend.set_volume(self.hw_volume(volume))
+            await self._hw(self.backend.set_mute(False))
+        await self._hw(self.backend.set_volume(self.hw_volume(volume)))
         if persist:
             self.ctx.db.try_set("audio.volume", volume)
             self.ctx.db.try_set("audio.muted", self.muted)
@@ -308,7 +332,7 @@ class AudioService(Service):
 
     async def set_mute(self, muted: bool | None = None, *, overlay: bool = True) -> bool:
         self.muted = (not self.muted) if muted is None else muted
-        await self.backend.set_mute(self.muted)
+        await self._hw(self.backend.set_mute(self.muted))
         self.ctx.db.try_set("audio.muted", self.muted)
         if overlay:
             self._show_overlay()
@@ -321,7 +345,32 @@ class AudioService(Service):
         if self.muted:
             await self.set_mute(False, overlay=False)
         else:
-            await self.backend.set_mute(False)
+            await self._hw(self.backend.set_mute(False))
+
+    async def _hw(self, call: Awaitable[bool | None]) -> None:
+        """A volume or mute command to the backend. One it refuses at once was aimed at an output that is no longer
+        there (PipeWire restarted by itself, a DAC replugged): the outputs are looked at again, which sets the volume
+        and the mute (as they are by then) on what is there now. That look runs beside the caller, never in its way:
+        a ring that is starting gets on to its sound whatever the look finds or however long it takes. A command
+        that got no answer in time starts no look at all (PipeWire is hung; the periodic look will find it)."""
+        if await call is False:
+            self._look_again()
+
+    def _look_again(self) -> None:
+        if self._look_task is not None and not self._look_task.done():
+            return  # one is under way
+        if self._sink_lock.locked() or time.monotonic() - self._looked_again < LOOK_AGAIN_EVERY_S:
+            return  # the periodic look is under way, or one ended a moment ago
+        log.warning("the output refused a volume or mute command; looking at the outputs again")
+        self._look_task = asyncio.create_task(self._second_look(), name="audio-look-again")
+
+    async def _second_look(self) -> None:
+        try:
+            await self.refresh_sinks(select_now=True)
+        except Exception:  # noqa: BLE001
+            log.exception("looking at the outputs again failed")
+        finally:
+            self._looked_again = time.monotonic()  # from its end: a look that took long is not followed by another at once
 
     def _show_overlay(self) -> None:
         until = self.ctx.store.now() + timedelta(seconds=self.ctx.config.audio.volume_overlay_s)
@@ -329,6 +378,10 @@ class AudioService(Service):
 
     # ---- sinks -----------------------------------------------------------
     async def refresh_sinks(self, select_now: bool = False) -> None:
+        async with self._sink_lock:
+            await self._refresh_sinks(select_now)
+
+    async def _refresh_sinks(self, select_now: bool) -> None:
         try:
             sinks = await self.backend.list_sinks()
         except Exception:  # noqa: BLE001
@@ -336,19 +389,54 @@ class AudioService(Service):
             return
         changed = [s.name for s in sinks] != [s.name for s in self._sinks]
         self._sinks = sinks
+        # one look that found nothing may be one pw-dump that failed; a ring's guard acts on two in a row
+        self.missing_looks = self.missing_looks + 1 if (not sinks or self.pinned_missing()) else 0
         want = self._choose_sink(sinks)
-        if want and (select_now or changed or self._sink is None or want.name != self._sink.name):
-            if self._sink is None or want.name != self._sink.name or select_now:
+        # The same output under a new id or serial, or in a new PipeWire (it restarted by itself: nobody told core):
+        # the default, the routing through the EQ chain, the volume and the mute were set on what is gone, and the
+        # backend still aims at the old id. The name alone does not show it.
+        inst = getattr(self.backend, "instance", None)
+        restarted = inst is not None and self._instance is not None and inst != self._instance
+        if restarted:
+            self._eq_stale = True
+        cur = self._sink
+        moved = want is not None and cur is not None and want.name == cur.name and (
+            want.id != cur.id or bool(want.serial and cur.serial and want.serial != cur.serial) or restarted)
+        again = self._route_retry > 0  # the backend could not finish last time (the EQ chain's nodes were not up yet)
+        if want and (select_now or changed or moved or again or cur is None or want.name != cur.name):
+            if cur is None or want.name != cur.name or select_now or moved or again:
                 try:
-                    await self.backend.set_default_sink(want)
+                    done = await self.backend.set_default_sink(want)
                     await self.backend.set_volume(self.hw_volume(self.volume))
                     await self.backend.set_mute(self.muted)
-                    log.info("audio sink -> %s (%s)", want.description, want.kind)
+                    if moved and not select_now:
+                        log.warning("audio sink %s came back as a new node (PipeWire restarted, or it was replugged); set up again", want.description)
+                    elif not again:
+                        log.info("audio sink -> %s (%s)", want.description, want.kind)
+                    if done is False:
+                        self._route_retry = self._route_retry - 1 if again else ROUTE_RETRIES
+                    else:
+                        self._route_retry = 0
                 except Exception:  # noqa: BLE001
                     log.exception("set default sink failed")
+                    self._route_retry = self._route_retry - 1 if again else ROUTE_RETRIES
+                if inst is not None:
+                    self._instance = inst
+                # a restarted PipeWire loads the chain with its file's values. The amp may only show up a look after
+                # the restart was seen (as another output's successor, not as "the same one, moved"): hence the flag
+                if moved or again or self._eq_stale:
+                    await self.apply_eq()
+                    if self._route_retry == 0:
+                        self._eq_stale = False  # the chain was there to take them
             self._sink = want
-        if changed or select_now:
+        if changed or select_now or moved:
             self.publish()
+
+    def pinned_missing(self) -> bool:
+        """An output is pinned (audio.pinned_sink) and it is not among the outputs there are: whatever plays now goes
+        to the next one in the priority order, which may be a socket with nothing on it."""
+        pinned = self.ctx.config.audio.pinned_sink
+        return bool(pinned) and bool(self._sinks) and not any(pinned in (s.name, s.id, s.description, s.kind) for s in self._sinks)
 
     def _choose_sink(self, sinks: list[Sink]) -> Sink | None:
         if not sinks:

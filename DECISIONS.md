@@ -92,6 +92,20 @@ each section. Every entry says what was decided and why, so it can be revisited.
 - **No idle suspend on ALSA outputs.** The MAX98357A pops whenever the I2S clocks
   start or stop, so WirePlumber keeps the sink running when idle
   (`session.suspend-timeout-seconds = 0`, `node.pause-on-idle = false`).
+- **An output is itself only under the same node (0.8.0).** PipeWire restarting by itself (a crash, an OOM kill,
+  a package update) tells nobody, and every node comes back under the same name: comparing names found nothing to
+  do, the backend kept aiming `wpctl` at the old id, and the `target.object` that points the EQ chain's output at
+  the amp was gone with the old metadata. The chosen output is now compared by id, by `object.serial` (WirePlumber
+  alone restarting can hand the same id out again) and by the core's cookie (a whole restart can hand out the same
+  ids in the same order), and set up again when any differs.
+- **A refused command starts a look beside it; one that hangs starts none.** `wpctl` failing at once means the
+  node is gone or PipeWire is not there. The look that follows is a task of its own and no command waits for it:
+  awaited in place it was quick when PipeWire answered, and with `wpctl` refusing while `pw-dump` hangs it held a
+  ring's start for 8 s, twice (the unmute, then the volume), which with a short `buzzer_after_s` was longer than
+  the backup tone is given to start. When the look ends it puts the volume and mute as they are by then on what is
+  there, so nothing is lost by not waiting. One look at a time, the next no sooner than 5 s after the last ended
+  (a ramp sets the volume twice a second). `wpctl` timing out means PipeWire answers nothing: no look, the
+  periodic one will find it.
 
 ## Inputs
 
@@ -118,6 +132,10 @@ each section. Every entry says what was decided and why, so it can be revisited.
   is one detent on this 24-detent part. The big button is not fitted, so it is
   off by default: GPIO23 is never claimed and a floating pin cannot produce
   phantom presses. The Standby tile on the face does its job.
+- **The encoder is off by default too (0.8.0).** The reference build lost its knob; touch does everything. An
+  encoder that is not there but still listened to is three inputs waiting for a stray wire, and the switch's job
+  during a ring is snooze. Existing config files keep what they say (`enabled: true` is written in them): changing
+  someone's fitted knob to off in an update would be worse than asking the owner of a removed one to switch it off.
 - **Volume is on demand, not always on.** The control bar lost its − 🔊 + cell;
   the slider appears with the sheet (a tap anywhere) and the overlay is
   suppressed while the sheet is up so the two never show the same number
@@ -336,6 +354,99 @@ each section. Every entry says what was decided and why, so it can be revisited.
 - **Sleep timer promotes the playing slot** from `user` to `sleep` (arbiter
   `move`) instead of restarting the stream; cancelling demotes it back and keeps
   playing. Nothing playing: the last-played source starts at the sleep level.
+- **A guard beside the ladder, for what the ladder cannot know (0.8.0).** The ladder asks the software whether a
+  rung plays; a dead amp, a loose speaker lead or an output routed to nowhere all answer yes. What answers that is
+  kept out of the ladder's own watch, in a task of its own (`RingSession._guard`) that can only add sound and may
+  fail without consequence: the ladder, snooze, stop and the hour's limit are the code that has been ringing
+  alarms, and none of it was rewritten for this. Three things live there: the GPIO buzzer joining in, its retry on
+  the backup tone, and the microphone's verdict.
+- **The microphone adds the piezo first, and only then takes anything away.** A ring it does not hear for
+  `after_s` gets the GPIO buzzer beside its own sound: for a dead amp the piezo is the only thing that helps
+  anyway (the backup tone's players go through the same speaker unless one of them fails outright), and when it
+  is the microphone that is wrong (a soft passage, a programme quieter than the chime it was checked with), the
+  radio plays on under some beeps. Only a ring that is still not heard for as long again, piezo included, or one
+  on a clock with no piezo, goes to the backup tone: not to the chime, which comes out of the speaker the
+  microphone cannot hear. That last step is the one place the guard swaps one sound for another, louder one. It
+  never stops, quietens, shortens or delays a ring, and every way the microphone can be wrong on its own side
+  (unplugged, busy, muted, another microphone, never checked, checked on another output, the database not
+  answering) ends in "no judging", which is the clock as it was without one. The one way it can be wrong and
+  still act (it stopped hearing after it was checked) costs one alarm with the buzzer and then the backup tone,
+  after which it did not hear that either and is no longer believed. Louder than needed once, never quieter.
+  A buzzer whose pin is set but cannot be taken is not waited for: the backup tone at once.
+- **Heard in two of twenty seconds, not in one.** "Not one loud second in `after_s`" made any door, cough or
+  passing car the alarm, and a dead speaker was never noticed in a room that is not perfectly still. Two is as far
+  as it goes: four (a fifth of the seconds) was tried and would also have caught a programme that pauses for ten
+  seconds after a quiet stretch. Noise that keeps coming (birds, snoring) still reads as heard; see below.
+- **Its verdict is not taken back within a ring.** A ring it sent to the backup tone comes back on the backup
+  tone after a snooze: going back to the alarm's own source and judging afresh would be kinder when the verdict
+  was wrong and, with a microphone that has gone deaf meanwhile, could take away the one thing that sounded. The
+  buzzer it called for is back at once after a snooze when the ring had never been heard at all (a dead amp is
+  not given another silent minute, the ramp and then `after_s`, after every snooze); a ring that was heard and
+  then lost may have been a soft passage, and is listened to afresh.
+- **Loudness is all it knows, and that has an edge on both sides.** Noise in the room that comes and goes by more
+  than the margin (traffic, birds, snoring) reads as "heard" and can hide a silent speaker; the floor is the
+  room's quietest moment, so anything above it counts. No threshold fixes that without knowing the signal, and
+  comparing with the signal means keeping audio, which this does not do. What does not depend on it is
+  `unanswered_after_minutes`.
+- **It has to earn belief, and only at the volume it earned it.** A check plays the chime at `listen.min_volume`
+  and wants `margin_db` plus 6 dB over the room; rings are judged from that volume up, so the quiet start of a
+  ramp and an alarm set quieter than the check are never judged. The record is tied to the card's id and name.
+- **The room is measured shortly before the alarm, not once.** Against the check's quiet room, a fan running at
+  night would count as "heard" for ever and hide a dead speaker. The quietest moment of three seconds, taken while
+  the alarm is prepared and nothing plays, is the measure; the check's own figure is the fallback (naps, tests).
+  A ring keeps the measure it began with: the measurement going stale a quarter of an hour and two snoozes later
+  must not swap the night's room for the afternoon's in the middle of it.
+- **A check holds for the output it was made on.** Its record names the output and the ceiling on the volume;
+  another output, or a lower ceiling, and it is not believed until made again (a higher ceiling only makes the
+  alarm louder than what was heard). It stays out of backups: restored onto another clock it would be believed
+  in a room it never heard. Digital silence from a microphone that had a hiss of its own at the check means its
+  capture was muted since, and is "no data", not "nothing heard"; from one that was silent at the check (a noise
+  gate) it is what "nothing heard" looks like.
+  A noisy room can therefore send an alarm that barely rises above it to the backup tone: that is the direction
+  to be wrong in.
+- **Loudness only, read from the card.** `arecord` on `plughw:<card>,<device>` (numbers from `/proc/asound`, never
+  a name on a command line), 16 kHz so a piezo's 2 to 4 kHz is in band, the mean taken off each block (a cheap
+  microphone's DC offset is not sound). Not a PipeWire source: PipeWire may be what broke, and its default source
+  can be a phone. Samples become one figure per tenth of a second and are dropped; no running level leaves the
+  process. What is shown (Diagnostics, the event log) is the result of the last check: `rise_db` against
+  `need_db`, the volume, the card. The two absolute levels behind it stay in the database for the comparison
+  during a ring and are held back from Diagnostics and from backups: how loud a bedroom was is not for the
+  network. Off by default: a clock should not open a microphone because one happens to be plugged in.
+- **The buzzer's pin and the microphone's switch are wiring, set on the clock (0.8.0).**
+  `alarm_defaults.buzzer.gpio_pin`, `gpio_active_high`, `alarm_defaults.listen.enabled` and `listen.device` joined
+  the locked settings (`config/policy.py`): shown in *All options*, changed only in `/etc/dawn/config.yaml`, kept
+  when a backup is restored. Found by the security review of 0.8.0: the API has no login unless a PIN is set, the
+  pin is now driven from start-up, and a PATCH from any device on the LAN could point it at GPIO25, which holds
+  the amplifier on: every alarm silent, every Diagnostics row green, written to the file so it survives a
+  reboot. The same request could switch a microphone on in a bedroom and, with `audio.max_volume` at 1, run
+  inaudible checks in a loop and read the room's level out of the answers. So: those four are for whoever can
+  log in to the clock; the check refuses to play below `min_volume` (20 at the least) instead of playing as
+  loud as the ceiling allows, runs at most every 20 s, and answers with the rise above the room, not the room's
+  level. Diagnostics warns about a buzzer pin the reference build uses for something else (2, 3, 18 to 21, 25)
+  and does not refuse it: a clock with a USB sound card has those pins free. The cost is a trip to SSH for two
+  settings that are set once per clock. What stays reachable from the LAN without a PIN, as before 0.8.0: every
+  other setting, alarms included. A clock on a network that is not trusted needs `web.auth.pin`.
+- **What dawn-core reads back is checked before it is believed (0.8.0).** The record of the microphone check comes
+  from the database and decides whether a ring is judged: one holding what the check never writes (a level that
+  is not a finite number, a volume of a thousand) is no record, and the microphone is unchecked. `/proc/asound/cards`
+  carries, on the indented line under each card, what a USB device says about itself: both readers of it (the
+  microphone's and the backup tone's) take a card's own line only, with an id of ALSA's own characters. Only
+  numbers reach `arecord`; the backup tone's `aplay` gets the id, hence the characters.
+- **The piezo's pin is taken at start, and can be beeped.** A pin that cannot be used was found out by the first
+  alarm that needed it; now Diagnostics shows it the day it is set. It is taken after the inputs have chosen the
+  pin factory, so it sits on the same one as before. The price: a module configured with the wrong polarity sounds
+  at start instead of after its first use, which is the sooner the better.
+- **"Nobody answered" is the check that believes nothing.** `buzzer.unanswered_after_minutes` has the piezo join
+  a ring that has sounded that long with no snooze and no stop: no microphone, no software's word. Off by default
+  because some people lie listening to the radio for ten minutes; a snooze counts as an answer.
+- **The pinned output missing does not move the ring, it adds the piezo.** The sound is going somewhere (the next
+  output in the order), which may be a socket with nothing on it or may be fine; the ladder stays where it is and
+  the buzzer joins once two looks at the outputs in a row agree and 12 s have passed. Seconds alone were not
+  enough: the looks can be more than 12 s apart, so one failed `pw-dump` would have looked like twelve seconds
+  without an output. While there is no output, or not the pinned one, the audio service looks every 2 s for half
+  a minute instead of every 10 s (a minute, under heat protection): the second look is never far, and after a
+  PipeWire restart an alarm is not left on the next output until the periodic look comes round. The guard asks
+  for no look of its own: it would stand still for as long as a hung `pw-dump` takes.
 
 ## Face design system
 

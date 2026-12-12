@@ -369,8 +369,13 @@ def dig(doc: dict, path: str):
     return doc
 
 
-def another(value):
+OTHER = {"alarm_defaults.buzzer.gpio_pin": 25, "alarm_defaults.listen.device": "Other"}  # where the general rule gives no valid value
+
+
+def another(value, path: str | None = None):
     """A valid value of the same kind that differs."""
+    if path in OTHER:
+        return OTHER[path]
     if isinstance(value, bool):
         return not value
     if isinstance(value, int):
@@ -391,7 +396,7 @@ async def test_installer_only_settings_cannot_be_changed_over_http(app, tmp_conf
         assert r.status_code == 403, r.text
         assert "audio.mpv_extra_args" in r.json()["detail"] and "/etc/dawn/config.yaml" in r.json()["detail"]
         for path in policy.LOCKED:
-            r = await c.patch("/api/config", json=nest(path, another(dig(before, path))))
+            r = await c.patch("/api/config", json=nest(path, another(dig(before, path), path)))
             assert r.status_code == 403, (path, r.status_code, r.text)
             assert path in r.json()["detail"]
         # a locked setting changed together with ordinary ones: nothing of the request is applied
@@ -415,7 +420,7 @@ async def test_a_whole_document_or_a_backup_keeps_this_clocks_installer_settings
         doc = (await c.get("/api/config")).json()
         for path in policy.LOCKED:
             parent, leaf = path.rsplit(".", 1)
-            dig(doc, parent)[leaf] = another(dig(before, path))
+            dig(doc, parent)[leaf] = another(dig(before, path), path)
         doc["general"]["name"] = "Kitchen"
         r = await c.put("/api/config", json=doc)
         assert r.status_code == 200, r.text
@@ -436,6 +441,48 @@ async def test_a_whole_document_or_a_backup_keeps_this_clocks_installer_settings
         now = (await c.get("/api/config")).json()
         assert now["general"]["name"] == "Hall"
         assert [p for p in policy.LOCKED if dig(now, p) != dig(before, p)] == []
+
+
+async def test_the_buzzer_pin_and_the_microphone_are_not_for_the_network_to_set(app, tmp_config: Path) -> None:
+    """0.8.0 drives the buzzer's pin from start-up and can listen with a microphone. Any device on the LAN can reach
+    the settings API: it may not point the buzzer at the pin that keeps the amplifier on (every alarm silent, all
+    rows green), and it may not switch a microphone on in somebody's bedroom."""
+    async with client(app) as c:
+        before = (await c.get("/api/config")).json()
+        assert before["alarm_defaults"]["buzzer"]["gpio_pin"] is None and before["alarm_defaults"]["listen"]["enabled"] is False
+        for patch, path in (({"buzzer": {"gpio_pin": 25}}, "alarm_defaults.buzzer.gpio_pin"),
+                            ({"buzzer": {"gpio_active_high": False}}, "alarm_defaults.buzzer.gpio_active_high"),
+                            ({"listen": {"enabled": True}}, "alarm_defaults.listen.enabled"),
+                            ({"listen": {"device": "C920"}}, "alarm_defaults.listen.device"),
+                            ({"listen": {"enabled": True, "min_volume": 20}, "volume": 60}, "alarm_defaults.listen.enabled")):
+            r = await c.patch("/api/config", json={"alarm_defaults": patch})
+            assert r.status_code == 403 and path in r.json()["detail"] and "/etc/dawn/config.yaml" in r.json()["detail"], (patch, r.text)
+        assert (await c.get("/api/config")).json() == before
+        # what is a preference stays one: when the buzzer joins by itself, how long and how loud the microphone wants it
+        r = await c.patch("/api/config", json={"alarm_defaults": {"buzzer": {"unanswered_after_minutes": 5}, "listen": {"after_s": 30, "margin_db": 9}}})
+        assert r.status_code == 200, r.text
+        now = r.json()["alarm_defaults"]
+        assert now["buzzer"]["unanswered_after_minutes"] == 5 and now["listen"]["after_s"] == 30 and now["buzzer"]["gpio_pin"] is None
+        # a check too quiet to notice is not a setting there is
+        r = await c.patch("/api/config", json={"alarm_defaults": {"listen": {"min_volume": 5}}})
+        assert r.status_code == 422, r.text
+        # a backup (from this clock, edited, or from another) does not bring wiring with it
+        backup = (await c.get("/api/system/backup")).json()
+        backup["config"]["alarm_defaults"]["buzzer"]["gpio_pin"] = 25
+        backup["config"]["alarm_defaults"]["listen"]["enabled"] = True
+        r = await c.post("/api/system/restore", json=backup)
+        assert r.status_code == 200, r.text
+        assert r.json()["kept"] == ["alarm_defaults.buzzer.gpio_pin", "alarm_defaults.listen.enabled"]
+        now = (await c.get("/api/config")).json()["alarm_defaults"]
+        assert now["buzzer"]["gpio_pin"] is None and now["listen"]["enabled"] is False
+    # the file on the clock is where they are set, and a change there is taken as before
+    doc = yaml.safe_load(tmp_config.read_text())
+    doc["alarm_defaults"]["buzzer"]["gpio_pin"] = 26
+    doc["alarm_defaults"]["listen"]["enabled"] = True
+    tmp_config.write_text(yaml.safe_dump(doc))
+    assert await app.state.ctx.cfg_mgr.reload()
+    cfg = app.state.ctx.config.alarm_defaults
+    assert cfg.buzzer.gpio_pin == 26 and cfg.listen.enabled is True
 
 
 async def test_the_schema_marks_the_locked_settings_read_only(app) -> None:
@@ -1867,7 +1914,7 @@ def test_a_mistake_under_web_does_not_take_the_pin_away(tmp_path: Path, caplog) 
     a = load_config_lenient(p)[0].web.auth.pin
     assert a != load_config_lenient(p)[0].web.auth.pin  # a new one each start
     # a rule across sections puts every section on its defaults; the PIN stays there too
-    clash = "inputs:\n  encoder:\n    clk_pin: 5\nalarm_defaults:\n  buzzer:\n    gpio_pin: 5\n"  # each section is fine alone
+    clash = "inputs:\n  encoder:\n    enabled: true\n    clk_pin: 5\nalarm_defaults:\n  buzzer:\n    gpio_pin: 5\n"  # each section is fine alone
     write_web(p, f"  port: 8090\n  auth:\n    pin: '{PIN}'\n", rest=clash)
     cfg, error = load_config_lenient(p)
     assert cfg.web.auth.pin == PIN and cfg.web.port == 8080 and cfg.inputs.encoder.clk_pin != 5
@@ -2034,7 +2081,7 @@ async def test_restore_says_what_is_wrong_without_this_clocks_pin(app) -> None:
     read it there."""
     ctx = app.state.ctx
     await set_pin(app, PIN)
-    clash = {"inputs": {"encoder": {"clk_pin": 5, "dt_pin": 5}}}
+    clash = {"inputs": {"encoder": {"enabled": True, "clk_pin": 5, "dt_pin": 5}}}
     async with client(app, KIOSK) as c:
         for web in ({"auth": {"pin": MASK}}, {"auth": {"pin": None}}, {"auth": {}}, {}, {"auth": {"pin": MASK, "session_hours": 0}}):
             r = await c.post("/api/system/restore", json={"dawn_backup": 1, "config": {**clash, "web": web}, "db": {}})

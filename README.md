@@ -3,7 +3,7 @@
 A bedside DAB+ alarm clock radio for Raspberry Pi: a 4.3" touch face, DAB+ via an
 RTL-SDR, AirPlay 2 and Bluetooth, GPS/DAB/NTP-disciplined time, ambient-light
 brightness, and a mobile control UI at `http://dawn.local:8080/`. Alarms are set,
-changed, switched on and off and deleted on the clock itself (touch or the knob), or
+changed, switched on and off and deleted on the clock itself (by touch), or
 from the control UI: the same alarms either way, with no network needed on the clock.
 
 ![face board: AirPlay, DAB, presets, ambient clock](docs/screenshots/face-board.png)
@@ -53,8 +53,9 @@ readings, a week of history and one-tap fixes.
 
 ## Hardware
 
-Reference build. The whole clock runs from one 5 V USB-C supply; every part is
-auto-detected at boot and the fallbacks stay supported:
+Reference build. The whole clock runs from one 5 V USB-C supply; every part but the
+buzzer and the microphone (a line of config each, below) is auto-detected at boot and the
+fallbacks stay supported:
 
 | Part | Reference build | Fallbacks |
 |---|---|---|
@@ -65,40 +66,87 @@ auto-detected at boot and the fallbacks stay supported:
 | Display | Waveshare 4.3" DSI 43H-800480-IPS-CT, 800×480, Goodix touch over the ribbon, sysfs backlight 0–255 (`dtoverlay=vc4-kms-dsi-7inch`) | Pimoroni HyperPixel 4.0 Touch (DPI, PWM backlight); any HDMI panel (software dimmer) |
 | Light sensor | PiicoDev VEML6030, I2C bus 1, 0x10, behind a window facing the room | VEML7700, BH1750; none (brightness follows the sun) |
 | Audio | Pimoroni Audio Amp SHIM (MAX98357A, I2S, mono ~2.5 W into 4 Ω; the installer default) → Dayton PC68-4 2.5" 4 Ω full-range in a ~0.5 L sealed box | USB DAC; HiFiBerry DAC/MiniAmp; 3.5 mm jack; HDMI |
-| Inputs | touch (everything is on the screen) + Adafruit 377 bare rotary encoder with push switch (internal pull-ups) | optional big arcade button (off by default; GPIO, `gpiozero` + `lgpio`) |
-| Backup buzzer | none: the backup tone plays through the speaker and the face | optional active 3.3 V piezo buzzer on a free GPIO (`alarm_defaults.buzzer.gpio_pin`), sounding even when the speaker path cannot |
+| Inputs | touch: everything is on the screen | optional, not fitted on the reference build: a bare rotary encoder with push switch (Adafruit 377, internal pull-ups; see [Wiring](#wiring)) and a big arcade button (off by default); GPIO, `gpiozero` + `lgpio` |
+| Backup buzzer | active 3.3 V piezo buzzer on GPIO26, switched on with `alarm_defaults.buzzer.gpio_pin: 26`; it beeps with the backup tone and joins a ring whose output is missing, without the amp or the speaker | none (the default, `gpio_pin: null`): the backup tone plays through the speaker and the face only |
+| Microphone | USB microphone near the speaker, switched on with `alarm_defaults.listen.enabled: true` and checked once under *Diagnostics*; it hears whether a ringing alarm is in the room | none (the default): a ring is watched through the software alone |
 
-### Recommended additions
+The buzzer has to be switched on: `alarm_defaults.buzzer.gpio_pin` is empty by default and
+the installer does not set it, so set it to `26` in `/etc/dawn/config.yaml` on the clock
+(`sudo nano /etc/dawn/config.yaml`, under `alarm_defaults:`, `buzzer:`; dawn-core takes the
+change within seconds). Until then the piezo is never driven. The pin and its polarity are
+wiring, and so is the microphone's switch below: *Settings → All options* shows them greyed
+out and the API refuses to change them, because the control UI has no login unless a PIN is
+set and a pin that is driven, or a microphone that listens, is not for any device on the
+network to choose.
+A buzzer that sounds when its pin is low also needs `gpio_active_high: false` (with the wrong
+value it sounds as soon as the pin is taken, so a mistake shows at once). dawn-core takes the
+pin when it starts, a few seconds after the inputs, not at the first alarm that needs it:
+*Diagnostics → Audio → Alarms → GPIO buzzer* says whether it is ready or why the pin cannot
+be used, and *Beep the GPIO buzzer* there sounds one round of beeps. It beeps:
 
-1. **The optional GPIO piezo buzzer** (`alarm_defaults.buzzer.gpio_pin: 26`). The speaker path (I²S → SHIM → driver)
-   is a single point of failure, and the face's backup beeps go through the same amp: the piezo is the only alarm
-   sound that does not depend on it.
-2. **A DS3231 RTC module** on I²C bus 1 (address 0x68; the light sensor at 0x10 does not clash), or a battery for the
-   Pi 5's RTC: the right time from the first second after a power cut, with or without GPS or a network. The installer
-   finds it and sets it up.
-3. **The RTL-SDR V4 outside the case**, on its short extension, in a USB 2 (black) port, away from the SHIM's speaker
-   leads: it runs warm and adds heat right next to the SoC.
-4. **Ventilation**: slots low and high for a chimney draught, and a heatsink case or a thermal pad to a metal back
-   panel. A fan is not recommended by a bed; if one is fitted, use a 5 V fan switched by a transistor on a free GPIO
-   with `dtoverlay=gpio-fan,gpiopin=<pin>,temp=70000`, so it only runs when hot.
-5. **The specified 5.1 V / 3 A supply, directly**: under-voltage is what drops the SDR off the bus and corrupts SD
-   cards. Use a high-endurance SD card, or the `--data-device` option.
-6. **Optional**: a UPS HAT, if alarms must ring through power cuts.
+- with the backup tone, the last rung in [Alarms that always ring](#alarms-that-always-ring)
+  (a pin that could not be taken is tried again every 5 s while that rung sounds);
+- beside a ring's own sound, when the pinned output is missing or there is no output at all
+  (two looks at the outputs in a row and at least 12 s: one look that failed is neither;
+  while it is missing the outputs are looked at every 2 s for half a minute);
+- beside a ring's own sound, when a checked microphone does not hear the ring (below);
+- beside a ring's own sound, when nobody has snoozed or stopped it for
+  `alarm_defaults.buzzer.unanswered_after_minutes` (0, the default, is never).
 
-The SHIM has no hardware volume and one channel, so Dawn does it in software: the
-PipeWire filter chain mixes left and right to mono, high-passes at 110 Hz
-(`audio.eq.highpass_hz`) and allows bass cuts but no boost (`audio.eq.bass_max_db`);
+It stops with the snooze or the stop, like everything else, at the press. Its pin is driven
+from the start of dawn-core, so it must not be one something else uses (GPIO 2 and 3 are
+I²C, 18 to 21 the I²S amp, and 25 keeps the SHIM switched on: a buzzer set to 25 silences
+the speaker; *Diagnostics* warns about all of these). The speaker path (I²S → SHIM →
+driver) is a single point of failure, and the face's backup beeps go through the same amp:
+the piezo is the only alarm sound that does not depend on it.
+
+The microphone has to be switched on as well, and checked once. With
+`alarm_defaults.listen.enabled: true` in `/etc/dawn/config.yaml` on the clock (like the
+buzzer's pin, not changeable over the network), *Diagnostics → Audio → Alarms → Microphone
+check* shows the USB microphone it found (the first USB sound card that can record;
+`alarm_defaults.listen.device`, in the same file, names another by its id or number from
+`/proc/asound/cards`).
+*Check the microphone* there plays the chime for a few seconds at `listen.min_volume` (30)
+and listens: it has to come out 12 dB above the room (`listen.margin_db`, 6, plus 6 of
+headroom). The check is meant to be heard by whoever is in the room: `min_volume` cannot be
+set under 20, a check is refused while `audio.max_volume` is below it, and it runs at most
+every 20 s. (How loud a volume is depends on `audio.output_ceiling_percent`, which like most
+settings is open to the network unless a PIN is set.) Only a microphone that passed is listened to, and only it; another one plugged in
+later has to be checked itself, and so has this one after the output or
+`audio.output_ceiling_percent` was changed (a check holds for the output it was made on, at
+that ceiling or a higher one). A ring that starts during the check ends it; the volume from
+before the check comes back when that ring stops. The check is this clock's own: it is not in
+a backup. What the microphone then does is under
+[Alarms that always ring](#alarms-that-always-ring). Only loudness is measured: each tenth of
+a second of sound becomes one number and is dropped. No audio is recorded, kept or sent, and
+no running level is shown anywhere. What is kept is the last check: when, the card and
+output, the volume, and how far above the room the chime was heard; *Diagnostics* and the
+event log show that, and so can anything on the network that can open the control UI, which
+can also start a check (it is heard: see above). The
+microphone is open only while a ring sounds (closed within a second or two of the snooze or the stop), for three seconds at a time in the minutes
+before an alarm (the room's own noise, to compare with), and during the check. It is read
+straight from the card with `arecord`, not through PipeWire.
+
 `audio.output_ceiling_percent` sets where volume 100 lands, so calibrate it on the device
 to sit just below audible clipping (see [Calibrating the volume ceiling](#calibrating-the-volume-ceiling)).
-Sink priority at boot is USB › I2S amp › headphone jack › HDMI; the installer
-pins the I2S amp (`audio.pinned_sink: hifiberry`) so a USB audio device plugged in later
-cannot take over. Pin something else in *Audio* (web UI) or in the config.
+Without a pin the output is the first present of USB › I2S amp › headphone jack › HDMI
+(`audio.sink_priority`), checked again every 10 s (every minute in cool mode; every 2 s for
+half a minute while there is none, or not the pinned one), not only at boot; the installer pins the I2S amp (`audio.pinned_sink: hifiberry`) so a USB audio device
+plugged in later cannot take over. Should the pinned output be missing, that order applies
+until it is back (an alarm that rings meanwhile has the GPIO buzzer join in). Only devices
+with an output are candidates. Pin something else in *Audio* (web UI) or in the config.
+An output that comes back as a new node (PipeWire restarted by itself, a DAC replugged) is
+set up again at the next look: the default, the route through the EQ chain, the volume and
+the mute. A volume or mute command that PipeWire refuses, because the node it was aimed at is
+gone, has the outputs looked at again at once, beside the command and never in its way: a
+ring that is starting does not wait for that look, and when the look ends the volume and the
+mute as they are by then are on the amp.
 
 ## Wiring
 
-BCM numbering. Input pins are configurable in `/etc/dawn/config.yaml` (`inputs:`). No
-pins clash: the SHIM sits at the base of the 40-pin header and the other wires push onto
-the pins above it.
+BCM numbering. The pins of the optional inputs are configurable in `/etc/dawn/config.yaml`
+(`inputs:`), the buzzer's in `alarm_defaults.buzzer`. No pins clash: the SHIM sits at the
+base of the 40-pin header and the other wires push onto the pins above it.
 
 | Header pin | BCM | Use | Part / wire |
 |---|---|---|---|
@@ -107,33 +155,40 @@ the pins above it.
 | 3 | GPIO2 (SDA) | I2C bus 1 | VEML6030, blue |
 | 5 | GPIO3 (SCL) | I2C bus 1 | VEML6030, yellow |
 | 9 | GND | sensor ground | VEML6030, black |
-| 11 | GPIO17 | encoder A (CLK) | ADA377 outer pin |
-| 13 | GPIO27 | encoder B (DT) | ADA377 other outer pin |
-| 14 | GND | encoder common | ADA377 middle pin |
-| 15 | GPIO22 | encoder switch | ADA377 switch pin |
-| 20 | GND | encoder switch return | ADA377 other switch pin |
 | 12 | GPIO18 | I2S bit clock | SHIM |
 | 35 | GPIO19 | I2S LR clock | SHIM |
 | 40 | GPIO21 | I2S data | SHIM |
 | 22 | GPIO25 | driven high at boot (`gpio=25=op,dh`) | SHIM |
+| 37, 39 | GPIO26, GND | backup buzzer (`alarm_defaults.buzzer.gpio_pin: 26`) | active piezo: + to 37, − to 39 |
+| 11, 13, 15 | GPIO17, GPIO27, GPIO22 | nothing connected (encoder not fitted; see below) | — |
 | 16 | GPIO23 | unused (big button not fitted) | — |
-| 37, 39 | GPIO26, GND | optional backup buzzer (`alarm_defaults.buzzer.gpio_pin: 26`) | active piezo + to 37, − to 39 |
 | — | DSI ribbon (~50 mm) | display power, video and touch I2C; no GPIO | Waveshare 43H |
 | — | USB | RTL-SDR (short extension), GPS | |
 
-The bare encoder has no pull-ups and no + pin: the A, B and switch pins are pulled up
-inside the Pi and the contacts switch them to GND. It gives one volume step per detent
-(24 per turn). If it turns the wrong way, swap the GPIO17 and GPIO27 wires or set
-`inputs.encoder.invert: true`. Speaker leads are short, twisted and routed away from the
-SDR antenna lead: the SHIM's output is unfiltered ~300 kHz PWM.
+Speaker leads are short, twisted and routed away from the SDR antenna lead: the SHIM's
+output is unfiltered ~300 kHz PWM.
 
-> HyperPixel 4 uses GPIO 0–25 for DPI, which also collides with the SHIM's I2S pins. With
-> that panel use a USB DAC, and remap the encoder and button to free pins in `inputs:` —
-> the installer prints a reminder.
+The reference build has no encoder, and `inputs.encoder.enabled` is `false` by default:
+dawn-core leaves GPIO17, GPIO27 and GPIO22 alone. An install made before 0.8.0 still has
+`enabled: true` written in its `/etc/dawn/config.yaml` (that file lists every value, and an
+update does not rewrite it), so dawn-core there still sets the three pins up as inputs with
+the Pi's pull-ups and listens on them. With the encoder taken out, switch it off (in the file
+or under *Settings → All options*, `inputs`, `encoder`; no restart needed): a wire left on
+the switch pin that touches ground reads as a push, and a push snoozes a ringing alarm.
 
-> HyperPixel 4 uses GPIO 0–25 for DPI. With that panel, remap the encoder and
-> button to the free pins (GPIO 26/27 or via the HyperPixel's breakout) in
-> `inputs:` — the installer prints a reminder.
+To fit one (optional): a bare encoder such as the Adafruit 377 has no pull-ups and no + pin.
+Its outer pins go to GPIO17 (A/CLK, header pin 11) and GPIO27 (B/DT, pin 13), its middle pin
+to GND (pin 14), and its switch between GPIO22 (pin 15) and GND (pin 20); the A, B and switch
+pins are pulled up inside the Pi and the contacts switch them to GND. With
+`inputs.encoder.enabled: true` it gives one volume step per detent (24 per turn). If it turns
+the wrong way, swap the GPIO17 and GPIO27 wires or set `inputs.encoder.invert: true`. What it
+does is listed under [Controls](#controls).
+
+> HyperPixel 4 uses GPIO 0–25 for DPI, which collides with the SHIM's I2S pins and with the
+> default pins of the encoder and the big button. With that panel use a USB DAC (install with
+> `--audio usb`: the installer's default is the SHIM whatever the panel) and leave
+> `inputs.encoder.enabled` off, or move an encoder or button that is fitted to free pins in
+> `inputs:`.
 
 ## First boot
 
@@ -151,7 +206,7 @@ SDR antenna lead: the SHIM's output is unfiltered ~300 kHz PWM.
    and enables the `dawn-core`, `dawn-dab`, `dawn-timed` and `dawn-face` units.
    It is idempotent; re-run it any time; a run without `--audio` keeps the output chosen by an
    earlier install (`/etc/dawn/audio-output`). Options: `--display`, `--audio`, `--data-device`, `--data-image-mb`,
-   `--readonly`, `--no-build`, `--rebuild`.
+   `--readonly`, `--update`, `--no-build`, `--rebuild`, `--no-web`, `--no-restart`.
 
    With the SHIM (default, `--audio shim`) the `config.txt` block gets `dtparam=audio=off`,
    `dtoverlay=hifiberry-dac` and `gpio=25=op,dh`; the mono filter chain
@@ -173,8 +228,16 @@ SDR antenna lead: the SHIM's output is unfiltered ~300 kHz PWM.
    - **Alarms → Add**.
    - **Settings** for location (or let the GPS fill it), holiday state, time
      zone, name, PIN, backups and updates. *All options* shows every config value and edits
-     all but the ones that belong to the install (programs, paths and addresses; greyed
-     out). Those are changed in `/etc/dawn/config.yaml` on the clock.
+     all but the ones that belong to the install (programs, paths and addresses, the
+     buzzer's pin and the microphone's switch; greyed out). Those are changed in
+     `/etc/dawn/config.yaml` on the clock.
+   - **The buzzer and the microphone**, once: the installer switches neither on. In
+     `/etc/dawn/config.yaml` on the clock (over SSH), under `alarm_defaults:`, set
+     `buzzer:` `gpio_pin: 26` and, with a USB microphone near the speaker, `listen:`
+     `enabled: true`; then under *Diagnostics → Audio → Alarms* beep the buzzer and check
+     the microphone (see [Hardware](#hardware)). On an install older than 0.8.0 with no
+     encoder fitted, switch `inputs.encoder.enabled` off as well (in the file or under
+     *All options*; see [Wiring](#wiring)).
 
 ### Calibrating the volume ceiling
 
@@ -190,7 +253,7 @@ the 0–100 scale itself.
 
 - From the UI: *Settings → Software update → Check for updates*, then *Update now*. It runs `dawn-update.service`
   (its own unit, so restarting dawn-core cannot cut it short): fast-forwards `/opt/dawn` to GitHub `main`, runs
-  `install.sh --update --no-restart` (the web UI is built beside the one in use and swapped in only when complete),
+  `install.sh --update --no-build --no-restart` (the web UI is built beside the one in use and swapped in only when complete),
   restarts dawn-timed and the decoder, then dawn-core, waits for it to report the new version healthy, and restarts
   the face last. If dawn-core does not come up healthy within two minutes, or any step fails, it rolls back to the
   previous commit, web UI and Python packages and says so (*Settings*, *Diagnostics → System*, a toast on the face).
@@ -206,23 +269,25 @@ history is not GitHub's is told so by *Update now*, along with the one-time fix:
 
 ## Controls
 
-Never ambiguous; snooze and stop are never on the same control. Touch does everything;
-the encoder is fitted on the reference build, and the big button is optional (off unless
-`inputs.big_button.enabled`); both keep their jobs when fitted.
+Never ambiguous; snooze and stop are never on the same control. Touch does everything, and
+it is all the reference build has. A big button and a rotary encoder are optional and not
+fitted on it; the software still supports both (each is off unless switched on:
+`inputs.big_button.enabled`, `inputs.encoder.enabled`), and the last rows of the table say
+what they do when fitted.
 
 | Control | Ringing | Playing | Standby |
 |---|---|---|---|
 | Tap the screen | **snooze** | menu sheet; from the ambient clock: back to the player | menu sheet |
 | Hold the screen 2 s | **stop** | — | — |
-| Menu sheet | — | **Alarms** · Presets · Nap · Sleep · Brightness · **Standby**, and a volume slider (mute on the speaker) | same, with **Radio on** (first preset) in place of Standby |
+| Menu sheet | — | **Alarms** · Presets · Nap · Sleep · Brightness · **Standby**, and a volume slider (mute on the speaker) | same, with **Radio on** (the preset played last, else the first) in place of Standby |
 | Standby tile, hold 3 s | — | safe shutdown with on-screen countdown (release to cancel) | same, on the Radio on tile |
 | Control bar | — | ◀◀ ❚❚ ▶▶ for Bluetooth, ◀ ☆ ▶ (preset prev / star / next) for radio; none for AirPlay (control it from the phone) | — |
-| Big button, short | **stop** | stop playback → standby | wake face to full for 20 s |
-| Big button, hold 3 s | **stop** (never a shutdown while ringing) | safe shutdown with on-screen countdown (release to cancel) | same |
-| Encoder rotate | volume (steps of 2, overlay 1.5 s) | volume | volume |
-| Encoder push | **snooze** | next preset | first preset |
-| Encoder hold | **snooze** | nap-timer picker | nap-timer picker |
-| Encoder, with alarm management open | **snooze** (push or hold), volume (rotate): the ring takes the knob back | rotate: move the highlight, or change the value being set · push: select, or keep the value and move on · hold: back | same |
+| Big button (if fitted), short | **stop** | stop playback → standby | wake face to full for 20 s |
+| Big button (if fitted), hold 3 s | **stop** (never a shutdown while ringing) | safe shutdown with on-screen countdown (release to cancel) | same |
+| Encoder (if fitted), rotate | volume (steps of 2, overlay 1.5 s) | volume | volume |
+| Encoder (if fitted), push | **snooze** | next preset | the preset played last, else the first |
+| Encoder (if fitted), hold | **snooze** | nap-timer picker | nap-timer picker |
+| Encoder (if fitted), with alarm management open | **snooze** (push or hold), volume (rotate): the ring takes the encoder back | rotate: move the highlight, or change the value being set · push: select, or keep the value and move on · hold: back | same |
 
 The menu is a sheet that slides up over the bottom of the screen; the clock and what is
 playing stay visible above it. It closes on a tap outside it or after
@@ -259,21 +324,21 @@ not.
   happens. An alarm changed elsewhere while it is open on the clock says so, and Save asks *Use theirs* or *Keep
   mine* rather than overwriting it; one deleted meanwhile can be saved as new. The web page does the same in
   reverse (it sends `If-Match`, and asks).
-- **An alarm that rings takes over** (tap = snooze, hold = stop, the knob's push = snooze); afterwards the editor is
-  back as it was, unsaved changes included. Alarm management closes itself after `inputs.alarms_timeout_s` (3 min)
-  untouched.
+- **An alarm that rings takes over** (tap = snooze, hold = stop); afterwards the editor is back as it was, unsaved
+  changes included. Alarm management closes itself after `inputs.alarms_timeout_s` (3 min) untouched.
 - **If dawn-core does not answer**, the list says so and offers *Retry*; nothing can be changed until it answers, the
   alarms still ring (and the face's own backup alarm still works), and the list catches up when it is back.
 
-With the encoder: turn to move the highlight, push to select. On a value (hour, minute, volume, snooze...) a push
-starts setting it, turning changes it, and a push keeps it and moves on; a hold puts it back as it was. Anywhere
-else a hold is Back. A stream URL is the one thing still typed on the web page (save it as a preset, and it can be
-chosen on the clock).
+A stream URL is the one thing still typed on the web page (save it as a preset, and it can be chosen on the clock).
+
+With an encoder fitted (optional; the reference build has none): turn to move the highlight, push to select. On a
+value (hour, minute, volume, snooze...) a push starts setting it, turning changes it, and a push keeps it and moves
+on; a hold puts it back as it was. Anywhere else a hold is Back. While an alarm rings, a push or a hold snoozes it.
 
 ### Alarms that always ring
 
 An alarm has to make a noise whatever else is broken, so it climbs a ladder of sounds and each rung is
-watched for audio actually reaching the speaker:
+watched, once a second, for audio flowing from its player:
 
 1. **Its own source** (a DAB station, a stream, a playlist, a chime), ramping up over `ramp_seconds`.
 2. **The chime**, when nothing is heard `fallback_after_s` (15 s) after the alarm, or when the source stops for
@@ -281,8 +346,46 @@ watched for audio actually reaching the speaker:
 3. **The backup tone**, when the chime is not heard either within `alarm_defaults.buzzer_after_s` (8 s): beeps
    generated by core and played *without* mpv, by the first of `pw-play`, `paplay`, `aplay` on ALSA's default
    device and `aplay` straight on each sound card that works (the last only succeeds when PipeWire itself is
-   what broke). The face beeps along through Chromium, and an optional GPIO buzzer
-   (`alarm_defaults.buzzer.gpio_pin`) sounds with it, independent of the whole audio stack.
+   what broke). The face beeps along through Chromium, and the GPIO buzzer beeps the same pattern on its own pin,
+   independent of the whole audio stack, once `alarm_defaults.buzzer.gpio_pin` is set (see [Hardware](#hardware)).
+
+"Heard" on the ladder is what the software can see, not what a listener hears: the player is running and playing
+(a DAB station is in sync) and its stream is running in PipeWire. A fault past PipeWire (the amp, a speaker lead,
+the speaker) or a stream of silence does not move the alarm up the ladder by itself. Beside the ladder, once a
+second, runs a guard for exactly that. Everything it does adds sound; nothing in it can stop, quieten or shorten
+a ring, and a part of it that fails is logged and tried again without touching the ladder. (One thing in it
+replaces a sound with a louder one: the last step of the microphone's, below.)
+
+- **The microphone** (optional, see [Hardware](#hardware)): while the software calls a rung audible, at the
+  volume the microphone was checked at or above (the quiet start of a ramp is not judged), the microphone has to
+  hear something `listen.margin_db` (6 dB) above the room. The room is what it measured in the minutes before
+  the alarm, or else at the check, and a ring keeps the measure it began with. Heard in fewer than two of the last
+  `listen.after_s` (20) seconds (one loud second is a door or a cough, not the alarm) and **the GPIO buzzer joins
+  in**, beside the alarm's own sound: if it is the microphone that is wrong (a quiet passage on the radio),
+  nothing was taken away. A ring it still does not hear for as long again, buzzer and all, goes to the backup
+  tone, and so does one whose GPIO buzzer is not set or cannot beep, at once: the chime would come out of the
+  same speaker. A ring that went to the backup tone stays there through its snoozes; a ring that was never heard
+  at all has the buzzer back the moment it rings again after a snooze (one that was heard and then lost is
+  listened to afresh). A microphone that is unplugged, busy, never checked or switched off, or whose capture is
+  muted, changes nothing: the ring is what it is without one. One that sent a ring to the backup tone and then
+  did not hear that either is not believed again until it is checked (*Diagnostics* says so).
+- **The GPIO buzzer joins in**, while the ring's own sound carries on, when the pinned output is missing or
+  there is no output at all, and when nobody has answered for `alarm_defaults.buzzer.unanswered_after_minutes`.
+  That last one needs no microphone and believes nothing the software says: set it to a few minutes and a ring
+  nobody reacts to ends up on the piezo whatever happened to the speaker.
+
+What none of this covers:
+
+- It is dawn-core that drives the buzzer and reads the microphone. When dawn-core itself is down, the face's own
+  backup alarm (below) is what rings, through the speaker, and the buzzer stays quiet.
+- The microphone measures loudness, nothing else. In a room whose own noise comes and goes by more than
+  `margin_db` (traffic, birds at a window, snoring), that noise counts as "heard" and a silent speaker can go
+  unnoticed; a programme that is quieter than the chime was at the check (a soft passage of music) can count as
+  "not heard" and bring the buzzer in. Raise `margin_db` for the first, `min_volume` for the second;
+  `unanswered_after_minutes` is the one check that depends on neither.
+- Without a GPIO buzzer, the backup tone still needs the speaker: a microphone then notices a dead amp but has
+  nothing else to sound.
+- Without a microphone and with `unanswered_after_minutes` at 0, a dead amp or speaker is not noticed at all.
 
 The ring shows on the face at once and the backlight comes up as for a tap (dimly at night). What else keeps it
 ringing:
@@ -306,9 +409,9 @@ ringing:
   (or make it ring twice), and one damaged alarm in the database cannot stop the others; *Diagnostics → System*
   reports failed writes.
 - **The face rings by itself** if core does not answer at alarm time (no state and no `/api/health` for 20 s),
-  or answers but cannot read its alarms (the database on the SD card is unreadable): 45 s after the alarm it beeps
-  from what it last heard, a tap snoozes, a 2 s hold stops, all on the face. Its volume is the speaker's as core
-  last set it, and with *Screen off* sleep the screen stays dark.
+  or answers but cannot read its alarms (the database on the SD card is unreadable) or reports its alarm engine
+  stopped: 45 s after the alarm it beeps from what it last heard, a tap snoozes, a 2 s hold stops, all on the face.
+  Its volume is the speaker's as core last set it, and with *Screen off* sleep the screen stays dark.
 - **A broken card or config file does not stop it starting**: a database that cannot be written is read
   (alarms ring as saved, nothing new can be kept), one that cannot be read at all is replaced by an empty one so
   core still runs and the face rings from its own memory; a config file with a bad value keeps its good sections
@@ -330,9 +433,9 @@ broken** (`system.supervisor`):
 | The face kiosk (`dawn-face`: cage + Chromium) | no face has connected, the page has stopped sending its 15 s heartbeat, or it still pings but has drawn no frame for a minute, for `face_absent_s` (150 s) while the unit has been active that long: a blank, "can't reach" or frozen Chromium. Also once a day at the first quiet moment after `face_recycle_at` (03:30): Standby or the sleep clock, nothing playing, no alarm within the hour |
 | chrony, gpsd when hung | chronyc has timed out on four polls in a row; gpsd is connected with a receiver fitted but has sent no position for two minutes |
 | NetworkManager (optional, `wifi_driver_recovery`) | a saved Wi-Fi network and wlan0 missing or unavailable for 10 minutes; twice at most, then Diagnostics suggests a reboot |
-| The DAB decoder (`dawn-dab`: welle-cli) | running but not answering HTTP for `welle_dead_s` (45 s) with the stick plugged in; or answering with no sync for `dab.no_sync_restart_s` (180 s) on a channel a scan found good (a stick that stopped delivering samples), with no scan running. Never while an alarm on the radio is ringing or snoozed (its own ladder handles that) |
+| The DAB decoder (`dawn-dab`: welle-cli) | running but not answering HTTP for `welle_dead_s` (45 s) with the stick plugged in; or answering with no sync for `dab.no_sync_restart_s` (180 s) on a channel a scan found good (a stick that stopped delivering samples), with no scan running. Never while an alarm is ringing or snoozed (a ring on the radio restarts the decoder itself, once) |
 | The RTL-SDR stick | three "no sync" decoder restarts in a row with the stick still on the bus: re-enumerated on USB (`dawn-usb-reset`); still nothing after 3 minutes and *Diagnostics → DAB radio* asks for a replug |
-| The PipeWire session (`pipewire`, `wireplumber`, `pipewire-pulse`, user units) | `failed`, or wireplumber `inactive`; then the sink, volume and filter chain are set up again |
+| The PipeWire session (`pipewire`, `wireplumber`, `pipewire-pulse`, user units) | `failed`, or wireplumber `inactive`, or pipewire `active` but `wpctl` not answering for 45 s; then the sink, volume and filter chain are set up again |
 | `dawn-timed` | its status file is older than `timed_stale_s` (5 min) while the unit says active |
 | Any unit left `failed` (`shairport-sync`, `nqptp`, `gpsd`, `chrony`, `bluetooth`, `avahi-daemon`, `NetworkManager`, Dawn's own) and Dawn's own units seen `inactive` for 30 s | only units that are enabled on this box; a failed unit means systemd gave up on it |
 | The setup hotspot (`network.hotspot`) | on a box with a saved Wi-Fi network: taken down every 3 minutes to look for that network, and the network joined when it is in view; never while a phone is connected to the hotspot |
@@ -342,7 +445,9 @@ Every restart waits until the problem has been seen for a while, is held back by
 same thing keeps breaking (`min_backoff_s` 60 s to `max_backoff_s` 30 min; it starts over after ten good
 minutes), is logged as a `supervisor_repair` event in the journal, and is listed under *Diagnostics → System →
 Self-repair* with what, when and why. The privileged restarts are exactly the lines in `deploy/sudoers/dawn`.
-`system.supervisor.enabled: false` turns it all off; *Status → Hardware → Services* still shows every unit's state.
+`system.supervisor.enabled: false` turns these restarts off, all but the last two rows (the hotspot follows
+`network.hotspot`, and a part of dawn-core that could not start is still tried again); *Status → Hardware → Services*
+still shows every unit's state.
 
 ### Cool mode
 
@@ -404,14 +509,17 @@ make sim       # simulators + core + dawn-timed; web UI on http://localhost:8080
 ```
 
 - Face: http://localhost:8080/face · Control UI: http://localhost:8080/
-- Sim hub (lux slider, GPS/DAB/SDR/network/saved Wi-Fi/phone-on-hotspot toggles, phone buttons for AirPlay and
-  Bluetooth, encoder/button/touch, and faults for *Diagnostics*: DAB SNR, GPS signal,
-  GPS unplugged, Wi-Fi level, failed services, an SDR that stops delivering samples): http://localhost:8099/
+- Sim hub (lux slider, GPS/DAB/SDR/network/audio-flowing/saved Wi-Fi/phone-on-hotspot toggles, phone buttons for
+  AirPlay and Bluetooth, touch and the optional encoder and big button, and faults for *Diagnostics*: DAB SNR, GPS
+  signal, GPS unplugged, Wi-Fi level, failed services, an SDR that stops delivering samples): http://localhost:8099/
 - Sleep mode is off in the simulator's config so the tests do not depend on the hour;
   turn it on under *Display → Sleep mode*.
-- Keyboard in the `make sim` terminal: `+`/`-` volume, Enter encoder push, `n`
-  encoder hold, Space big button, `S` hold, `t` touch, `1`–`9` lux presets,
+- The simulator's config switches the optional encoder and big button on, so their jobs can be
+  tried without the parts. Keyboard in the `make sim` terminal: `+`/`-` volume, Enter encoder push,
+  `n` encoder hold, Space big button, `S` hold, `t` touch, `1`–`9` lux presets,
   `g` GPS, `d` DAB sync, `u` SDR plug, `w` network, `q` quit.
+- With the hub's *Audio flowing* toggle off a ring climbs to the backup tone; the GPIO buzzer is never
+  driven in the simulator, and it has no microphone.
 - Background mode for tests: `scripts/simctl.sh start|stop|restart|status`.
 
 The fake welle-cli serves a canned Sydney ensemble set (channels 9A/9B/9C) with
@@ -428,7 +536,8 @@ core/        dawn-core: FastAPI + uvicorn, SQLite (SQLModel), one systemd servic
              network/hotspot, AirPlay (shairport metadata), Bluetooth (BlueZ D-Bus)
 web/         Vite + React + TS + Tailwind; two targets: control UI (/) and face (/face)
              (the face's alarm management uses the same /api/alarms as the control UI; while it is
-             open, core forwards the encoder to the face as `nav` messages on the WebSocket)
+             open, core forwards an encoder, if one is fitted, to the face as `nav` messages on the
+             WebSocket)
 dawn-timed/  DAB+ ensemble time (welle-cli utctime or FIG 0/10 from /fic) → chrony SHM 2
 sim/         GPS/NMEA + fake gpsd, fake welle-cli, lux, inputs, backlight, phones, weather
 deploy/      install.sh, systemd units, udev, chrony, gpsd, PipeWire/WirePlumber,
@@ -445,8 +554,12 @@ occurrence they handled, so a clock step never double-fires or skips one.
 Audio: PipeWire + WirePlumber in the `dawn` user session; mpv per source family
 (`dawn-dab`, `dawn-media`, `dawn-chime`); a filter-chain sink (mono mix for the SHIM,
 110 Hz high-pass, two-band EQ); master volume in software on the hardware sink, scaled
-into `audio.output_ceiling_percent`; "audio flowing" from stream state → chime fallback
-after 15 s → backup tone (no mpv) after 8 s more; alarms get their own mpv instances (`dawn-alarm-*`).
+into `audio.output_ceiling_percent`; "audio flowing" from player and stream state → chime
+fallback after 15 s → backup tone (no mpv, and the GPIO buzzer) after 8 s more; alarms get
+their own mpv instances (`dawn-alarm-*`). An optional USB microphone, read with `arecord`
+and reduced to loudness, tells a ring that is not in the room and sends it to the backup tone
+(`alarms/listener.py`). The output is identified by name, node id, serial and PipeWire's
+instance, so one that comes back after a restart of PipeWire is set up again.
 
 ## Configuration
 
@@ -489,8 +602,14 @@ set the tuner gain, poll the time sources, play a test tone):
 | DAB "SDR samples" problem in Diagnostics | the stick stopped delivering samples and neither decoder restarts nor re-enumerating it helped: unplug and replug it, use the 5.1 V / 3 A supply directly (the detail says if the Pi has seen under-voltage); *Last 24 hours* lists `dab_drop` events with the SoC temperature and throttling at the time |
 | DAB drops out or bubbles | *Diagnostics → DAB radio*: SNR below ~8 dB, FIC errors, decode errors; the spectrum should be a flat block ~1.5 MHz wide, the impulse response one main peak; try a fixed tuner gain a few steps below the AGC's choice near a strong transmitter, and move the antenna away from the Pi and the panel |
 | Alarm rings the chime instead of the station | expected after 15 s without audio (SDR unplugged, no sync), or at once when the preparation minutes before found the station would not play; *Diagnostics → Audio → Alarms* says why, *Diagnostics → DAB radio → Last 24 hours* and the history graphs show the signal at that time |
-| Alarm beeps (backup tone) | neither the source nor the chime reached the speaker: mpv, the output or PipeWire; *Diagnostics → Audio*, play a test tone, `journalctl -u dawn-core \| grep -i "backup tone"` says which player worked |
+| Alarm beeps (backup tone) | neither the source nor the chime was seen playing: mpv, the output or PipeWire; *Diagnostics → Audio*, play a test tone, `journalctl -u dawn-core \| grep -i "backup tone"` says which player worked |
+| The GPIO buzzer stays quiet while the backup tone beeps | *Diagnostics → Audio → Alarms → GPIO buzzer*: "None is set" means `alarm_defaults.buzzer.gpio_pin` is empty (the default: set it to the buzzer's pin, 26 on the reference build, in `/etc/dawn/config.yaml` on the clock); "which on the reference build is…" means the pin set is one the amp or the I²C parts use (a buzzer on GPIO25 switches the amp off); "cannot be used" gives the reason dawn-core could not take the pin (it tries again every 5 s while the backup tone sounds). *Beep the GPIO buzzer* tries it without an alarm. A module that sounds when its pin is low needs `gpio_active_high: false`. It is not driven in the simulator |
+| The buzzer sounds as soon as dawn-core starts | `alarm_defaults.buzzer.gpio_active_high` is the wrong way round for the module: the pin's rest level is the level the module sounds at |
+| The alarm shows as ringing but nothing is heard, and it never reaches the backup tone | the sound is lost past PipeWire (the amp, a speaker lead, the speaker): the ladder watches the players and PipeWire, not the sound itself. With a checked microphone (`alarm_defaults.listen`) the GPIO buzzer joins the ring after 20 s (the backup tone follows if that is not heard either); with `alarm_defaults.buzzer.unanswered_after_minutes` set the buzzer joins after that long whatever the cause; with neither, nothing notices. See *No sound* below |
+| The buzzer beeps over an alarm, or an alarm went to the backup tone, with "the microphone heard nothing" | the microphone did not hear the alarm 6 dB above the room for 20 s while the software said it was playing (the buzzer joins), and then not the buzzer either for 20 s more (the backup tone): the amp or the speaker (play a test tone), an alarm source that was silent or very quiet, or the microphone itself (moved). `journalctl -u dawn-core \| grep -i microphone` has each step. If it did not hear the backup tone either, *Diagnostics → Audio → Alarms → Microphone check* shows it as not believed, and it judges nothing until it is checked again |
+| *Check the microphone* fails | "heard the chime only N dB above the room": move the microphone nearer the speaker or raise `alarm_defaults.listen.min_volume` (rings are then judged from that volume up). "gives only silence": its capture is muted or switched off (`alsamixer`, F6 for the card, F4 for capture). "The output, or the ceiling on its volume, is not what it was": check again. "could not be opened": another program holds the card (`arecord -l`, `fuser /dev/snd/*`); "No USB microphone found": it is not in `/proc/asound/cards`, or it is not a USB card (name it in `alarm_defaults.listen.device`, in `/etc/dawn/config.yaml` on the clock). "was checked a moment ago": a check runs at most every 20 s. "which is above audio.max_volume": the check does not play more quietly than `listen.min_volume`; raise `audio.max_volume` or lower `min_volume` (20 at the least). "Listening is off": `alarm_defaults.listen.enabled` is set in `/etc/dawn/config.yaml` on the clock, not from the UI |
 | Face shows "backup alarm · Dawn is not responding" | dawn-core was down at alarm time and the face rang by itself; `journalctl -b -u dawn-core` for why, `systemctl status dawn-core` |
+| Face shows "backup alarm · Dawn is not keeping time" | dawn-core answered at alarm time but its alarm engine had stopped ticking, and the face rang by itself; the watchdog restarts dawn-core for that, `journalctl -b -u dawn-core` for why |
 | Face shows "backup alarm · Dawn cannot read its alarms" | dawn-core is running on an empty in-memory database because `/var/lib/dawn/dawn.db` could not be opened or read (*Diagnostics → System → Database*); check the card (`dmesg`, `fsck`), reboot, restore a backup |
 | Something keeps restarting (*Diagnostics → System → Self-repair* lists restarts) | the supervisor found the kiosk, the decoder, PipeWire or a unit broken and restarted it; `journalctl -u dawn-core \| grep supervisor` and the unit's own log around that time say why; `system.supervisor.enabled: false` stops it |
 | No sound | *Audio* page: sink list and active sink; `wpctl status` as user dawn (`sudo -u dawn XDG_RUNTIME_DIR=/run/user/$(id -u dawn) wpctl status`); with the SHIM, `aplay -l` should list `snd_rpi_hifiberry_dac` and `config.txt` must have `gpio=25=op,dh` |
@@ -510,7 +629,7 @@ set the tuner gain, poll the time sources, play a test tone):
 | Watchdog reboots | `journalctl -b -1 -u dawn-core` (the journal is kept across reboots: `journalctl -b -1` shows the night that ended in one); the heartbeat is `/run/dawn/heartbeat` |
 | "Not shut down: the … alarm at … would not ring" | an alarm or nap is due within a day: Settings asks to confirm; on a Pi 5 the RTC switches the clock on 10 minutes before it |
 | A script or tool gets 403 "needs the X-Dawn-Client header" | changes to the API need `-H 'X-Dawn-Client: 1'` (against cross-site requests); reads do not |
-| A setting is greyed out in *All options*, or the API answers 403 "belongs to the install" | programs, their arguments, unit names, directories and addresses are changed in `/etc/dawn/config.yaml` on the clock only (dawn-core picks the change up within seconds), not over the network: with them, anyone who could reach the API could run a program on the clock |
+| A setting is greyed out in *All options*, or the API answers 403 "… can only be changed in /etc/dawn/config.yaml on the clock" | programs, their arguments, unit names, directories and addresses are changed in `/etc/dawn/config.yaml` on the clock only (dawn-core picks the change up within seconds), not over the network: with them, anyone who could reach the API could run a program on the clock. The GPIO buzzer's pin and polarity and the microphone's switch and card (`alarm_defaults.buzzer.gpio_pin`, `gpio_active_high`, `alarm_defaults.listen.enabled`, `device`) are set there too: a pin that is driven and a microphone that listens are for whoever has the clock in their hands |
 | From the setup hotspot: 403 "only Wi-Fi can be set up" | by design: join your Wi-Fi network there, then open the clock's page from that network for everything else |
 | Asked for the PIN again | a new PIN signs every session out; so did the update to 0.6.0, once. Behind a reverse proxy on the clock (`tailscale serve`, Caddy, nginx) the PIN is always asked: only the kiosk itself is let in without it |
 | A reverse proxy or tunnel on the clock lets people in without the PIN | the clock tells a proxy from its own screen by the headers a proxy adds (`X-Forwarded-For` and the like; `tailscale serve` and Caddy add them). One that adds nothing is taken for the screen: for nginx add `proxy_set_header X-Forwarded-For $remote_addr;`, and do not put a plain TCP forward (`socat`, `ssh -L`, `tailscale serve --tcp`) in front of a clock that relies on its PIN |
