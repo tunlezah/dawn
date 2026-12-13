@@ -57,6 +57,17 @@ export function Alarms() {
         <button className="btn btn-primary" onClick={() => openEdit()}>+ Add</button>
       </div>
 
+      {s.alarms.degraded && (
+        // as the face says it (face/alarms/AlarmManager.tsx): an unreadable database, or Dawn's data disk not mounted
+        <Card className="border-warn">
+          <div className="text-sm">
+            <span className="text-warn font-semibold">Dawn cannot read its alarms right now</span>
+            {s.alarms.degraded_reason ? ` (${s.alarms.degraded_reason})` : ''}. This list may be out of date, and what is changed here is kept
+            only until Dawn restarts; the face still rings from what it last knew. Diagnostics says why, and what to do.
+          </div>
+        </Card>
+      )}
+
       {s.alarms.ringing && (
         <Card className="border-accent">
           <div className="flex items-center justify-between gap-3">

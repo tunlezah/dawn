@@ -96,13 +96,19 @@ valid_git_ref() {
   case "$1" in *..*|*//*|*/|*.lock) return 1;; esac
   [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$ ]]
 }
+# A mount point as /etc/fstab's second field names it, compared as systemd's fstab generator reads it: repeated
+# slashes, a "." between two, and a slash at the end do not count (/var/lib//./dawn/ is /var/lib/dawn: it mounts
+# var-lib-dawn.mount). dawn-core reads the line so too (core/dawn_core/system/datadir.py), and the two must agree on
+# whether there is one. Not read: "..", which systemd resolves on the disk, and octal escapes (\040 for a space), as
+# /var/lib/dawn has nothing to escape.
+FSTAB_PLACE='function place(p) { gsub(/\/+/, "/", p); while (sub(/\/\.\//, "/", p)) { } if (p ~ /\/\.$/) p = substr(p, 1, length(p) - 2); if (p == "") p = "/"; while (length(p) > 1 && substr(p, length(p)) == "/") p = substr(p, 1, length(p) - 1); return p }'
 # fstab_line_for <fstab> <mount point>: the line that mounts there, comments left out ("" when none)
-fstab_line_for() { awk -v mp="$2" '$1 !~ /^#/ && $2 == mp { print; exit }' "$1" 2>/dev/null || true; }
+fstab_line_for() { MP="$2" awk "$FSTAB_PLACE"' $1 !~ /^#/ && place($2) == place(ENVIRON["MP"]) { print; exit }' "$1" 2>/dev/null || true; }
 # fstab_with_line_for <fstab> <mount point> <line>: the file with its (first) line for that mount point replaced by the
 # line given, or with that line added at the end when there is none; every other line, comments too, as it was
 fstab_with_line_for() {
-  MP="$2" NEW="$3" awk '
-    !done && $1 !~ /^#/ && $2 == ENVIRON["MP"] { print ENVIRON["NEW"]; done = 1; next }
+  MP="$2" NEW="$3" awk "$FSTAB_PLACE"'
+    !done && $1 !~ /^#/ && place($2) == place(ENVIRON["MP"]) { print ENVIRON["NEW"]; done = 1; next }
     { print }
     END { if (!done) print ENVIRON["NEW"] }
   ' "$1"
@@ -179,6 +185,12 @@ not_dawns_data() {
 data_is_empty() { [ -z "$(top_names "$1" ! -name lost+found ! -name .dawn-copy-unfinished ! -name .dawn-copy-complete ! '(' -type d -empty ')')" ]; }
 # data_kind <path>: "disk" for a block device, "image" for a plain file (mounted through a loop device), else nothing
 data_kind() { if [ -b "$1" ]; then echo disk; elif [ -f "$1" ]; then echo image; fi; }
+# new_uuid_cmd <device>: the commands that give the ext4 filesystem on <device>, not mounted, a UUID of its own.
+# tune2fs wants it checked first. e2fsck -p mends what it safely can and says so by its status (1, or 2), which is no
+# reason to stop; at what needs a person it stops with 4 or more, and tune2fs does not run.
+new_uuid_cmd() {
+  echo "sudo e2fsck -f -p $1; [ \$? -lt 4 ] && sudo tune2fs -U random $1 (should e2fsck say RUN fsck MANUALLY, sudo e2fsck -f $1 asks what to mend; then the same again)"
+}
 # spec_others <UUID=... or LABEL=...> <device>: the devices other than <device> that carry the same UUID or label (a
 # copy of a disk made with dd, say): boot would mount whichever it finds first
 spec_others() {

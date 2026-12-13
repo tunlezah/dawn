@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 import os
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -18,6 +19,7 @@ from .db import Database
 from .liveness import Liveness
 from .services import ServiceRegistry
 from .state import StateStore
+from .system.datadir import data_away
 
 log = logging.getLogger("dawn.ctx")
 
@@ -32,8 +34,11 @@ class DawnContext:
         self.sim = is_sim()
         self.store = StateStore(tz=self.config.general.timezone)
         self.data_dir = self._data_dir()
+        # Dawn's data on a disk that /etc/fstab names and that is not mounted: the copy on the SD card under it is not
+        # used, and the database is an empty one in memory (system/datadir.py)
+        self.data_away = data_away(self.data_dir)
         self.runtime_dir = self._runtime_dir()
-        self.db = Database(self.data_dir / "dawn.db")
+        self.db = Database(self.data_dir / "dawn.db", away=self.data_away)
         self.registry = ServiceRegistry()
         self.liveness = Liveness()  # the loops inside dawn-core (liveness.py); checked on every heartbeat
         self.last_activity = time.monotonic()  # someone used the clock (controls, a write to the API): cool mode waits
@@ -54,18 +59,32 @@ class DawnContext:
         p = Path(env) if env else Path(self.config.general.data_dir)
         if self.sim and not env and not os.access(p.parent, os.W_OK):
             p = Path.cwd() / "var" / "dawn"
-        p.mkdir(parents=True, exist_ok=True)
+        try:
+            p.mkdir(parents=True, exist_ok=True)
+        except OSError as e:
+            # (removed by hand, under a parent only root writes: the installer makes it) dawn-core runs all the same, on
+            # an empty in-memory database (db/engine.py), and Diagnostics says why; it used to exit, and systemd to
+            # start it again every 2 s, with no face
+            log.error("cannot make the data directory %s: %s", p, e)
         return p
 
     def _runtime_dir(self) -> Path:
         env = os.environ.get("DAWN_RUNTIME_DIR")
         p = Path(env) if env else Path(self.config.general.runtime_dir)
-        try:
-            p.mkdir(parents=True, exist_ok=True)
-        except PermissionError:
-            p = self.data_dir / "run"
-            p.mkdir(parents=True, exist_ok=True)
-        return p
+        # systemd's RuntimeDirectory= on a Pi; otherwise one in the data directory, or a private temporary one when
+        # dawn-core cannot write that either (a data directory that is root's, or missing)
+        for q in (p, self.data_dir / "run"):
+            try:
+                q.mkdir(parents=True, exist_ok=True)
+            except OSError as e:
+                log.warning("cannot use %s as the runtime directory: %s", q, e)
+                continue
+            if os.access(q, os.W_OK | os.X_OK):
+                return q
+            log.warning("cannot use %s as the runtime directory: not writable", q)
+        q = Path(tempfile.mkdtemp(prefix="dawn-core-"))
+        log.error("the runtime directory is %s", q)
+        return q
 
     def note_activity(self) -> None:
         """A touch, the controls, a change from the web: cool mode (power/) ends at once and waits idle_after_s."""

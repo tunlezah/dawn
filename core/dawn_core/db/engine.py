@@ -6,12 +6,22 @@ cannot be opened, must not keep dawn-core (and with it every alarm) from
 starting. The file is opened for writing; if that fails it is opened read-only
 (the alarms are read, nothing can be saved); if even that fails an empty
 in-memory database stands in, and `mode` says so for Diagnostics and the face.
+The file is not opened at all when Dawn's data is on a disk that is not
+mounted (`away`): it is the SD card's old copy (system/datadir.py).
+
+An in-memory database exists only on its connection: it is one connection,
+shared by every thread (Diagnostics and its history run in threads of their
+own), and `session` lets one thread at a time use it.
 """
 
 from __future__ import annotations
 
 import json
 import logging
+import os
+import pwd
+import stat
+import threading
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -21,6 +31,7 @@ from typing import Any
 
 from sqlalchemy import event, text
 from sqlalchemy.engine import Engine
+from sqlalchemy.pool import StaticPool
 from sqlmodel import Session, SQLModel, create_engine, delete, select
 
 from .models import KV, EventRow
@@ -28,18 +39,38 @@ from .models import KV, EventRow
 log = logging.getLogger("dawn.db")
 
 
+def _why(e: BaseException) -> str:
+    """An exception in a line: SQLAlchemy's wrapper adds the SQL and a link to its documentation to the driver's own
+    words, which the face and Diagnostics show."""
+    orig = getattr(e, "orig", None)
+    inner = orig if isinstance(orig, BaseException) else e
+    return f"{type(inner).__name__}: {inner}"
+
+
 class Database:
-    def __init__(self, path: str | Path):
+    def __init__(self, path: str | Path, away: str | None = None):
+        """`away`: why the file is not Dawn's database even if it is there (Dawn's data is on a disk that is not
+        mounted, and the file is the SD card's old copy under it: system/datadir.py). It is not opened then."""
         self.path = Path(path)
         self.write_errors = 0  # writes that failed (storage read-only or full); Diagnostics shows them
         self.last_write_error: str | None = None
         self._write_error_logged = 0.0
         self.mode = "rw"  # rw | ro (the file is read, nothing can be saved) | memory (nothing could be read)
         self.open_error: str | None = None  # why it is not rw
+        # what is wrong with the directory, said plainly (missing, or another user's): Diagnostics says to run the
+        # installer then, rather than to check the SD card
+        self.dir_problem: str | None = None
         # read-only, with a write-ahead log beside the file that this open cannot read: what was read is as of the last
         # checkpoint, so alarms changed since then are missing and the face's own memory of them is the better one
         self.stale = False
+        self._lock = threading.RLock()  # in memory: one session at a time (session)
         if str(self.path) == ":memory:":
+            self.engine = self._open("sqlite://", create=True)
+            self.mode = "memory"
+            return
+        if away is not None:
+            self.open_error = away
+            log.critical("%s not opened: %s; running with an empty in-memory database: no alarms are known", self.path, away)
             self.engine = self._open("sqlite://", create=True)
             self.mode = "memory"
             return
@@ -51,8 +82,9 @@ class Database:
             self.engine = self._open(f"sqlite:///{self.path}", create=True)
             return
         except Exception as e:  # noqa: BLE001
-            self.open_error = f"{type(e).__name__}: {e}"
-            log.error("cannot open %s for writing (%s); trying read-only", self.path, self.open_error)
+            self.dir_problem = self._dir_problem()
+            self.open_error = self.dir_problem or _why(e)
+            log.error("cannot open %s for writing (%s); trying read-only", self.path, _why(e) if self.dir_problem is None else f"{self.dir_problem}: {_why(e)}")
         try:
             # immutable: no locks and no -shm/-wal files, which a read-only filesystem cannot create
             self.engine = self._open(f"sqlite:///file:{self.path}?mode=ro&immutable=1&uri=true", create=False)
@@ -68,14 +100,37 @@ class Database:
                 log.critical("%s has a write-ahead log this read-only open cannot read: alarms changed since the last checkpoint are missing", self.path)
             return
         except Exception as e:  # noqa: BLE001
-            self.open_error = f"{self.open_error}; read-only: {type(e).__name__}: {e}"
+            if self.dir_problem is None:  # (otherwise the same cause)
+                self.open_error = f"{self.open_error}; read-only: {_why(e)}"
             log.critical("cannot read %s at all (%s); running with an empty in-memory database: no alarms are known",
-                         self.path, self.open_error)
+                         self.path, self.open_error if self.dir_problem is None else f"{self.dir_problem}; read-only: {_why(e)}")
         self.engine = self._open("sqlite://", create=True)
         self.mode = "memory"
 
+    def _dir_problem(self) -> str | None:
+        """What keeps this user from making the file in its directory, or None."""
+        d = self.path.parent
+        try:
+            st = d.stat()
+        except (FileNotFoundError, NotADirectoryError):
+            return f"the data directory {d} is missing"
+        except OSError as e:
+            return f"the data directory {d} cannot be reached ({e.strerror})"
+        if not stat.S_ISDIR(st.st_mode):
+            return f"the data directory {d} is not a directory"
+        if not os.access(d, os.W_OK | os.X_OK):
+            try:
+                owner = pwd.getpwuid(st.st_uid).pw_name
+            except KeyError:
+                owner = f"uid {st.st_uid}"
+            return f"the data directory {d} is {owner}'s, and dawn-core cannot write in it"
+        return None
+
     def _open(self, url: str, *, create: bool) -> Engine:
-        engine = create_engine(url, connect_args={"check_same_thread": False})
+        # In memory, one connection for every thread: SQLAlchemy's default there is one per thread, and so, in every
+        # thread but this one, another database, empty and without tables
+        pool = {"poolclass": StaticPool} if url == "sqlite://" else {}
+        engine = create_engine(url, connect_args={"check_same_thread": False}, **pool)
 
         @event.listens_for(engine, "connect")
         def _pragmas(dbapi_conn, _record):  # type: ignore[no-untyped-def]
@@ -101,7 +156,13 @@ class Database:
 
     @contextmanager
     def session(self) -> Iterator[Session]:
-        with Session(self.engine) as s:
+        if self.mode != "memory":
+            with Session(self.engine) as s:
+                yield s
+            return
+        # in memory every session is on the one connection (_open): one at a time, or one thread's commit, or the
+        # rollback of a session that is closed, takes in what another thread has not finished
+        with self._lock, Session(self.engine) as s:
             yield s
 
     # ---- kv --------------------------------------------------------------

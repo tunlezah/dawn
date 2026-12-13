@@ -397,8 +397,15 @@ def test_system_checks_report_self_repair_and_the_database() -> None:
     f = {**base, "system": {**base["system"], "db_mode": "memory", "db_open_error": "OperationalError: unable to open database file"}}
     c = {x.id: x for x in system.checks(f)}
     assert c["system.database"].status == "fail" and "no alarms" in c["system.database"].detail and "rings by itself" in (c["system.database"].hint or "")
+    assert "Check the SD card" in (c["system.database"].hint or "") and "installer" not in (c["system.database"].hint or "")
     f = {**base, "system": {**base["system"], "db_mode": "ro", "db_open_error": "x"}}
     assert "read-only" in {x.id: x for x in system.checks(f)}["system.database"].detail
+    # the data directory is missing, or another user's: the installer puts that right, not a look at the SD card
+    why = "the data directory /var/lib/dawn is root's, and dawn-core cannot write in it"
+    for mode in ("memory", "ro"):
+        f = {**base, "system": {**base["system"], "db_mode": mode, "db_open_error": why, "db_dir_problem": why, "data_dir": "/var/lib/dawn"}}
+        d = {x.id: x for x in system.checks(f)}["system.database"]
+        assert why in d.detail and "sudo /opt/dawn/deploy/install.sh --update" in (d.hint or "") and "SD card" not in (d.hint or "")
 
 
 def test_dab_history_tells_an_alarms_restart_from_the_supervisors() -> None:

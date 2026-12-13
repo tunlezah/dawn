@@ -46,16 +46,27 @@ end it still restarts Dawn's services and the ones around them, as every run did
   used as it is; one that holds another filesystem, a partition table, or is mounted is refused with the reason,
   unless `--format-data-device` says to erase it (a mounted one and a whole disk with partitions are refused even
   then). The fstab line names the filesystem by UUID and has `nofail`, so a clock whose data partition has gone
-  still boots, and Dawn runs on the copy on the SD card (dawn-core and the DAB decoder wait for the partition at
-  boot, up to 30 s, but do not need it); a second line for `/var/lib/dawn` is never added. A partition whose UUID
-  another disk carries as well (a copy made with `dd`) is refused: boot would mount whichever it found first. The
-  directory on the SD card is the `dawn` user's before the partition is mounted over it, so Dawn can run there.
+  still boots, and Dawn starts without its data (dawn-core and the DAB decoder wait for the partition at boot, up
+  to 30 s, but do not need it): dawn-core does not open the old copy on the SD card under the mount point while
+  `/etc/fstab` names a partition there (it has the alarms of the day the data moved off the card, and what was
+  changed in it would be hidden once the partition is back), but runs on an empty database, the face ringing the
+  next alarm it remembers, and the face and *Diagnostics → System → Database* say why and what to do; taking the
+  line out of `/etc/fstab` puts Dawn on the SD card's copy. A second line for `/var/lib/dawn` is never added: one
+  written by hand as `/var/lib/dawn/` (or with doubled slashes) is the same line, as it is for systemd, and the
+  installer and dawn-core read it alike. A
+  partition whose UUID another disk carries as well (a copy made with `dd`) is refused, before its line in
+  `/etc/fstab` is looked at: boot would mount whichever it found first. The advice for a UUID of its own is
+  `e2fsck -f -p`, then `tune2fs -U random` unless `e2fsck` stopped at what needs a person (it said `e2fsck -f &&
+  tune2fs`, and `e2fsck` saying that it had mended something ended it there). The directory on the SD card is the
+  `dawn` user's before the partition is mounted over it.
 - **Dawn's data comes along onto a partition or an image of its own**: what is in `/var/lib/dawn` (alarms,
   settings, stations) is copied onto it before `/var/lib/dawn` is mounted from it, with Dawn's services stopped
-  meanwhile and started again as soon as the data is in place, however the run ends (unless it is killed outright),
-  but never on the copy on the SD card while `/etc/fstab` names a partition that is not mounted: they are left
-  stopped then, with a failure that says why and how to mount it. A copy that did not finish (too little room,
-  Ctrl-C, the power) is marked so on that filesystem and made again by the next run; it is never mounted as Dawn's
+  meanwhile and started again as soon as the data is in place, however the run ends (unless it is killed outright).
+  Should what `/etc/fstab` names not mount again, they start without Dawn's data, as at boot (above), with a
+  failure that says why and how to mount it; only when `/etc/fstab` has no line for `/var/lib/dawn` any more, with
+  which dawn-core would open the copy on the SD card, are they left stopped, and the failure says that a reboot
+  starts them on that copy, and which line to put back before one. A copy that did not finish (too little
+  room, Ctrl-C, the power) is marked so on that filesystem and made again by the next run; it is never mounted as Dawn's
   data, and a mount of it made by hand is a failure that says what to do. A mark never lets through a partition
   that holds anything else. A partition that holds Dawn's data already and nothing else (kept from an earlier
   install: a `dawn.db` at its top that is an SQLite database, and beside it only names Dawn keeps there) is used as
@@ -81,10 +92,16 @@ end it still restarts Dawn's services and the ones around them, as every run did
   with Dawn's services stopped meanwhile and started again on it) only when it holds Dawn's data and nothing else:
   the very device that was looked at, not what the line finds once more. A UUID or a label (`UUID=`, `LABEL=`,
   `PARTUUID=`, `PARTLABEL=`) that more than one disk carries is not mounted at all, and an image only when nobody but
-  root could have written it.
-  If Dawn ran on the copy on the SD card while the disk was away (its database there was written later), the run
-  warns that anything changed then is hidden under the mount now, and how to see it and keep it (a restore of a
-  backup made of it puts its alarms, stations and settings in place of all of the disk's). Anything else is left
+  root could have written it; nor is anything, when the line has an option with which mount would put something
+  other there than what was looked at (`offset=`, `sizelimit=`, `X-mount.subdir=`, `X-mount.idmap=`,
+  `X-mount.owner=`, `X-mount.group=`, `X-mount.mode=`): the warning says to take it out, or, to keep it, to reboot,
+  after which what is mounted there is looked at as it is.
+  If Dawn ran on the copy on the SD card while the disk was away (its line taken out of `/etc/fstab`, or, before
+  this release, whenever the disk was missing at boot: its database there was written later), the run warns that
+  anything changed then is hidden under the mount now, and how to see it and keep it (with the line out of
+  `/etc/fstab` for a while; a restore of a backup made of it puts its alarms, stations and settings in place of all
+  of the disk's). A UUID or a label that more than one disk carries is said at every run while one of them is
+  mounted there too (boot chose it by chance, and it may be the older copy), with which one is mounted. Anything else is left
   unmounted, with a warning that says what is on it and what to do. A disk mounted there as the run begins that
   holds nothing at all is used (there is nothing on it to lose), with a warning that Dawn starts afresh on it: the
   one sign, should it be the wrong disk.
@@ -165,6 +182,21 @@ end it still restarts Dawn's services and the ones around them, as every run did
   starts keeps its lock or its log pipe open.
 - With `nofail` in fstab, `mount` succeeds without mounting when the device is missing: the installer checks that
   `/var/lib/dawn` is a mount of its own and says so when it is not.
+- dawn-core no longer exits when its data directory is missing (removed by hand, under `/var/lib`, which only root
+  writes) or not the `dawn` user's (the top of a fresh disk, or the SD card's directory an earlier install left
+  root's): systemd started it again every 2 s, with no face. It runs on an empty database, the face rings the next
+  alarm it remembers, and the face and *Diagnostics → System → Database* say what is wrong with the directory and
+  to run the installer again; station slides go to the runtime directory, and with that one unusable too, a private
+  temporary one. Database errors are shown in the driver's own words, without SQLAlchemy's link.
+- The empty in-memory database that stands in for one that cannot be read was a different one, empty and without
+  tables, in every thread but the first: Diagnostics' DAB and system checks failed ("no such table"), and its
+  history was written into nothing. It is one connection now, used by one thread at a time (shared without that,
+  writes were lost, and sqlite3 said "bad parameter or other API misuse").
+- The installer's end says when dawn-core runs, but not on its database as it should (in memory, or read-only), with
+  where to see why.
+- The Alarms page of the web app (the phone) says when Dawn cannot read its alarms, and why, as the face does: the
+  list may be out of date, and what is changed there is kept only until Dawn restarts. It said nothing, and an alarm
+  set from the phone then was lost at the next restart without a word.
 - A test of the evening check failed when the tests ran between 21:30 and 23:30 Sydney time.
 - *Diagnostics → DAB radio → Built from* lists the SDR library and welle-cli only.
 - The installer starts its work from `/`, with its own path made absolute: commands it runs as the `dawn` user keep
@@ -219,7 +251,10 @@ value in `config.yaml` could make the root-run installer and updater do. What it
   not handed to `dawn` either: with files Dawn does not keep and no database of Dawn's the install stops there;
   otherwise it warns, and the disk and the owners of what is on it are left as they are. No fstab line is pinned to
   a UUID by the run: which disk is Dawn's is said, not guessed. Root looks at, and mounts, no image that anyone
-  else could have written or put in its place: one made to break the kernel's ext4 would do it as root.
+  else could have written or put in its place: one made to break the kernel's ext4 would do it as root. Nor does
+  it mount a disk with options that put something else at `/var/lib/dawn` than what it looked at. The directory on
+  the SD card is made the `dawn` user's from inside it, once nothing is seen mounted there: a disk that boot mounts
+  there meanwhile is not handed over.
 - **systemd no longer hands whatever is at `/var/lib/dawn` to `dawn`.** `dawn-core.service` had
   `StateDirectory=dawn`: at every start of dawn-core, systemd made all of `/var/lib/dawn` the `dawn` user's,
   recursively, whenever the top of it was not, a disk mounted there at boot by a line that names `/dev/sdX` included,

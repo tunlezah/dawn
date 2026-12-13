@@ -168,7 +168,7 @@ class DabService(Service):
     def __init__(self, ctx: DawnContext):
         self.ctx = ctx
         self.client = WelleClient(ctx.config.dab.welle_url)
-        self.logos = LogoCache(ctx.data_dir)
+        self.logos = LogoCache(ctx.data_dir, spare=ctx.runtime_dir)
         self.live: dict[str, ServiceInfo] = {}
         self.live_sync = False
         self.snr: float | None = None

@@ -6,6 +6,7 @@ import colorsys
 import hashlib
 import html
 import logging
+import os
 import re
 from pathlib import Path
 
@@ -52,16 +53,30 @@ class LogoCache:
     """One image per service, named after the service id. The id comes from welle-cli (and from the URL of a logo
     request): only a real id becomes a file name, so nothing is written, listed or deleted outside the cache."""
 
-    def __init__(self, data_dir: Path):
-        self.dir = data_dir / "logos"
-        self.dir.mkdir(parents=True, exist_ok=True)
+    def __init__(self, data_dir: Path, spare: Path | None = None):
+        """In the data directory; in `spare` (the runtime directory, emptied at each boot) when dawn-core cannot write
+        that (a data directory that is root's, or missing); with neither, no slide is kept. A cache: never a reason
+        for dawn-core not to start."""
+        self.dir: Path | None = None
+        for d in (data_dir / "logos", *((spare / "logos",) if spare is not None else ())):
+            try:
+                d.mkdir(parents=True, exist_ok=True)
+            except OSError as e:
+                log.warning("cannot keep station slides in %s: %s", d, e)
+                continue
+            if os.access(d, os.W_OK | os.X_OK):
+                self.dir = d
+                break
+            log.warning("cannot keep station slides in %s: not writable", d)
+        if self.dir is None:
+            log.error("no directory for station slides: none are kept")
 
     @staticmethod
     def valid(sid: str) -> bool:
         return isinstance(sid, str) and _SID.fullmatch(sid) is not None
 
     def path_for(self, sid: str) -> Path | None:
-        if not self.valid(sid):
+        if not self.valid(sid) or self.dir is None:
             return None
         for ext in ("png", "jpg", "webp", "gif"):
             p = self.dir / f"{sid}.{ext}"
@@ -72,6 +87,8 @@ class LogoCache:
     def store(self, sid: str, data: bytes, content_type: str) -> Path | None:
         if not self.valid(sid):
             log.warning("not storing a slide for %r: not a service id", sid[:40] if isinstance(sid, str) else sid)
+            return None
+        if self.dir is None:
             return None
         ext = _EXT.get(content_type.split(";")[0].strip().lower(), "jpg")
         for old in self.dir.glob(f"{sid}.*"):
