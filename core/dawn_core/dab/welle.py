@@ -292,12 +292,21 @@ class WelleClient:
         except httpx.HTTPError:
             return False
 
-    async def slide(self, sid: str) -> tuple[bytes, str] | None:
+    async def slide(self, sid: str, limit: int | None = None) -> tuple[bytes, str] | None:
+        """The service's slide as welle has it, or None (none yet, or no answer). Read to `limit` bytes at most: a larger
+        one is (b"", its type), not read whole (security review, round S: one sent from a transmitter in range was read
+        whole, and again at every poll)."""
         try:
-            r = await self._client.get(f"{self.base}/slide/{welle_sid(sid)}")
-            if r.status_code != 200 or not r.content:
-                return None
-            return r.content, r.headers.get("content-type", "image/jpeg")
+            async with self._client.stream("GET", f"{self.base}/slide/{welle_sid(sid)}") as r:
+                if r.status_code != 200:
+                    return None
+                ctype = r.headers.get("content-type", "image/jpeg")
+                data = bytearray()
+                async for chunk in r.aiter_bytes():
+                    data += chunk
+                    if limit is not None and len(data) > limit:
+                        return b"", ctype
+                return (bytes(data), ctype) if data else None
         except httpx.HTTPError:
             return None
 

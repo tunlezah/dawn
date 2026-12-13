@@ -173,6 +173,11 @@ class NextAlarm(BaseModel):
 class RingingInfo(BaseModel):
     kind: Literal["alarm", "nap"]
     alarm_id: int | None = None
+    # the occurrence of the alarm that rings (its scheduled time), and a test of it: the face drops its own ring of
+    # the very occurrence core rings, and no other (security review, round S: a test, or another alarm with the id,
+    # silenced it)
+    occurrence: str | None = None
+    test: bool = False
     label: str
     started_at: str
     snoozed_until: str | None = None
@@ -224,6 +229,10 @@ class AlarmsState(BaseModel):
     # rings by itself from the last next-alarm it heard
     degraded: bool = False
     degraded_reason: str | None = None
+    # Dawn's data disk away: the alarms of the SD card's copy that the person has changed since (switched off, skipped,
+    # edited, deleted), whose ring the face, which keeps its own memory of the next alarm then, drops (the sceptic,
+    # round S: it rang one that had been switched off, and said "it is off")
+    changed_away: list[int] = Field(default_factory=list)
     # the engine ticks (sysinfo sets it every heartbeat); false means no alarm is being evaluated, so the face
     # treats core as down for its own backup ring even though core answers
     engine_alive: bool = True

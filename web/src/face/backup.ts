@@ -67,15 +67,38 @@ export function hear(s: UIState, now: number, prev: Heard | null = null): Heard 
 
 /** The remembered occurrence (`alarm:<id>:<at>`) that core is ringing now, or null. The face owes no ring for it then,
  *  before or after: core rang it, and its stop is core's (the sceptic, round Q: while core ran on the SD card's old copy,
- *  `degraded` the whole time, the face rang again an alarm core had rung and that had been stopped). */
+ *  `degraded` the whole time, the face rang again an alarm core had rung and that had been stopped). The very
+ *  occurrence, and the alarm itself: not a test of it, nor another alarm with that id an hour later (security review,
+ *  round S: either silenced the face's ring for good). */
 export function rungByCore(heard: Heard | null, s: UIState): string | null {
   const r = s.alarms.ringing;
   const n = heard?.next;
-  if (!r || r.kind !== 'alarm' || !n || r.alarm_id !== n.id) return null;
+  if (!r || r.kind !== 'alarm' || r.test || !n || r.alarm_id !== n.id || !r.occurrence) return null;
   const at = Date.parse(n.at);
-  const started = Date.parse(r.started_at);
-  if (!Number.isFinite(at) || !Number.isFinite(started) || started < at - 60_000 || started > at + LOCAL_MAX_MS) return null;
+  if (!Number.isFinite(at) || Date.parse(r.occurrence) !== at) return null;
   return `alarm:${n.id}:${n.at}`;
+}
+
+/** The remembered occurrence whose alarm the person has changed while core runs on the SD card's copy (switched off
+ *  or on, skipped, edited, deleted: `changed_away`), or whose day they have since put in a leave, or null: the change
+ *  is theirs, from the phone or the face, and the face's own ring of it goes with it (the sceptic, round S: the face
+ *  rang an alarm that had been switched off, and its toast said "it is off"). */
+export function changedWhileAway(heard: Heard | null, s: UIState): string | null {
+  const n = heard?.next;
+  if (!n || !s.alarms.degraded) return null;
+  const leave = s.alarms.on_leave_until;
+  // (leave keeps repeating alarms quiet up to and including its day: the remembered one's day, in Dawn's own zone)
+  if ((s.alarms.changed_away ?? []).includes(n.id) || (leave && n.at.slice(0, 10) <= leave)) return `alarm:${n.id}:${n.at}`;
+  return null;
+}
+
+/** The rings stopped on the face once core's state `s` is heard (`heard`, what the face remembers now): with the
+ *  remembered occurrence core is ringing (rungByCore), and one the person has changed while away (changedWhileAway).
+ *  What useBackup does with each state, kept here so that it can be tried (the sceptic, round S: leaving it out of the
+ *  hook passed every test). */
+export function silencedAfter(heard: Heard, s: UIState, silenced: readonly string[]): string[] {
+  const add = [rungByCore(heard, s), changedWhileAway(heard, s)].filter((k): k is string => !!k && !silenced.includes(k));
+  return add.length ? [...silenced, ...add.filter((k, i) => add.indexOf(k) === i)].slice(-20) : [...silenced];
 }
 
 interface Saved { heard: Heard | null; silenced: string[] }
@@ -207,8 +230,7 @@ export function useBackup(s: UIState, connected: boolean): Backup {
   useEffect(() => {
     if (!connected || s.version === 0) return;
     const heard = hear(s, Date.now(), saved.current.heard);
-    const rung = rungByCore(heard, s);
-    const silenced = rung && !saved.current.silenced.includes(rung) ? [...saved.current.silenced, rung].slice(-20) : saved.current.silenced;
+    const silenced = silencedAfter(heard, s, saved.current.silenced);
     saved.current = { ...saved.current, heard, silenced };
     const what = JSON.stringify([heard.next, heard.ring, silenced]);
     if (what !== persisted.current) {

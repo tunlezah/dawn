@@ -46,6 +46,8 @@ export interface AlarmSummary {
 export interface NextAlarm { id: number; label: string; at: string; in_seconds: number; light_wake_at: string | null }
 export interface RingingInfo {
   kind: 'alarm' | 'nap'; alarm_id: number | null; label: string; started_at: string; snoozed_until: string | null;
+  /** the occurrence (scheduled time) of the alarm that rings; `test`: a test of it, not the alarm */
+  occurrence?: string | null; test?: boolean;
   snooze_count: number; source: string; fallback: boolean; tier: RingTier; fallback_reason: string | null;
   audible: boolean | null; face_beep: boolean; piezo?: string | null; volume_target: number; ends_at: string | null;
 }
@@ -60,6 +62,8 @@ export interface AlarmsState {
   /** core could not read its alarms, or what it read may miss recent changes (the database is unreadable, or
    *  read-only with a write-ahead log it cannot read): `items` and `next` are not to be trusted */
   degraded: boolean; degraded_reason: string | null;
+  /** Dawn's data disk away: the alarms of the SD card's copy the person has changed since, whose ring the face drops */
+  changed_away?: number[];
   /** the alarm engine ticks; false: core answers but evaluates no alarm, and the face rings by itself */
   engine_alive: boolean;
 }

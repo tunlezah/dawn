@@ -19,8 +19,10 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import logging
 import secrets
 import time
+from pathlib import Path
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
@@ -29,6 +31,8 @@ from starlette.requests import HTTPConnection
 from ..config import DawnConfig
 from ..context import DawnContext
 from .guard import LOOPBACK, LoginLimiter, _addr, arrived_on, from_hotspot
+
+log = logging.getLogger("dawn.auth")
 
 COOKIE = "dawn_session"
 EXEMPT_PREFIXES = ("/api/auth/", "/api/health", "/assets", "/face", "/static", "/manifest.webmanifest", "/sw.js")
@@ -89,15 +93,31 @@ def check_token(ctx: DawnContext, token: str | None) -> bool:
     return hmac.compare_digest(_sign(ctx, exp_s).encode(), sig.encode())
 
 
+def _renew_mark(ctx: DawnContext) -> Path:
+    """Left beside config.yaml when the PIN changes while Dawn's database cannot be written (its data disk away, say):
+    the database's own secret, which signed the sessions made before, is renewed the next time it is in use, so that
+    those sessions do not come back with it (security review, round S: a PIN changed, and changed back, while the
+    disk was away, brought them back with the disk). Beside config.yaml, which the PIN is in: it lasts a reboot."""
+    return ctx.cfg_mgr.path.with_name("auth-renew")
+
+
 def install_auth(app: FastAPI, ctx: DawnContext) -> None:
     def new_pin_new_secret(old: DawnConfig, new: DawnConfig) -> None:
         if old.web.auth.pin != new.web.auth.pin:
             if ctx.db.mode != "rw":
                 ctx.auth_secret = secrets.token_hex(32)
+                try:
+                    _renew_mark(ctx).touch()
+                except OSError as e:
+                    log.error("the sessions made before this PIN could come back with Dawn's database: %s cannot be written (%s)", _renew_mark(ctx), e)
             else:
                 ctx.db.set("auth.secret", secrets.token_hex(32))
 
     ctx.cfg_mgr.on_change(new_pin_new_secret)
+    if ctx.db.mode == "rw" and _renew_mark(ctx).exists():
+        if ctx.db.try_set("auth.secret", secrets.token_hex(32)):
+            _renew_mark(ctx).unlink(missing_ok=True)
+            log.warning("the PIN was changed while Dawn's database could not be written: sessions made before then have ended")
 
     @app.middleware("http")
     async def auth_mw(request: Request, call_next):

@@ -32,6 +32,22 @@ def _events(ctx, kind):
     return [e for e in ctx.db.recent_events(200) if e["kind"] == kind]
 
 
+async def test_the_ring_says_which_occurrence_rings_and_whether_it_is_a_test(svc) -> None:
+    """The face drops its own ring of the very occurrence core rings, and of no other: a test of the alarm is said to
+    be one, and an alarm's ring says its occurrence (security review, round S: a test, or another alarm with that id
+    within the hour, silenced the face's ring of the alarm for good)."""
+    a, ctx = svc
+    row = a.create(AlarmIn(label="T", time="06:30", repeat="daily", source="chime:birds", ramp_seconds=0), now=BEFORE)
+    await a.test_ring(row)
+    r = ctx.store.state.alarms.ringing
+    assert r.kind == "alarm" and r.test is True and r.alarm_id == row.id and r.occurrence is None
+    await a.stop_ringing()
+    await a.tick(now=datetime(2026, 10, 2, 6, 30, 3, tzinfo=SYD))
+    r = ctx.store.state.alarms.ringing
+    assert r.test is False and r.alarm_id == row.id and datetime.fromisoformat(r.occurrence) == datetime(2026, 10, 2, 6, 30, tzinfo=SYD)
+    await a.stop_ringing()
+
+
 async def test_fires_once_within_grace(svc) -> None:
     a, ctx = svc
     row = a.create(AlarmIn(label="T", time="06:30", repeat="daily", source="chime:birds", ramp_seconds=0), now=BEFORE)

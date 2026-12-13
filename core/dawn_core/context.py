@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 import os
+import shutil
 import tempfile
 import time
 from pathlib import Path
@@ -40,6 +41,8 @@ class DawnContext:
         self.data_away = data_away(self.data_dir)
         self.runtime_dir = self._runtime_dir()
         self.db = Database(self.data_dir / "dawn.db", away=self.data_away, work_dir=self._away_dir() if self.data_away else None)
+        if self.db.mode == "rw":
+            self._drop_away_copy()
         self.registry = ServiceRegistry()
         self.liveness = Liveness()  # the loops inside dawn-core (liveness.py); checked on every heartbeat
         self.last_activity = time.monotonic()  # someone used the clock (controls, a write to the API): cool mode waits
@@ -100,6 +103,19 @@ class DawnContext:
             log.error("the copy of Dawn's data is worked on in %s (the runtime directory is in the data directory)", d)
             return d
         return rt / "away"
+
+    def _drop_away_copy(self) -> None:
+        """Dawn's database in use again: the copy worked on while its disk was away goes, and what was changed on it
+        with it, as every text says (the sceptic, round S: it was worked on again, the next time the disk was away in
+        that boot, and a change made the first time was back)."""
+        rt = self.runtime_dir.resolve()
+        data = self.data_dir.resolve()
+        if rt == data or data in rt.parents:
+            return  # (the copy was never made here: _away_dir)
+        away = rt / "away"
+        if away.is_dir() and not away.is_symlink():
+            shutil.rmtree(away, ignore_errors=True)
+            log.info("the copy worked on while Dawn's data disk was away (%s) is gone: Dawn's database is in use again", away)
 
     def note_activity(self) -> None:
         """A touch, the controls, a change from the web: cool mode (power/) ends at once and waits idle_after_s."""

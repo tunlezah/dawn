@@ -28,6 +28,8 @@ def test_a_database_that_cannot_be_written_is_opened_read_only(tmp_path: Path, m
     db = Database(p)
     assert db.mode == "ro" and not db.degraded and "unable to open" in (db.open_error or "")
     assert db.get("audio.volume") == 42  # read from the file
+    # nothing changed is kept, and nothing says otherwise (the sceptic, round S: "until Dawn restarts" passed every test)
+    assert db.keeps is None
     assert db.try_set("audio.volume", 50) is False and db.write_errors == 1  # nothing can be saved
     db.log_event("y")  # never raises
     assert db.write_errors == 2

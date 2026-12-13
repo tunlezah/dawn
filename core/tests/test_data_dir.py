@@ -14,6 +14,7 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 from sqlmodel import select
 
+import dawn_core.db.engine as engine
 from dawn_core.app import create_app
 from dawn_core.config import ConfigManager
 from dawn_core.dab.logos import LogoCache
@@ -340,13 +341,24 @@ async def test_dawn_core_rings_the_old_copy_and_takes_changes_while_its_disk_is_
             assert r.status_code == 200 and r.json()["enabled"] is False, r.text
             assert (await c.post("/api/alarms", json={"label": "set while away", "time": "07:15"})).status_code == 201
             assert sorted(a["label"] for a in (await c.get("/api/alarms")).json()) == ["old copy 1", "set while away"]
+            # the face drops its own ring of an alarm the person changed (the sceptic, round S: it rang the one switched
+            # off); not of one set since, whose id may be another alarm's on the disk, which the face remembers
+            new = next(a for a in (await c.get("/api/alarms")).json() if a["label"] == "set while away")
+            assert (await c.post(f"/api/alarms/{new['id']}/skip-next", json={"skip": True})).status_code == 200
+            assert (await c.get("/api/state")).json()["alarms"]["changed_away"] == [old["id"]]
+            assert ctx.db.get("away.base_alarms") == [old["id"]] and ctx.db.get("away.changed_alarms") == [old["id"]]
+            # the copy, in memory, is bounded (security review, round S: changes from the LAN filled /run)
+            with ctx.db.engine.connect() as conn:
+                pages = conn.exec_driver_sql("PRAGMA max_page_count").fetchone()[0]
+                page = conn.exec_driver_sql("PRAGMA page_size").fetchone()[0]
+            assert 0 < pages * page <= max(ctx.db.work_path.stat().st_size + engine.AWAY_SLACK, engine.AWAY_MAX), pages
             diag = await c.post("/api/diag/run")
             assert diag.status_code == 200, diag.text
             checks = {x["id"]: x for x in diag.json()["checks"]}
             away = checks["system.database"]
             assert away["status"] == "fail" and "it was not mounted when dawn-core started. Until dawn-core starts with it mounted, it runs on a copy of the copy of its database" in away["detail"]
             assert "its alarms ring as they were that day (one deleted since can ring: switch it off, skip it or delete it, here or on the face" in away["detail"]
-            assert "what is changed now lasts until the disk is back or the Pi restarts (neither the SD card nor the disk is written)" in away["detail"]
+            assert "alarms, presets and stations changed now last until the disk is back or the Pi restarts (its database on the SD card is not written; settings are saved as ever, in /etc/dawn)" in away["detail"]
             assert away["hint"].startswith("The face also rings the next alarm it remembers, where there is a panel. Connect the disk and reboot")
             assert "system.db_writes" not in checks and not any("Could not run" in x.get("detail", "") for x in checks.values())  # it all runs
             disk_comes()
@@ -440,6 +452,7 @@ async def test_sessions_while_the_disk_is_away_are_signed_with_a_secret_of_this_
             before = ctx.auth_secret
             await ctx.cfg_mgr.update({"web": {"auth": {"pin": "4321"}}})
             assert ctx.auth_secret != before and (await c.get("/api/state")).status_code == 401
+            assert tmp_config.with_name("auth-renew").exists()  # (security review, round S: see the next test)
     # a copy with no secret in it: the login works all the same (it was 500)
     (data / "dawn.db").unlink()
     away_setup(tmp_path, monkeypatch)
@@ -470,7 +483,9 @@ async def test_a_backup_is_not_restored_while_dawn_cannot_save_it(tmp_config: Pa
             r = await c.post("/api/system/restore", json=backup)
             assert r.status_code == 409, r.text
             detail = r.json()["detail"]
-            assert detail.startswith(f"Dawn cannot save its alarms, presets and stations right now (its data disk, UUID=feed-0001, was not mounted at {data}")
+            assert detail.startswith(f"Dawn cannot save its alarms, presets and stations for good right now (its data disk, UUID=feed-0001, was not mounted at {data}")
+            # (what it would last, as every page says: the sceptic, round S, found "gone when Dawn starts again")
+            assert "restored now, they would last only until Dawn's data disk is back, or the Pi restarts, and the backup's settings would stay for good" in detail
             assert "Settings → Diagnostics → System → Database says how), then restore" in detail
             assert tmp_config.read_bytes() == before
 
@@ -489,3 +504,92 @@ async def test_an_unreadable_database_is_not_said_to_be_away(tmp_config: Path, t
     assert health["ok"] and state["alarms"]["degraded"] and ctx.data_away is None and ctx.db.mode == "memory"
     assert "not a database" in state["alarms"]["degraded_reason"]
     assert db["status"] == "fail" and "could not be opened or read at start" in db["detail"] and "fstab" not in db["detail"] + db["hint"]
+
+
+async def test_a_pin_changed_while_the_disk_was_away_ends_the_sessions_made_before_once_it_is_back(tmp_config: Path, tmp_path: Path) -> None:
+    """Security review, round S: a PIN changed while Dawn's database could not be written (the disk away), and changed
+    back, brought the sessions made before (signed with the database's secret and that PIN) back with the disk. The
+    mark it leaves beside config.yaml renews the database's secret at the next start on it, and goes."""
+    data = tmp_path / "data"
+    data.mkdir(exist_ok=True)
+    db = Database(data / "dawn.db")
+    db.set("auth.secret", "s1-before")
+    db.engine.dispose()
+    tmp_config.with_name("auth-renew").write_text("")
+    health, _, ctx, _ = await started(tmp_config)
+    assert health["ok"] and ctx.db.mode == "rw" and ctx.db.get("auth.secret") not in (None, "s1-before")
+    assert not tmp_config.with_name("auth-renew").exists()
+    # and with no mark, the secret is kept (sessions made since last)
+    kept = ctx.db.get("auth.secret")
+    _, _, ctx2, _ = await started(tmp_config)
+    assert ctx2.db.get("auth.secret") == kept
+
+
+async def test_the_away_copy_goes_once_dawns_database_is_in_use_again(tmp_config: Path, tmp_path: Path, monkeypatch) -> None:
+    """The sceptic, round S: a change made while the disk was away came back the next time it was away in that boot:
+    the copy in /run was worked on again, from the same files on the card. Once dawn-core runs on its database again,
+    the copy goes, and what was changed on it with it, as every text says."""
+    data, fstab, mi, _ = away_setup(tmp_path, monkeypatch)
+    health, _, ctx, _ = await started(tmp_config)
+    assert ctx.db.mode == "away" and (tmp_path / "run" / "away" / "dawn.db").is_file()
+    # the disk back: dawn-core starts on it (its database rw), and the copy goes
+    mi.write_text(MOUNTINFO + f"70 22 8:1 / {data} rw,nosuid,nodev shared:40 - ext4 /dev/sda1 rw\n")
+    health, _, ctx, _ = await started(tmp_config)
+    assert ctx.db.mode == "rw" and not (tmp_path / "run" / "away").exists()
+    # away again: a copy made afresh, with nothing of the first time in it
+    mi.write_text(MOUNTINFO)
+    _, state, ctx, _ = await started(tmp_config)
+    assert ctx.db.mode == "away" and state["alarms"]["changed_away"] == [] and ctx.db.get("away.changed_alarms") is None
+
+
+def test_the_away_copy_is_bounded(tmp_path: Path, monkeypatch) -> None:
+    """Security review, round S: with no PIN set, a client on the LAN filled /run, where the copy is, through the
+    API: sudo, logind and the installer failed with it. The copy may grow by a quarter of what is free there at most
+    (here 256 KiB at most), and a write past that fails, as "database or disk is full", which Diagnostics shows."""
+    monkeypatch.setattr(engine, "AWAY_SLACK", 64 * 1024)
+    monkeypatch.setattr(engine, "AWAY_MAX", 256 * 1024)
+    sd = tmp_path / "sd"
+    sd.mkdir()
+    seed_sd_copy(sd / "dawn.db")
+    db = Database(sd / "dawn.db", away="away for the test", work_dir=tmp_path / "work")
+    assert db.mode == "away"
+    with pytest.raises(Exception, match="full"):
+        db.set("filler", "x" * (2 * 1024 * 1024))
+    assert db.get("audio.volume") == 77  # what was there is read as ever
+    db.set("audio.volume", 50)  # and a small change still made
+    assert (tmp_path / "work" / "dawn.db").stat().st_size <= 256 * 1024 + 64 * 1024
+
+
+async def test_history_and_events_are_pruned_while_away(tmp_config: Path, tmp_path: Path, monkeypatch) -> None:
+    """The sceptic, round S: away, nothing was pruned (only rw was): a row of history a minute, and the events, grew
+    the copy in /run until a reboot."""
+    from dawn_core.diagnostics.service import DiagnosticsService
+    away_setup(tmp_path, monkeypatch)
+    app = create_app(ConfigManager(tmp_config, poll_s=10))
+    async with app.router.lifespan_context(app):
+        ctx = app.state.ctx
+        assert ctx.db.mode == "away"
+        pruned: list[str] = []
+        diag = ctx.svc(DiagnosticsService)
+        monkeypatch.setattr(diag.history, "prune", lambda days: pruned.append("history") or 0)
+        monkeypatch.setattr(ctx.db, "prune_events", lambda days: pruned.append("events") or 0)
+        await diag._prune()
+        assert pruned == ["history", "events"]
+        monkeypatch.setattr(ctx.db, "mode", "ro")
+        await diag._prune()
+        assert pruned == ["history", "events"]  # read-only: nothing can be deleted
+
+
+def test_the_away_copy_is_never_made_in_the_data_directory(tmp_path: Path, monkeypatch) -> None:
+    """The sceptic, round S: with the runtime directory inside the data directory (a fallback; not on a Pi), a copy
+    made there was never noticed by a test: that directory is the SD card's while the disk is away."""
+    from dawn_core.context import DawnContext
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path / "tmp"))
+    (tmp_path / "tmp").mkdir()
+    ctx = DawnContext.__new__(DawnContext)
+    ctx.data_dir = tmp_path / "data"
+    ctx.runtime_dir = tmp_path / "data" / "run"
+    d = ctx._away_dir()
+    assert tmp_path / "data" not in d.parents and d.parent == tmp_path / "tmp" and d.name.startswith("dawn-core-away-")
+    ctx.runtime_dir = tmp_path / "run"
+    assert ctx._away_dir() == tmp_path / "run" / "away"

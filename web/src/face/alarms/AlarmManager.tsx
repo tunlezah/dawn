@@ -13,6 +13,7 @@ import { store, useDawn } from '../../shared/store';
 import { api } from '../../shared/api';
 import { fmtDayTime, fmtIn } from '../../shared/time';
 import { STATES } from '../../shared/alarms';
+import { alarmsBanner, savedToast } from '../../shared/storage';
 import type { AlarmSummary, UIState } from '../../shared/types';
 import { IconAlarm, IconBack, IconBell, IconCheck, IconChevronRight, IconClose, IconPlay, IconPlus, IconRadio, IconSliders, IconTag, IconTrash } from '../components/icons';
 import { Bar, Cycle, DayPicker, Dialog, Keyboard, LABEL_IDEAS, SettingRow, Shortcuts, Stepper, TimePicker, Toggle } from './controls';
@@ -108,9 +109,7 @@ function Banners({ s, connected }: { s: UIState; connected: boolean }) {
       <div className="am-banner warn" role="alert">
         {/* the storage itself (its database unreadable, or Dawn's data disk away and the SD card's old copy read): nothing changed is
             kept; or only the alarm rows cannot be read */}
-        <span>{s.system.storage_error
-          ? `Changes are not saved for good right now (${s.system.storage_error}): ${s.system.storage_lasts ? `what is changed here lasts ${s.system.storage_lasts}` : 'nothing changed here is kept'}`
-          : `Dawn cannot read its alarms right now${s.alarms.degraded_reason ? ` (${s.alarms.degraded_reason})` : ''}`}. This list may be out of date; the face also rings what it last knew.</span>
+        <span>{alarmsBanner(s)}</span>
       </div>
     );
   }
@@ -304,7 +303,8 @@ function Editor({ id, s, connected, nav, back, toast, done }: ScreenProps & { id
       const a = r.alarm;
       const when = a && a.enabled && a.next_at ? ` · rings ${fmtDayTime(a.next_at, s.tz, h24)}` : a && !a.enabled ? ' · it is off' : '';
       // (only when the storage is the cause: alarm rows that cannot be read leave what is saved saved)
-      if (s.system.storage_error) toast(s.system.storage_lasts ? `Kept ${s.system.storage_lasts}${when}` : `Not kept: Dawn cannot save it${when}`, 'warn');
+      const kept = savedToast(s, when);
+      if (kept) toast(kept, 'warn');
       else toast(`Alarm saved${when}`);
       done();
       return;

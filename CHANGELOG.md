@@ -49,9 +49,12 @@ end it still restarts Dawn's services and the ones around them, as every run did
   Dawn starts (dawn-core and the DAB decoder wait for the partition at boot, up to 30 s, but do not need it) on a
   copy of the old copy on the SD card under the mount point, made in memory, while `/etc/fstab` names a partition
   there: its alarms ring as they were the day the data moved off the card (one deleted since can ring, and can be
-  switched off; one added since does not), what is changed lasts until the partition is back or the Pi restarts, and
-  nothing on the SD card is changed, which would be hidden once the partition is back; the face also rings the next
-  alarm it remembers, and the face, the web app and *Diagnostics → System → Database* say why and what to do. With no
+  switched off; one added since does not), alarms, presets and stations changed meanwhile last until the partition is
+  back or the Pi restarts (the copy is bounded, and goes once Dawn runs on the partition again), and Dawn's database on
+  the SD card is not changed, which would be hidden once the partition is back (settings are saved as ever, in
+  `/etc/dawn`); the face also rings the next alarm it remembers, but not one switched off, skipped, moved or deleted
+  meanwhile, nor on a day put on leave, and the face, the web app and *Diagnostics → System → Database* say why and
+  what to do. A PIN changed meanwhile ends the sessions made before, once the partition is back too. With no
   copy there (a first install straight onto the partition), nothing is known, only the face rings its one remembered
   alarm, and a clock without a panel rings nothing: said so too. Taking the line out of `/etc/fstab` puts Dawn on the
   SD card's copy, written. A second line for `/var/lib/dawn` is never added: one written by hand as `/var/lib/dawn/`
@@ -63,13 +66,19 @@ end it still restarts Dawn's services and the ones around them, as every run did
   id, which a new UUID does not change, it is to name the disk by its UUID as well (followed for a `LABEL=` line, the
   old advice left both disks with the label, and the next run mounted neither). A UUID or a label is looked for among
   block devices only, as boot does, never in blkid's cache, which can name an image file (a backup of the disk) that
-  root once looked at, nor on an image attached with `losetup`, which is named instead: a run mounted such a backup
-  as Dawn's data; nor is one attached beside the disk taken for a second disk (a run refused the disk so, and
-  advised it a new UUID). A disk mounted somewhere else is said to be so, with the `umount` that lets the run go
-  on (e2fsck stopped at it, and the run said boot would not mount it). When a run copies the SD card's copy onto a
-  disk after the data had moved off the card (a line names a disk for it, or did, or the note the first move leaves
-  on the card says so), it says that copy is as old as that day, and that a backup saved since is the newer data. The
-  directory on the SD card is the `dawn` user's before the partition is mounted over it.
+  root once looked at, nor on an image attached with `losetup`, or on what is built on one (a partition of a
+  whole-disk backup attached with `losetup -P` or `udisksctl loop-setup`, a device-mapper device), known by what the
+  kernel says the device is built on, which is named instead: a run mounted such a backup as Dawn's data; nor is one
+  attached beside the disk taken for a second disk (a run refused the disk so, and advised it a new UUID).
+  `--data-device` refuses a device on an image, and one whose UUID an image attached carries too; what a first mount
+  or a move mounts by the line in `/etc/fstab` is checked to be what was copied onto, and taken off again if it is
+  not. A disk mounted somewhere else (the very device, not a FUSE mount that names it) is said to be so, with the
+  `umount --all-targets` of the device that lets the run go on (e2fsck stopped at it, and the run said boot would not
+  mount it). When a run copies the SD card's copy onto a disk after the data had moved off the card (a line names a
+  disk for it, or did, or the note the first move leaves on the card says so), it says that copy is as old as that
+  day, and that a backup saved since is the newer data; or, when Dawn has run on that copy since (its line taken
+  out), what is in it and what is not. The directory on the SD card is the `dawn` user's before the partition is
+  mounted over it.
 - **Dawn's data comes along onto a partition or an image of its own**: what is in `/var/lib/dawn` (alarms, settings,
   stations) is copied onto it before `/var/lib/dawn` is mounted from it, with Dawn's services stopped meanwhile and
   started again as soon as the data is in place, however the run ends (unless it is killed outright). Should what

@@ -210,17 +210,42 @@ data_kind() { if [ -b "$1" ]; then echo disk; elif [ -f "$1" ]; then echo image;
 new_uuid_cmd() {
   echo "sudo e2fsck -f -p $1; [ \$? -lt 4 ] && sudo tune2fs -U random $1 (should e2fsck say RUN fsck MANUALLY, sudo e2fsck -f $1 asks what to mend; then the same again)"
 }
+src_name() {  # src_name <what findmnt names>: a loop device by the image behind it
+  case "$1" in /dev/loop*) losetup -n -O BACK-FILE "$1" 2>/dev/null | head -n 1 | grep . || echo "$1";; *) echo "$1";; esac
+}
+# mounted_from <device or image>: status 0 when what is mounted at $DATA_MP is <device> itself (links resolved), or a
+# loop device with <image> behind it (as bring_up_fstab_data compares)
+mounted_from() {
+  local src
+  src="$(findmnt -n -o SOURCE --mountpoint "$DATA_MP" 2>/dev/null)" && [ -n "$src" ] || return 1
+  [ "$(readlink -f -- "$src")" = "$(readlink -f -- "$1")" ] || [ "$(readlink -f -- "$(src_name "$src")")" = "$(readlink -f -- "$1")" ]
+}
+# held_mounted_from <device or image>: mounted_from, for a step that no Ctrl-C may cut off (hold_signals in install.sh):
+# all of it in a shell of its own with SIGINT and SIGTERM ignored, and none of it in a command substitution of the
+# caller's, which a Ctrl-C would end, making the mount look wrong, to be taken off again. Not so: status 1.
+held_mounted_from() {
+  env --ignore-signal=INT,TERM DATA_MP="$DATA_MP" bash -c "$MOUNTED_FROM_SH"$'\n''mounted_from "$1"' held_mounted_from "$1"
+}
+MOUNTED_FROM_SH="$(declare -f src_name mounted_from)"
+# moved_off_note: the note the first move of Dawn's data off the SD card leaves in $DATA_MP there ($MOVED_OFF): a plain
+# file of the dawn user's, not a link
+moved_off_note() { [ -f "$DATA_MP/$MOVED_OFF" ] && [ ! -L "$DATA_MP/$MOVED_OFF" ]; }
+# card_ran_since_move: Dawn's database on the SD card was written after that note: Dawn has run on the card since the
+# data moved off it (with the line for $DATA_MP taken out, as the texts say for a lost disk), so the copy there holds
+# what was changed on the card since, and is not as old as the move (the sceptic, round S)
+card_ran_since_move() {
+  moved_off_note && { [ "$DATA_MP/dawn.db" -nt "$DATA_MP/$MOVED_OFF" ] || [ "$DATA_MP/dawn.db-wal" -nt "$DATA_MP/$MOVED_OFF" ]; }
+}
 # spec_disks <UUID=, LABEL=, PARTUUID= or PARTLABEL=...>: the disks that carry it, as boot finds them: probed afresh
 # (blkid -c /dev/null), never from blkid's cache, which names any file that root once looked at with blkid (an image
 # of the disk kept as a backup, say: the sceptic, round O, had a run mount such a backup as Dawn's data, where findfs
-# had answered from that cache; boot mounts /dev/disk/by-*, which udev makes for block devices alone); and no image
-# attached with losetup (a loop device with a file behind it), which boot does not attach, so mounts for no such line
-# (the sceptic, round Q: a run mounted a backup of the disk so, as Dawn's data; and one attached beside the disk was
-# taken for a second disk, which made a run refuse the disk with words that were not so: spec_images names them)
+# had answered from that cache; boot mounts /dev/disk/by-*, which udev makes for block devices alone); and nothing on
+# an image attached with losetup (on_image), which boot does not attach, so mounts for no such line (the sceptic,
+# round Q: a run mounted a backup of the disk so, as Dawn's data; spec_images names them)
 spec_disks() {
   local d
   blkid -c /dev/null -o device -t "$1" 2>/dev/null | while read -r d; do
-    if [ -n "$d" ] && [ -z "$(loop_image "$d")" ]; then echo "$d"; fi
+    if [ -n "$d" ] && ! on_image "$d"; then echo "$d"; fi
   done || true
 }
 # spec_others <UUID=... or LABEL=...> <device>: the disks other than <device> that carry the same UUID or label (a
@@ -239,15 +264,36 @@ spec_device() {
     if [ -b "$d" ]; then echo "$d"; break; fi
   done || true
 }
-# loop_image <device>: the image file behind a loop device (one that losetup attached), or nothing
+# loop_image <loop device>: the image file behind a loop device that losetup attached, or nothing (the kernel keeps it
+# for the whole loop device alone)
 loop_image() { head -n 1 "/sys/class/block/${1##*/}/loop/backing_file" 2>/dev/null || true; }
-# spec_images <UUID=...|LABEL=...|...>: the images attached with losetup that carry it, as "<loop device> (<image>)"
+# loop_under <device>: the loop device that <device> is, or is built on, as /dev/loopN: a partition of an image attached
+# with losetup -P or udisksctl loop-setup (a whole-disk backup made with dd, say), a device-mapper device over one (an
+# image unlocked, kpartx); or nothing. Known by what the kernel says the device is (the loop directory only a loop
+# device has in sysfs; lsblk's TYPE for what it is built on), never by an image's name, which a partition does not
+# have and a long one cannot be read (the security review and the sceptic, round S: a partition of a backup was
+# mounted as Dawn's data)
+loop_under() {
+  local n
+  n="$(readlink -f -- "$1")"; n="${n##*/}"
+  if [ -n "$n" ] && [ -d "/sys/class/block/$n/loop" ]; then echo "/dev/$n"; return 0; fi
+  n="$(lsblk -nrso NAME,TYPE -- "$1" 2>/dev/null | awk '$2 == "loop" { print $1; exit }' || true)"
+  if [ -n "$n" ]; then echo "/dev/$n"; fi
+}
+# on_image <device>: status 0 when <device> is on an image attached with losetup (loop_under)
+on_image() { [ -n "$(loop_under "$1")" ]; }
+# spec_images <UUID=...|LABEL=...|...>: what carries it on an image attached with losetup, as "<device> (<image>)"
 spec_images() {
-  local d f
+  local d l f
   blkid -c /dev/null -o device -t "$1" 2>/dev/null | while read -r d; do
-    f="$(loop_image "$d")"
-    if [ -n "$f" ]; then echo "$d ($f)"; fi
-  done
+    l="$(loop_under "$d")"
+    if [ -n "$l" ]; then f="$(loop_image "$l")"; echo "$d (${f:-on $l})"; fi
+  done || true
+}
+# spec_loops <UUID=...|LABEL=...|...>: the loop devices under what spec_images names (what sudo losetup -d detaches)
+spec_loops() {
+  local d
+  blkid -c /dev/null -o device -t "$1" 2>/dev/null | while read -r d; do loop_under "$d"; done | sort -u || true
 }
 # root_only_path <file>: status 0 when only root can change <file> (links resolved), or put another in its place: it
 # and every directory above it are root's, and no group or other user can write to them (but for a directory with

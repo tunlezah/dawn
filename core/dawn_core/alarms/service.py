@@ -128,6 +128,8 @@ class AlarmService(Service):
         self._last_summary: Any = None
         # what the engine changed but the database may not have taken (see the module docstring)
         self._handled: dict[int, str] = {}  # alarm id -> latest occurrence handled
+        self._away_ids: set[int] | None = None  # Dawn's data disk away: the alarms the copy had (_away_base)
+        self._away_changed: set[int] = set()  # ... and those of them the person has changed since
         self._pulled: dict[int, str] = {}  # alarm id -> a stored stamp from a fast clock, to be ignored
         self._disabled: set[int] = set()  # once-alarms that switched themselves off
         self._skip_spent: set[int] = set()  # alarms whose skip-next has been used
@@ -175,6 +177,7 @@ class AlarmService(Service):
             self.ctx.store.state.alarms.on_leave_until = self.ctx.db.get("alarms.leave_until")
         except Exception:  # noqa: BLE001
             log.exception("cannot read the leave setting")
+        self._away_base()  # (before any change: the alarms the copy had)
         self.publish_safe(force=True)
         self._migrate_max_ring()
         if self.buzzer.piezo_pin() is not None:
@@ -365,6 +368,7 @@ class AlarmService(Service):
             s.commit()
             s.refresh(row)
         self._forget(alarm_id)
+        self._changed_by_person(alarm_id)  # (once the change is made: a write of its own, never inside that session)
         self.publish_safe(force=True)
         return row
 
@@ -372,6 +376,7 @@ class AlarmService(Service):
         row = self.get(alarm_id)
         if row is None:
             return None
+        self._changed_by_person(alarm_id)
         if enabled and (not row.enabled or alarm_id in self._disabled):
             out = self.patch(alarm_id, enabled=True, last_fired_occurrence=self._armed(now))
             self._forget(alarm_id)  # armed from now: what the engine remembered no longer applies
@@ -380,9 +385,44 @@ class AlarmService(Service):
         return self.patch(alarm_id, enabled=enabled)
 
     def set_skip_next(self, alarm_id: int, skip: bool) -> AlarmRow | None:
+        if self.get(alarm_id) is not None:
+            self._changed_by_person(alarm_id)
         out = self.patch(alarm_id, skip_next=skip)
         self._skip_spent.discard(alarm_id)
         return out
+
+    # ---- Dawn's data disk away -------------------------------------------------
+    def _away_base(self) -> set[int] | None:
+        """The alarms the SD card's copy had when it was copied (Dawn's data disk away; kept in the copy, so a restart
+        of dawn-core in that boot reads them again), or None when not away. A change the person makes to one of them is
+        told to the face (changed_away), which keeps its own memory of the next alarm while away, and drops its ring of
+        it. One made since is not: its id may be another alarm's on the disk, which the face remembers."""
+        if getattr(self.ctx.db, "away", None) is None or self.ctx.db.mode != "away":
+            return None
+        if self._away_ids is None:
+            try:
+                base = self.ctx.db.get("away.base_alarms")
+                if not isinstance(base, list):
+                    base = [row.id for row in self.rows_safe() if row.id is not None]
+                    self.ctx.db.try_set("away.base_alarms", base)
+                self._away_ids = {int(i) for i in base}
+                self._away_changed = {int(i) for i in self.ctx.db.get("away.changed_alarms") or []}
+            except Exception:  # noqa: BLE001
+                log.exception("cannot read which alarms the SD card's copy had")
+                return None
+        return self._away_ids
+
+    def _changed_by_person(self, alarm_id: int) -> None:
+        """The person changed this alarm (switched it off or on, skipped it, edited, deleted it): while away, the face
+        drops its own ring of it (changed_away)."""
+        base = self._away_base()
+        if base is None or alarm_id not in base or alarm_id in self._away_changed:
+            return
+        self._away_changed.add(alarm_id)
+        self.ctx.db.try_set("away.changed_alarms", sorted(self._away_changed))  # (kept across a restart of dawn-core)
+
+    def _changed_away(self) -> list[int]:
+        return sorted(self._away_changed) if self._away_base() is not None else []
 
     def patch(self, alarm_id: int, **fields: Any) -> AlarmRow | None:
         self._invalidate()
@@ -408,6 +448,7 @@ class AlarmService(Service):
             s.delete(row)
             s.commit()
         self._forget(alarm_id)
+        self._changed_by_person(alarm_id)
         self.publish_safe(force=True)
         return True
 
@@ -991,6 +1032,7 @@ class AlarmService(Service):
             light_wake_at=(nxt[0] - timedelta(minutes=nxt[1].light_wake_minutes)).isoformat(timespec="seconds") if nxt[1].light_wake else None,
         ) if nxt else None
         st.on_leave_until = self._leave.isoformat() if self._leave else None
+        st.changed_away = self._changed_away()
         # nothing could be read from the database, or what was read may miss recent changes (a read-only open that
         # cannot see the write-ahead log): the alarms are not to be trusted here, and the face rings from what it last
         # heard (alarms/degraded on the face)

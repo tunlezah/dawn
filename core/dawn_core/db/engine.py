@@ -54,6 +54,11 @@ def _why(e: BaseException) -> str:
     return f"{type(inner).__name__}: {inner}"
 
 
+# the copy worked on while Dawn's data disk is away, in memory (Database._away_bound)
+AWAY_SLACK = 4 * 1024 * 1024
+AWAY_MAX = 64 * 1024 * 1024
+
+
 class Database:
     def __init__(self, path: str | Path, away: str | None = None, work_dir: Path | None = None):
         """`away`: why the file is not Dawn's database as it is now (Dawn's data is on a disk that is not mounted, and
@@ -136,7 +141,7 @@ class Database:
                 work = self._working_copy(work_dir)
                 with sqlite3.connect(work) as c:  # its -wal read in; a copy that opens and is not Dawn's is not taken
                     c.execute("SELECT 1 FROM kv, alarm, preset LIMIT 0").fetchall()
-                self.engine = self._open(f"sqlite:///{work}", create=True)
+                self.engine = self._open(f"sqlite:///{work}", create=True, max_bytes=self._away_bound(work))
                 self.mode, self.work_path = "away", work
                 self.keeps = "until Dawn's data disk is back, or the Pi restarts"
                 self.open_error = f"{away}: Dawn runs on a copy of the copy on the SD card under it, as old as the day the data moved off the card"
@@ -152,6 +157,19 @@ class Database:
         log.critical("%s not used: %s; running with an empty in-memory database: no alarms are known", self.path, self.open_error)
         self.engine = self._open("sqlite://", create=True)
         self.mode = "memory"
+
+    @staticmethod
+    def _away_bound(work: Path) -> int:
+        """How large the copy may grow: it is in memory (/run), which the rest of the system needs too (sudo, logind,
+        the installer). A quarter of what is free there as it is opened, but never less than the copy and 4 MiB more,
+        nor more than 64 MiB (security review, round S: changes from the LAN, with no PIN set, filled /run)."""
+        size = sum(f.stat().st_size for f in (work, work.with_name(work.name + "-wal")) if f.exists())
+        try:
+            st = os.statvfs(work.parent)
+            free = st.f_bavail * st.f_frsize
+        except OSError:
+            free = 0
+        return max(size + AWAY_SLACK, min(AWAY_MAX, free // 4))
 
     def _working_copy(self, work_dir: Path) -> Path:
         """dawn.db and its -wal, copied into `work_dir` (made the first time in this boot, or when the SD card's files
@@ -217,7 +235,7 @@ class Database:
             return "not_writable", f"the data directory {d} is {owner}'s, and dawn-core cannot write in it"
         return None
 
-    def _open(self, url: str, *, create: bool) -> Engine:
+    def _open(self, url: str, *, create: bool, max_bytes: int | None = None) -> Engine:
         # In memory, one connection for every thread: SQLAlchemy's default there is one per thread, and so, in every
         # thread but this one, another database, empty and without tables
         pool = {"poolclass": StaticPool} if url == "sqlite://" else {}
@@ -226,7 +244,13 @@ class Database:
         @event.listens_for(engine, "connect")
         def _pragmas(dbapi_conn, _record):  # type: ignore[no-untyped-def]
             cur = dbapi_conn.cursor()
-            for pragma in ("PRAGMA journal_mode=WAL", "PRAGMA synchronous=NORMAL", "PRAGMA foreign_keys=ON"):
+            pragmas = ["PRAGMA journal_mode=WAL", "PRAGMA synchronous=NORMAL", "PRAGMA foreign_keys=ON"]
+            if max_bytes is not None:
+                # (a bound on the file, set on every connection: SQLite keeps it per connection; a write past it fails
+                # as "database or disk is full", which Diagnostics shows; the log is cut back after each checkpoint)
+                page = cur.execute("PRAGMA page_size").fetchone()[0] or 4096
+                pragmas += [f"PRAGMA max_page_count={max(1, max_bytes // page)}", f"PRAGMA journal_size_limit={AWAY_SLACK}"]
+            for pragma in pragmas:
                 try:
                     cur.execute(pragma)
                 except Exception as e:  # noqa: BLE001  (a read-only file cannot switch journal modes)

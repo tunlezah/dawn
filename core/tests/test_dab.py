@@ -190,3 +190,36 @@ def test_channel_table_matches_etsi() -> None:
     for block in range(5, 13):
         a, b, c, d = (CHANNEL_MHZ[f"{block}{x}"] for x in "ABCD")
         assert round(b - a, 3) == round(c - b, 3) == round(d - c, 3) == 1.712
+
+
+async def test_a_slide_larger_than_any_dab_slideshow_is_not_read_whole_nor_fetched_again(tmp_path) -> None:
+    """Security review, round S: a slide of more than 512 KiB from a transmitter in range was read whole, refused,
+    and fetched again at every poll (each second while a station plays), with a warning each time into the journal.
+    It is read to the bound only, and marked seen: not fetched again until it changes."""
+    import httpx
+
+    from dawn_core.dab.logos import MAX_SLIDE_BYTES
+    from dawn_core.dab.service import DabService
+    from dawn_core.dab.welle import WelleClient
+
+    sizes = {"big": MAX_SLIDE_BYTES + 1, "small": 1000}
+    served: list[str] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        which = "big" if req.url.path.endswith("/0x1002") else "small"
+        served.append(which)
+        return httpx.Response(200, content=b"\xff" * sizes[which], headers={"content-type": "image/jpeg"})
+
+    client = WelleClient("http://welle.invalid")
+    client._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    assert await client.slide("1002", limit=MAX_SLIDE_BYTES) == (b"", "image/jpeg")
+    data, ctype = await client.slide("1003", limit=MAX_SLIDE_BYTES)
+    assert len(data) == 1000 and ctype == "image/jpeg"
+    # the service: a refused slide is seen, not stored, and said once
+    svc = DabService.__new__(DabService)
+    svc.client, svc._slide_seen = client, {}
+    stored: list[str] = []
+    svc.logos = type("L", (), {"store": lambda self, sid, data, ctype: stored.append(sid)})()
+    await svc._fetch_slide("1002", 77)
+    assert svc._slide_seen == {"1002": 77} and stored == []
+    await client._client.aclose()

@@ -1,20 +1,43 @@
-// What the web app says on every page while Dawn's database is not its own as it should be (src/shared/storage.ts).
+// What the web app and the face say while Dawn's database is not its own as it should be (src/shared/storage.ts).
+import { readFileSync } from 'node:fs';
 import { test, expect } from '@playwright/test';
-import { storageNotice } from '../src/shared/storage';
+import { alarmsBanner, savedToast, storageNotice } from '../src/shared/storage';
 import { EMPTY_STATE, type UIState } from '../src/shared/types';
 
 const away = "its data disk, UUID=c0ffee, was not mounted at /var/lib/dawn when dawn-core started: Dawn runs on a copy of the copy on the SD card under it, as old as the day the data moved off the card";
-const with_ = (system: Partial<UIState['system']>): UIState => ({ ...EMPTY_STATE, system: { ...EMPTY_STATE.system, panel: 'waveshare-7', ...system } });
+const lasts = "until Dawn's data disk is back, or the Pi restarts";
+const with_ = (system: Partial<UIState['system']>, degraded = true): UIState =>
+  ({ ...EMPTY_STATE, system: { ...EMPTY_STATE.system, panel: 'waveshare-7', ...system }, alarms: { ...EMPTY_STATE.alarms, degraded } });
 
-test('away: what is changed lasts until the disk is back, and the face rings too where there is one', () => {
+test('away: what is changed lasts until the disk is back, settings are saved, and the face rings too where there is one', () => {
   // the sceptic, round Q: the notice said changes were gone at a restart, while they were refused; and spoke of a face
-  // on a clock without one
-  const s = with_({ storage_error: away, storage_lasts: "until Dawn's data disk is back, or the Pi restarts" });
-  expect(storageNotice(s)).toBe(`Changes are not saved for good right now (${away}): alarms, presets and stations changed now last until Dawn's data disk is back, or the Pi restarts; the face also rings the next alarm it remembers. Diagnostics says why, and what to do.`);
+  // on a clock without one. Round S: it said changes were not saved, and a setting changed then was kept for good.
+  const s = with_({ storage_error: away, storage_lasts: lasts });
+  expect(storageNotice(s)).toBe(`Alarms, presets and stations are not saved for good right now (${away}): what is changed of them now lasts ${lasts} `
+    + '(settings are saved as ever); the face also rings the next alarm it remembers. Diagnostics says why, and what to do.');
   expect(storageNotice({ ...s, system: { ...s.system, panel: 'none' } })).not.toContain('face');
 });
 
 test('a database that can only be read keeps nothing; one in memory, until a restart', () => {
-  expect(storageNotice(with_({ storage_error: 'the data directory /var/lib/dawn is on storage that is read-only', storage_lasts: null }))).toContain('): nothing changed now is kept;');
-  expect(storageNotice(with_({ storage_error: 'OperationalError: unable to open database file', storage_lasts: 'until Dawn restarts' }))).toContain('changed now last until Dawn restarts;');
+  expect(storageNotice(with_({ storage_error: 'the data directory /var/lib/dawn is on storage that is read-only', storage_lasts: null })))
+    .toContain('): nothing changed of them now is kept (settings are saved as ever);');
+  expect(storageNotice(with_({ storage_error: 'OperationalError: unable to open database file', storage_lasts: 'until Dawn restarts' })))
+    .toContain('what is changed of them now lasts until Dawn restarts (settings are saved as ever);');
+});
+
+test("the face's alarm screen: its banner and the toast once an alarm is saved", () => {
+  // the sceptic, round S: either could have been put back as it was, and no test said so
+  const s = with_({ storage_error: away, storage_lasts: lasts });
+  expect(alarmsBanner(s)).toBe(`Alarms are not saved for good right now (${away}): what is changed here lasts ${lasts}. This list may be out of date; `
+    + 'the face also rings what it last knew.');
+  expect(alarmsBanner(with_({ storage_error: 'read-only', storage_lasts: null }))).toContain('(read-only): nothing changed here is kept.');
+  expect(alarmsBanner({ ...with_({}), alarms: { ...EMPTY_STATE.alarms, degraded: true, degraded_reason: 'row 3: bad time' } }))
+    .toBe('Dawn cannot read its alarms right now (row 3: bad time). This list may be out of date; the face also rings what it last knew.');
+  expect(savedToast(s, ' · it is off')).toBe(`Kept ${lasts} · it is off`);
+  expect(savedToast(with_({ storage_error: 'read-only', storage_lasts: null }), '')).toBe('Not kept: Dawn cannot save it');
+  expect(savedToast(with_({}, false), ' · rings Mon 06:30')).toBeNull(); // "Alarm saved"
+  // and the face uses them
+  const src = readFileSync(new URL('../src/face/alarms/AlarmManager.tsx', import.meta.url), 'utf8');
+  expect(src).toContain('<span>{alarmsBanner(s)}</span>');
+  expect(src).toContain('const kept = savedToast(s, when);');
 });

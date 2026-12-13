@@ -782,6 +782,8 @@ class RingSession:
         self.ctx.store.state.alarms.ringing = RingingInfo(
             kind="nap" if self.req.kind == "nap" else "alarm",
             alarm_id=self.req.alarm_id,
+            occurrence=self.req.occurrence,
+            test=self.req.kind == "test",
             label=self.req.label,
             started_at=self.started_at.isoformat(timespec="seconds"),
             snoozed_until=self.snoozed_until.isoformat(timespec="seconds") if self.snoozed_until else None,

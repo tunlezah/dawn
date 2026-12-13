@@ -231,9 +231,10 @@ does is listed under [Controls](#controls).
    the next run. A partition missing at boot (or failing its check at boot) stops neither the Pi (the line has
    `nofail`; dawn-core waits up to 30 s for it first) nor Dawn, which runs on a copy of the copy on the SD card under
    it, made in memory: its alarms ring as they were the day the data moved off the card (one deleted since can ring,
-   and can be switched off; one added since does not), what is changed meanwhile lasts until the partition is back or
-   the Pi restarts (neither the SD card nor the partition is written), the face also rings the next alarm it
-   remembers, and the web app and *Diagnostics → System → Database* say so, and what to do. (With no copy there, as after a first
+   and can be switched off; one added since does not), alarms, presets and stations changed meanwhile last until the
+   partition is back or the Pi restarts (Dawn's database on the SD card is not written; settings are saved as ever, in
+   `/etc/dawn`), the face also rings the next alarm it remembers (but not one switched off, skipped, moved or deleted
+   meanwhile), and the web app and *Diagnostics → System → Database* say so, and what to do. (With no copy there, as after a first
    install straight onto the partition, only the face rings, its one remembered alarm, and a clock without a panel
    rings nothing.) A reboot with the partition back, or the next run of the installer, mounts it (the installer once
    it is sure it holds Dawn's data, and checked as boot checks it). To run Dawn on the SD card's copy and change it,

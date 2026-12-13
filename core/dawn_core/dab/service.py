@@ -22,7 +22,7 @@ from ..state.ui import DabService as DabServiceState
 from ..state.ui import NowPlaying, ScanProgress
 from ..system.hw import name_from_welle
 from ..tasks import spawn
-from .logos import LogoCache, monogram_svg
+from .logos import MAX_SLIDE_BYTES, LogoCache, monogram_svg
 from .scanner import scan, scan_order, scanned_at
 from .welle import MuxInfo, ServiceInfo, WelleClient, norm_sid, welle_args
 
@@ -397,12 +397,17 @@ class DabService(Service):
             self.ctx.svc(AudioService).publish()
 
     async def _fetch_slide(self, sid: str, lastchange: int) -> None:
-        got = await self.client.slide(sid)
+        got = await self.client.slide(sid, limit=MAX_SLIDE_BYTES)
         if got:
             data, ctype = got
+            # seen, kept or not: one refused (larger than any DAB slideshow sends, or not a service's) is not fetched,
+            # nor said, again until it changes (security review, round S: it was, at every poll, into the journal)
+            self._slide_seen[sid] = lastchange
+            if not data:
+                log.warning("not storing a slide of more than %d bytes for %s: more than any DAB slideshow sends", MAX_SLIDE_BYTES, sid)
+                return
             if self.logos.store(sid, data, ctype) is None:
                 return  # not a service id: nothing was stored
-            self._slide_seen[sid] = lastchange
             with self.ctx.db.session() as s:
                 for row in s.exec(select(DabServiceRow).where(DabServiceRow.sid == sid)).all():
                     row.has_slide = True

@@ -31,8 +31,10 @@ async def post_restore(doc: dict[str, Any] = Body(...), ctx: DawnContext = Depen
     if ctx.db.mode != "rw":
         # the alarms, presets and stations would be kept only until dawn-core starts again, and the backup's settings
         # (config.yaml) for good: the two would not match (the sceptic, round O)
-        raise HTTPException(409, f"Dawn cannot save its alarms, presets and stations right now ({ctx.db.open_error or 'its database is not writable'}): "
-                                 "restored now, they would be gone when Dawn starts again, and the backup's settings would stay. Put that right "
+        # (and what they would last, as the notice on every page says: the sceptic, round S)
+        lasts = f"they would last only {ctx.db.keeps}" if ctx.db.keeps else "they could not be saved at all"
+        raise HTTPException(409, f"Dawn cannot save its alarms, presets and stations for good right now ({ctx.db.open_error or 'its database is not writable'}): "
+                                 f"restored now, {lasts}, and the backup's settings would stay for good. Put that right "
                                  "first (Settings → Diagnostics → System → Database says how), then restore.")
     kept: list[str] = []  # settings that belong to the install: the backup's values for them are not taken
     try:

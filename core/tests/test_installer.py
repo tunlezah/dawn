@@ -11,6 +11,7 @@ import re
 import shlex
 import shutil
 import signal
+import struct
 import subprocess
 import sys
 import tempfile
@@ -975,6 +976,17 @@ def test_a_disk_is_looked_at_as_ext4_without_following_its_links() -> None:
 
 
 # ---- install.sh's data step, run in part: its functions as they are, with stand-ins for what needs root -------------
+def lib_fns(*names: str) -> str:
+    """The text of these functions of install-lib.sh, to be changed for a test (the script sources it whole first)."""
+    text = LIB.read_text()
+    parts = []
+    for n in names:
+        m = re.search(rf"^{n}\(\) \{{ .*\}}\n", text, re.M) or re.search(rf"^{n}\(\) \{{.*?^\}}\n", text, re.S | re.M)
+        assert m, n
+        parts.append(m.group(0))
+    return "".join(parts)
+
+
 def install_fns(*names: str) -> str:
     """The text of these functions of install.sh, one-line ones too."""
     text = INSTALL.read_text()
@@ -1033,9 +1045,10 @@ def run_part(script: str, env: dict[str, str], ctrl_c_when: Path | None = None, 
     return subprocess.CompletedProcess(p.args, p.returncode, out, "")
 
 
-PART_HEAD = 'set -Eeuo pipefail\n. "{lib}"\nMOVED_OFF=.dawn-moved-off DATA_MP="{mp}" SYSTEMD_UP=1 SIG_HELD="" STEP_HINT="" FATAL="" FATAL_FIX="" WARNINGS=() FAILURES=() STOPPED_FOR_DATA=()\n'
+PART_HEAD = 'set -Eeuo pipefail\n. "{lib}"\nMOVED_OFF=.dawn-moved-off MOVED_OFF_TOUCHED=0 MOVED_OFF_WAS="" DATA_MP="{mp}" SYSTEMD_UP=1 SIG_HELD="" STEP_HINT="" FATAL="" FATAL_FIX="" WARNINGS=() FAILURES=() STOPPED_FOR_DATA=()\n'
 PART_TAIL = 'trap \'echo "FATAL=$FATAL"; echo "FIX=$FATAL_FIX"\' EXIT\ntrap interrupted INT TERM\n'
 MOUNT_STAND_INS = dict(umount='/bin/rm -f "$STATE"', mount='echo "${NEWSRC:-new}" >"$STATE"', mountpoint='[ -e "$STATE" ]',
+                       findmnt='[ -e "$STATE" ] && echo "/dev/$(cat "$STATE")"',
                        mv='exec /bin/mv "$@"', cp='exec /bin/cp "$@"', rm='exec /bin/rm "$@"')
 
 
@@ -1059,7 +1072,7 @@ def test_ctrl_c_in_the_middle_of_a_move_waits_until_the_data_is_mounted_again(tm
     assert r.returncode == 130 and "the run went on" not in r.stdout, r.stdout
     assert "(SIGINT: the run stops as soon as Dawn's data is mounted again)" in r.stdout and "FATAL=interrupted" in r.stdout, r.stdout
     after = [c for c in ran(tmp_path)][[c[0] for c in ran(tmp_path)].index("umount"):]
-    assert [c[0] for c in after] == ["umount", "mv", "systemctl", "mount", "mountpoint"], after
+    assert [c[0] for c in after] == ["umount", "mv", "systemctl", "mount", "mountpoint", "findmnt", "mountpoint"], after
     assert all(shielded for _, _, shielded in after), after
     assert state.read_text().strip() == "new" and "UUID=new /var/lib/dawn" in fstab.read_text() and "/dev/old" not in fstab.read_text()
 
@@ -1080,7 +1093,7 @@ def test_ctrl_c_while_the_data_is_first_mounted_waits_for_the_mount(tmp_path: Pa
     r = run_part(script, env, ctrl_c_when=reloading, fstab=fstab)
     assert r.returncode == 130 and "the run went on" not in r.stdout and "FATAL=interrupted" in r.stdout, r.stdout
     after = ran(tmp_path)
-    assert [c[0] for c in after] == ["cp", "systemctl", "mount", "mountpoint"] and all(s for _, _, s in after), after
+    assert [c[0] for c in after] == ["cp", "systemctl", "mount", "mountpoint", "findmnt", "mountpoint"] and all(s for _, _, s in after), after
     assert fstab.read_text().endswith("UUID=new /var/lib/dawn ext4 defaults,nofail 0 2\n") and state.exists()
 
 
@@ -1101,6 +1114,119 @@ def test_data_that_does_not_mount_leaves_fstab_as_it_was_and_the_copy_unused(tmp
     assert "unmark_copy /dev/new defaults,nofail" in r.stdout
     assert "FATAL=/dev/new does not mount at /var/lib/dawn with the line 'UUID=new /var/lib/dawn ext4 defaults,nofail 0 2' in /etc/fstab" in r.stdout
     assert "FIX=dmesg | tail shows why; then run this again (/etc/fstab is as it was)" in r.stdout
+
+
+@pytest.mark.parametrize("step", ["first mount", "move"])
+def test_what_the_line_mounts_must_be_what_dawns_data_was_copied_onto(tmp_path: Path, step: str) -> None:
+    """Security review, round S: the first mount and a move mount by the line in /etc/fstab, whose UUID can find an
+    image attached with losetup that carries it too (a backup of the disk), and nothing looked at what was mounted:
+    Dawn ran on the image until the next boot. What is mounted is asked (held: a Ctrl-C cannot make it look wrong); not
+    what was copied onto, it is taken off again and the run stops, as when nothing mounts."""
+    fstab = tmp_path / "fstab"
+    before = "proc /proc proc defaults 0 0\n" + ("/dev/old /var/lib/dawn ext4 defaults,nofail 0 2\n" if step == "move" else "")
+    fstab.write_text(before)
+    state = tmp_path / "mounted"
+    if step == "move":
+        state.write_text("old")
+    once = tmp_path / "once"
+    # the line finds /dev/other the first time; the old line, put back, finds /dev/old
+    env = stand_ins(tmp_path, **{**MOUNT_STAND_INS, "mount": f'if [ -e "{once}" ]; then echo old >"$STATE"; else touch "{once}"; echo other >"$STATE"; fi'},
+                    systemctl="true")
+    env["STATE"] = str(state)
+    (tmp_path / "run").mkdir()
+    name = "mount_data" if step == "first mount" else "move_data_mount"
+    funcs = install_fns("die", "interrupted", "sig_held", "hold_signals", "release_signals", "held", name).replace("/etc/fstab", str(fstab))
+    call = ('mount_data /dev/new UUID=new "defaults,nofail"\n' if step == "first mount" else
+            'move_data_mount /dev/old "UUID=new /var/lib/dawn ext4 defaults,nofail 0 2"\n')
+    script = (PART_HEAD.format(lib=LIB, mp="/var/lib/dawn") + f'TMP="{tmp_path / "run"}" DATA_DEVICE=/dev/new DATA_WAS_ON=""\n' + funcs
+              + 'unmark_copy() { echo "unmark_copy $*"; }\n' + PART_TAIL + call + 'echo "the run went on"\n')
+    r = run_part(script, env, fstab=fstab)
+    assert r.returncode == 1 and "the run went on" not in r.stdout and fstab.read_text() == before, (r.stdout, fstab.read_text())
+    if step == "first mount":
+        assert not state.exists() and "unmark_copy /dev/new defaults,nofail" in r.stdout, r.stdout
+        assert ("FATAL=the line 'UUID=new /var/lib/dawn ext4 defaults,nofail 0 2' in /etc/fstab mounted /dev/other at /var/lib/dawn, not /dev/new, "
+                "onto which Dawn's data was copied: it was taken off again, so Dawn's data stays where it was") in r.stdout, r.stdout
+    else:
+        assert state.read_text().strip() == "old", r.stdout  # the old line, put back, mounted the old disk again
+        assert ("FATAL=the line for /dev/new in /etc/fstab mounted /dev/other at /var/lib/dawn, not /dev/new, onto which Dawn's data was copied: "
+                "it was taken off again, so Dawn's data stays on /dev/old (mounted there again; /etc/fstab is as it was)") in r.stdout, r.stdout
+    assert "FIX=lsblk -f shows what carries the same UUID (an image attached with losetup is detached with sudo losetup -d <it>)" in r.stdout, r.stdout
+    asked = [(c, s) for c, a, s in ran(tmp_path) if c == "findmnt"]
+    assert asked and all(s for _, s in asked), asked
+
+
+@pytest.mark.parametrize("case", ["made by this run", "an earlier move's", "not touched by this run"])
+def test_a_first_mount_that_fails_leaves_the_note_on_the_card_as_it_was(tmp_path: Path, case: str) -> None:
+    """The sceptic, round S: a first mount that did not work took away the note an earlier move off the card had left,
+    and the next run said nothing of the copy's age. The note is as it was before the run: gone if the run made it,
+    as old as it was if the run touched it, and left alone otherwise."""
+    fstab = tmp_path / "fstab"
+    fstab.write_text("proc /proc proc defaults 0 0\n")
+    sd = tmp_path / "sd"
+    sd.mkdir()
+    note = sd / ".dawn-moved-off"
+    if case != "made by this run":
+        note.write_text("")
+        os.utime(note, (1_700_000_000.5, 1_700_000_000.5))
+    env = stand_ins(tmp_path, **{**MOUNT_STAND_INS, "mountpoint": "exit 1"}, systemctl="true")
+    env["STATE"] = str(tmp_path / "mounted")
+    (tmp_path / "run").mkdir()
+    touched = {"made by this run": 'MOVED_OFF_TOUCHED=1 MOVED_OFF_WAS=""', "an earlier move's": 'MOVED_OFF_TOUCHED=1 MOVED_OFF_WAS=1600000000.250000000',
+               "not touched by this run": "MOVED_OFF_TOUCHED=0"}[case]
+    if case != "not touched by this run":
+        note.write_text("")  # (the run touched it: now)
+    funcs = install_fns("die", "interrupted", "sig_held", "hold_signals", "release_signals", "held", "mount_data").replace("/etc/fstab", str(fstab))
+    script = (PART_HEAD.format(lib=LIB, mp=sd) + f'TMP="{tmp_path / "run"}" DATA_WAS_ON="" {touched}\n' + funcs
+              + 'unmark_copy() { :; }\nas_dawn() { "$@"; }\n' + PART_TAIL + 'mount_data /dev/new UUID=new "defaults,nofail"\n')
+    r = run_part(script, env, fstab=fstab)
+    assert r.returncode == 1 and "FATAL=/dev/new does not mount at" in r.stdout, r.stdout
+    if case == "made by this run":
+        assert not note.exists(), r.stdout
+    else:
+        assert note.exists() and note.stat().st_mtime == {"an earlier move's": 1_600_000_000.25, "not touched by this run": 1_700_000_000.5}[case], note.stat()
+
+
+def test_what_runs_is_stopped_for_the_data_whatever_is_on_the_list(tmp_path: Path) -> None:
+    """Security review, round S: when the early start of Dawn's units (start_after_data) failed for one of them, the
+    list of the stopped kept them all, and stop_for_data, seeing a list, stopped nothing: the disk was mounted under
+    the units that had started, and dawn-core ran on the SD card's copy until it restarted."""
+    env = stand_ins(tmp_path, systemctl='case "$1 $2" in "is-active dawn-core"|"is-active dawn-face") echo active;; is-active*) echo inactive; exit 3;; esac')
+    script = (PART_HEAD.format(lib=LIB, mp="/var/lib/dawn") + install_fns("stop_for_data")
+              + 'STOPPED_FOR_DATA=(dawn-timed dawn-core)\nstop_for_data\necho "LIST ${STOPPED_FOR_DATA[*]}"\n')
+    r = run_part(script, env)
+    assert r.returncode == 0 and "LIST dawn-timed dawn-core dawn-face" in r.stdout, r.stdout
+    assert [a for c, a, _ in ran(tmp_path) if c == "systemctl" and a.startswith("stop")] == ["stop dawn-face dawn-core"], r.stdout
+
+
+@pytest.mark.parametrize("status", [4, 1])
+def test_boot_check_reads_e2fsck_to_its_end_and_keeps_60_lines(tmp_path: Path, status: int) -> None:
+    """Security review, round S: the cap was on what was printed, not on what was kept of e2fsck's words; and a pipe
+    cut short must not end e2fsck early, nor take its status."""
+    done = tmp_path / "e2fsck-done"
+    env = stand_ins(tmp_path, e2fsck=f'for i in $(seq 1 5000); do echo "line $i"; done; touch "{done}"; exit {status}')
+    script = PART_HEAD.format(lib=LIB, mp="/var/lib/dawn") + install_fns("boot_check") + 'rc=0; boot_check /dev/sdz1 || rc=$?\necho "RC $rc"\n'
+    r = run_part(script, env)
+    said = [ln for ln in r.stdout.splitlines() if ln.startswith("  e2fsck: ")]
+    assert len(said) == 60 and said[0] == "  e2fsck: line 1" and said[-1] == "  e2fsck: line 60", r.stdout[-400:]
+    assert done.exists() and f"RC {4 if status == 4 else 0}" in r.stdout, r.stdout[-400:]
+    assert ("mended what it found" in r.stdout) is (status == 1)
+
+
+def test_a_data_device_on_an_image_attached_with_losetup_is_refused(tmp_path: Path) -> None:
+    """Boot attaches no image with losetup: Dawn's data on one (a partition of it, say) would be missing at every boot,
+    and a UUID line for it finds nothing then."""
+    block = next((str(d) for d in sorted(Path("/dev").iterdir()) if d.is_block_device()), None)
+    if block is None:
+        pytest.skip("no block device here to stand for it")
+    funcs = install_fns("die", "interrupted", "data_device")
+    script = (PART_HEAD.format(lib=LIB, mp="/var/lib/dawn") + f'DATA_DEVICE="{block}"\n' + funcs + PART_TAIL
+              + f'loop_under() {{ if [ "$1" = "{block}" ]; then echo /dev/loop9; fi; }}\nloop_image() {{ echo "/home/someone/disk backup.img"; }}\n'
+              + 'data_device\necho "the run went on"\n')
+    r = run_part(script, stand_ins(tmp_path))
+    assert r.returncode == 1 and "the run went on" not in r.stdout, r.stdout
+    assert (f"FATAL=--data-device {block} is on an image attached with losetup (/home/someone/disk backup.img), which boot does not attach: "
+            "Dawn's data would be missing at every boot") in r.stdout, r.stdout
+    assert "FIX=name a disk, or a partition on one (lsblk -f lists them); for Dawn's data on an image, --data-image-mb makes one" in r.stdout, r.stdout
 
 
 def test_a_move_whose_mounts_both_fail_puts_fstab_back(tmp_path: Path) -> None:
@@ -1156,7 +1282,7 @@ def test_dawn_is_started_when_its_data_is_away_and_says_what_rings(tmp_path: Pat
             # until the disk is back)
             assert (said + f"it runs on a copy of its data on the SD card under {sd}, made in memory: its alarms ring as they were the day the "
                     "data moved off the card (one deleted since can ring: switch it off from the phone or the face; one added since does not), "
-                    "what is changed meanwhile lasts until the disk is back or the Pi restarts (neither the SD card nor the disk is written), and "
+                    "alarms, presets and stations changed meanwhile last until the disk is back or the Pi restarts (Dawn's database on the SD card is not written; settings are saved as ever, in /etc/dawn), and "
                     "the face also rings the next alarm it remembers") in r.stdout, r.stdout
         else:
             assert (said + f"it runs without its data (there is no copy of it on the SD card under {sd} to use): only the face rings, the next "
@@ -1199,6 +1325,8 @@ def test_the_advice_for_a_uuid_of_its_own_gives_one_only_after_a_check(tmp_path:
     ("not mounted", "UUID=abcd-1234", "/dev/sdb1 /dev/sdc1", False),
     ("a disk and an image attached", "UUID=abcd-1234", "/dev/sdb1 /dev/loop7", False),
     ("two disks and an image attached", "UUID=abcd-1234", "/dev/sdb1 /dev/loop7 /dev/sdc1", True),
+    # mounted from such an image (by hand, while the disk was away): boot mounts the disk (security review, round S)
+    ("mounted from an image", "UUID=abcd-1234", "/dev/sdb1 /dev/loop7", True),
 ])
 def test_a_uuid_on_two_disks_is_said_at_every_run_while_one_is_mounted(tmp_path: Path, case: str, spec: str, devices: str, said: bool) -> None:
     """The sceptic's third review: a copy of the data disk made with dd (an older one) plugged in beside it, and boot
@@ -1209,12 +1337,22 @@ def test_a_uuid_on_two_disks_is_said_at_every_run_while_one_is_mounted(tmp_path:
     opts = "loop,defaults,nofail" if spec.startswith("/var") else "defaults,nofail"
     fstab.write_text(f"proc /proc proc defaults 0 0\n{spec} /var/lib/dawn ext4 {opts} 0 2\n")
     env = stand_ins(tmp_path, mountpoint="exit 32" if case == "not mounted" else "exit 0",
-                    blkid=f'for d in {devices}; do echo "$d"; done', findmnt="echo /dev/sdb1", losetup="exit 1")
-    funcs = install_fns("warn", "src_name", "data_spec_alone").replace("/etc/fstab", str(fstab))
-    looped = 'loop_image() { [ "$1" = /dev/loop7 ] && echo /srv/backup.img; }\n' if "image attached" in case else ""
+                    blkid=f'for d in {devices}; do echo "$d"; done', findmnt=f"echo {'/dev/loop7' if case == 'mounted from an image' else '/dev/sdb1'}",
+                    losetup="exit 1")
+    funcs = install_fns("warn", "data_spec_alone").replace("/etc/fstab", str(fstab))
+    looped = ('loop_under() { if [ "$1" = /dev/loop7 ]; then echo /dev/loop7; fi; }\nloop_image() { if [ "$1" = /dev/loop7 ]; then echo /srv/backup.img; fi; }\n'
+              if "image" in case else "")
     script = PART_HEAD.format(lib=LIB, mp="/var/lib/dawn") + looped + funcs + 'data_spec_alone\necho "warnings: ${#WARNINGS[@]}"\n'
     r = run_part(script, env, fstab=fstab)
     assert r.returncode == 0 and (f"warnings: {int(said)}" in r.stdout), r.stdout
+    if case == "mounted from an image":
+        assert ("/var/lib/dawn is mounted from /dev/loop7, which is on an image attached with losetup (/srv/backup.img), not from a disk, though "
+                "/etc/fstab names it by UUID=abcd-1234: boot does not attach the image, so it mounts the disk that carries UUID=abcd-1234, and "
+                "what Dawn changes now is on the image") in r.stdout, r.stdout
+        assert ("sudo systemctl stop dawn-face dawn-core dawn-timed dawn-dab && sudo umount /var/lib/dawn && sudo losetup -d /dev/loop7; "
+                "connect the disk Dawn's data is on, and run this again") in r.stdout, r.stdout
+        assert not [a for c, a, _ in ran(tmp_path) if c == "blkid"], r.stdout  # said, and nothing more looked for
+        return
     assert "loop7" not in r.stdout, r.stdout
     asked = [a for c, a, _ in ran(tmp_path) if c == "blkid"]
     assert asked == ([f"-c /dev/null -o device -t {spec}"] if spec.split("=")[0] in ("UUID", "LABEL", "PARTUUID", "PARTLABEL") and case != "not mounted" else [])
@@ -1238,6 +1376,8 @@ def test_a_uuid_on_two_disks_is_said_at_every_run_while_one_is_mounted(tmp_path:
     ("memory", "", "alarm engine alive, without its database as it should be (memory)", "it could not be read: no alarms are known"),
     ("ro", "", "alarm engine alive, without its database as it should be (ro)", "it could only be read: the alarms are read from it"),
     ("memory", "1", "alarm engine alive, without its database as it should be (memory)", None),  # Dawn's data away: said already
+    ("away", "", "alarm engine alive, without its database as it should be (away)", "it runs on a copy of the SD card's copy, as with Dawn's data disk away"),
+    ("away", "1", "alarm engine alive, without its database as it should be (away)", None),
     # the dawn user's process saying anything else, terminal escapes say (security review, round O): not printed
     ("\x1b]52;c;ZXZpbA==\x07\x1b[1A\x1b[2Kmemory", "", "alarm engine alive, without its database as it should be (unknown)", "it could not be read: no alarms are known"),
 ])
@@ -1323,7 +1463,10 @@ def seed_disk(d: Path, names: list[str]) -> None:
     # The sceptic, round Q: a backup image of the disk attached with losetup was mounted for the disk's UUID (F4); and a
     # sound disk mounted elsewhere was said to fail boot's check, with an advice that could not work (F5)
     ("an image attached", None, "1 UUID=abcd-1234, which /etc/fstab mounts there, is on no disk, only on an image attached with losetup: /dev/loop7 (/srv/backup.img)"),
-    ("mounted elsewhere", ["dawn.db"], "1 DEV, which /etc/fstab mounts there, is mounted at /mnt/by-hand already"),
+    ("mounted elsewhere", ["dawn.db"], "1 DEV, which /etc/fstab mounts there, is mounted at /mnt/by hand already"),
+    # the security review and the sceptic, round S: the unmount pasted the path (a label's space broke it, and a ;
+    # ran the rest after sudo), and a FUSE mount of anyone's that names the disk as its source was taken for it
+    ("a FUSE mount names it", ["dawn.db"], "0 mounted now, from DEV"),
 ])
 def test_what_fstab_names_is_mounted_first_only_when_it_is_dawns_data(tmp_path: Path, case: str, disk: list[str] | None, want: str) -> None:
     """bring_up_fstab_data, which runs before anything else is done with Dawn's data, and at the end of a run that
@@ -1362,16 +1505,16 @@ def test_what_fstab_names_is_mounted_first_only_when_it_is_dawns_data(tmp_path: 
                     findmnt='case "$*" in *--source*) [ -z "$ELSEWHERE" ] || echo "$ELSEWHERE";; *) [ -e "$STATE" ] && cat "$STATE";; esac', mountpoint='[ -e "$STATE" ]',
                     losetup='if [ "$4" = /dev/loop5 ]; then echo "$IMG"; elif [ "$4" = "$IMG" ]; then echo /srv/backing.img; else exit 1; fi')
     env.update(STATE=str(state), NEWSRC=str(other if case == "something else mounted" else "/dev/loop5" if case == "the image" else dev), IMG=str(dev),
-               ELSEWHERE="/mnt/by-hand" if case == "mounted elsewhere" else "")
+               ELSEWHERE={"mounted elsewhere": "0:0 /mnt/by\\x20hand", "a FUSE mount names it": "0:57 /home/someone/fuse"}.get(case, ""))
     # boot's check: what e2fsck -p says (with a terminal escape, as a disk's label can hold one) and its status
     (tmp_path / "bin" / "e2fsck").write_text("#!/bin/bash\n" + STAND_IN + 'printf "dawn-data: clean\\033[2K\\n"; exit "$FSCK_RC"\n')
     (tmp_path / "bin" / "e2fsck").chmod(0o755)
     env.update(FSCK_RC={"errors left": "4", "could not be checked": "8", "mended": "1", "no pass number": "12"}.get(case, "0"))
     stage = "return 1" if case == "no ext4" else f'STAGE="{staged}"; echo "staged $*"'
     stop = 'STOPPED_FOR_DATA=(dawn-core); return 1' if case == "dawn does not stop" else 'echo "stop_for_data"'
-    funcs = install_fns("warn", "src_name", "sd_copy_fix", "boot_check", "bring_up_fstab_data").replace("/etc/fstab", str(fstab))
+    funcs = install_fns("warn", "sd_copy_fix", "boot_check", "bring_up_fstab_data").replace("/etc/fstab", str(fstab))
     if case == "a loop device by name":
-        funcs = funcs.replace("/dev/loop*)", f"{tmp_path}/loop*)")
+        funcs += lib_fns("src_name").replace("/dev/loop*)", f"{tmp_path}/loop*)")
     script = (PART_HEAD.format(lib=LIB, mp=sd) + 'UNFINISHED=.dawn-copy-unfinished COPIED=.dawn-copy-complete MOVED_OFF=.dawn-moved-off DATA_WAS_ON=""\n' + funcs
               + f'stage_try_mount() {{ {stage}; }}\nstop_for_data() {{ {stop}; }}\n'
               # (the disks here are plain files: what kind each stands for, whether it is root's alone, and which
@@ -1379,7 +1522,7 @@ def test_what_fstab_names_is_mounted_first_only_when_it_is_dawns_data(tmp_path: 
               + f'data_kind() {{ echo "{"image" if image else "" if case == "neither" else "disk"}"; }}\n'
               + f'root_only_path() {{ {"return 1" if case == "an image others can change" else "return 0"}; }}\n'
               + f'spec_others() {{ echo "others asked for $1 beside $2" >&2; {"echo /dev/sdz9" if case in two else ":"}; }}\n'
-              + ('spec_device() { return 1; }\nspec_images() { echo "/dev/loop7 (/srv/backup.img)"; }\n' if case == "an image attached" else
+              + ('spec_device() { return 1; }\nspec_images() { echo "/dev/loop7 (/srv/backup.img)"; }\nspec_loops() { echo /dev/loop7; }\n' if case == "an image attached" else
                  'spec_device() { case "$1" in UUID=abcd-1234|PARTUUID=0a1b2c3d-01) echo "$IMG";; *) return 1;; esac; }\nspec_images() { :; }\n')
               + 'rc=0; bring_up_fstab_data || rc=$?\necho "RESULT $rc ${DATA_NOT_UP:-mounted now, from $DATA_WAS_ON}"\necho "FIX $DATA_NOT_UP_FIX"\n')
     r = run_part(script, env, fstab=fstab)
@@ -1402,7 +1545,7 @@ def test_what_fstab_names_is_mounted_first_only_when_it_is_dawns_data(tmp_path: 
     if case in ("an image attached", "mounted elsewhere"):
         assert {"an image attached": "FIX connect the disk Dawn's data is on (an image attached with losetup is mounted for no such line, by a run "
                                      "or by boot: sudo losetup -d /dev/loop7 detaches it; to run Dawn on an image, the line names its path), then run this again",
-                "mounted elsewhere": "FIX unmount it there (sudo umount /mnt/by-hand), then run this again"}[case] in r.stdout, r.stdout
+                "mounted elsewhere": f"FIX unmount it there (sudo umount --all-targets {dev}), then run this again"}[case] in r.stdout, r.stdout
     if case in (*two, "an image others can change", "neither", *refused, "errors left", "could not be checked", "an image attached", "mounted elsewhere"):
         assert "staged" not in r.stdout, r.stdout  # not looked at either
     if case in refused:
@@ -1468,7 +1611,7 @@ def test_what_is_copied_onto_a_data_device_and_what_is_refused(tmp_path: Path, c
     seed_disk(card, sd)
     before = tree(staged)
     env = stand_ins(tmp_path, chown="true", findmnt="echo /dev/old", losetup="exit 1")
-    funcs = install_fns("die", "warn", "src_name", "sd_copy_fix", "copy_data_onto")
+    funcs = install_fns("die", "warn", "sd_copy_fix", "copy_data_onto")
     script = (PART_HEAD.format(lib=LIB, mp=card) + 'DAWN_USER=dawn UNFINISHED=.dawn-copy-unfinished COPIED=.dawn-copy-complete MOVED_OFF=.dawn-moved-off\n' + funcs
               + f'stage_mount() {{ STAGE="{staged}"; echo "staged"; }}\nstage_unmount() {{ echo "unstaged"; STAGE=""; }}\nstage_open() {{ echo "opened"; }}\n'
               + 'stop_for_data() { echo "stop_for_data"; }\nas_dawn() { "$@"; }\nDATA_NOT_UP="it does not mount" DATA_NOT_UP_FIX="see why"\n'
@@ -1616,17 +1759,18 @@ def test_what_dawns_units_wrote_reaches_root_without_terminal_escapes(tmp_path: 
     raw = "ok \u25cf dawn-core.service \u2514\u2500 1234\tx\n\x1b]52;c;ZXZpbA==\x07\x1b[1A\x1b[2Kgone \u009b2K \x7f \u202erev end \u2192\n"
     env = stand_ins(tmp_path, systemctl=f"printf '%s' {shlex.quote(raw)}", journalctl=f"printf '%s' {shlex.quote(raw)}")
     env["LC_ALL"] = "C.UTF-8" if charmap == "UTF-8" else "C"
-    (tmp_path / "raw").write_bytes(raw.encode() + b"lone \x9b, \x00, \xff, \xf4\x9b\x80\x80, \xf8\x9b\x80\x80\x80.\n")
+    (tmp_path / "raw").write_bytes(raw.encode() + b"lone \x9b, \x00, \xff, \xf4\x9b\x80\x80, \xf8\x9b\x80\x80\x80, "
+                                   + "\ue000 \u0378 \U000e0041 \u2028.\n".encode())
     script = PART_HEAD.format(lib=LIB, mp="/var/lib/dawn") + install_fns("show_unit") + f'printable < "{tmp_path / "raw"}"\necho ---\nshow_unit dawn-core 40\n'
     r = subprocess.run(["bash", "-c", script], env=env, capture_output=True, timeout=30)
     out = r.stdout.decode("utf-8")  # (UTF-8, or ASCII, throughout)
     assert r.returncode == 0, out
-    for bad in ("\x1b", "\x07", "\u009b", "\x7f", "\x00", "\ufffd", "\u202e"):
+    for bad in ("\x1b", "\x07", "\u009b", "\x7f", "\x00", "\ufffd", "\u202e", "\ue000", "\u0378", "\U000e0041", "\u2028"):
         assert bad not in out, (bad, out)
     first, shown = out.split("---\n")
     if charmap == "UTF-8":
         assert first == ("ok \u25cf dawn-core.service \u2514\u2500 1234\tx\n?]52;c;ZXZpbA==??[1A?[2Kgone ?2K ? ?rev end \u2192\n"
-                         "lone ?, ?, ?, ????, ?????.\n"), first
+                         "lone ?, ?, ?, ????, ?????, ? ? ? ?.\n"), first
         assert "    | ?]52;c;ZXZpbA==??[1A?[2Kgone ?2K ? ?rev end \u2192" in shown and "\u25cf dawn-core.service" in shown, shown
     else:
         assert out.isascii() and first.startswith("ok ??? dawn-core.service ?????? 1234\tx\n?]52;c;ZXZpbA==??[1A?[2Kgone "), first
@@ -1709,13 +1853,16 @@ def test_a_disk_named_by_uuid_or_label_is_only_ever_a_block_device(tmp_path: Pat
     # nor an image attached with losetup (a loop device: a backup of the disk, say), which boot mounts for no such line
     # (the sceptic, round Q); it is named instead
     env = stand_ins(tmp_path, blkid=f'echo "{block}"')
-    looped = PART_HEAD.format(lib=LIB, mp="/var/lib/dawn") + f'loop_image() {{ [ "$1" = "{block}" ] && echo /srv/backup.img; }}\n'
-    r = run_part(looped + 'echo "FOUND $(spec_device UUID=abcd-1234 || true)"\necho "IMAGES $(spec_images UUID=abcd-1234)"\n', env)
-    assert "FOUND \n" in r.stdout and f"IMAGES {block} (/srv/backup.img)\n" in r.stdout, r.stdout
+    looped = (PART_HEAD.format(lib=LIB, mp="/var/lib/dawn") + f'loop_under() {{ if [ "$1" = "{block}" ]; then echo /dev/loop7; fi; }}\n'
+              'loop_image() { if [ "$1" = /dev/loop7 ]; then echo /srv/backup.img; fi; }\n')
+    r = run_part(looped + 'echo "FOUND $(spec_device UUID=abcd-1234 || true)"\necho "IMAGES $(spec_images UUID=abcd-1234)"\n'
+                 'echo "LOOPS $(spec_loops UUID=abcd-1234)"\n', env)
+    assert "FOUND \n" in r.stdout and f"IMAGES {block} (/srv/backup.img)\n" in r.stdout and "LOOPS /dev/loop7\n" in r.stdout, r.stdout
     # and one attached beside the disk is no second disk (round S: it made a run refuse the disk, "on more than one
     # disk ... which of them boot mounts is chance", and advise a new UUID for it): the disk is found, and no other
     env = stand_ins(tmp_path, blkid=f'echo /dev/loop7; echo "{block}"')
-    beside = PART_HEAD.format(lib=LIB, mp="/var/lib/dawn") + 'loop_image() { [ "$1" = /dev/loop7 ] && echo /srv/backup.img; }\n'
+    beside = (PART_HEAD.format(lib=LIB, mp="/var/lib/dawn") + 'loop_under() { if [ "$1" = /dev/loop7 ]; then echo /dev/loop7; fi; }\n'
+              'loop_image() { if [ "$1" = /dev/loop7 ]; then echo /srv/backup.img; fi; }\n')
     r = run_part(beside + f'echo "FOUND $(spec_device UUID=abcd-1234)"\necho "OTHERS $(spec_others UUID=abcd-1234 {block})"\n'
                  'echo "DISKS $(spec_disks UUID=abcd-1234)"\necho "IMAGES $(spec_images UUID=abcd-1234)"\n', env)
     assert r.stdout.splitlines()[-4:] == [f"FOUND {block}", "OTHERS ", f"DISKS {block}", "IMAGES /dev/loop7 (/srv/backup.img)"], r.stdout
@@ -1726,9 +1873,50 @@ def test_a_disk_named_by_uuid_or_label_is_only_ever_a_block_device(tmp_path: Pat
     assert "STILL HERE []" in r.stdout, r.stdout + r.stderr
 
 
+@pytest.mark.skipif(os.geteuid() != 0 or not all(shutil.which(c) for c in ("losetup", "partx", "mkfs.ext4", "blkid", "lsblk")),
+                    reason="needs root, losetup, partx, mkfs.ext4, blkid and lsblk")
+def test_a_partition_of_an_attached_image_is_on_an_image(tmp_path: Path) -> None:
+    """The security review and the sceptic, round S: loop_image read the image's name from sysfs, which the kernel keeps
+    for the whole loop device alone: a partition of a whole-disk backup attached with losetup -P (as udisksctl
+    loop-setup does) was taken for a disk, and mounted as Dawn's data. Every test of it stood in for loop_image, so a
+    loop_image that found nothing passed them all. Here a real one: a partition table, losetup -P, ext4 on part 1."""
+    img = tmp_path / "whole disk backup.img"
+    with img.open("wb") as f:
+        f.truncate(16 * 1024 * 1024)
+        mbr = bytearray(512)
+        mbr[446:462] = struct.pack("<B3sB3sII", 0, b"\0\0\0", 0x83, b"\0\0\0", 2048, 16384)
+        mbr[510:512] = b"\x55\xaa"
+        f.write(mbr)
+    loop = subprocess.run(["losetup", "-f", "--show", "-P", str(img)], capture_output=True, text=True, timeout=30).stdout.strip()
+    if not loop:
+        pytest.skip("no loop device could be attached here")
+    try:
+        part = f"{loop}p1"
+        if not Path(part).exists():
+            subprocess.run(["partx", "-a", loop], capture_output=True, timeout=30)
+        if not Path(part).is_block_device():
+            pytest.skip("no device node for the partition here")
+        subprocess.run(["mkfs.ext4", "-q", part], check=True, capture_output=True, timeout=60)
+        uuid = subprocess.run(["blkid", "-c", "/dev/null", "-o", "value", "-s", "UUID", part], capture_output=True, text=True, timeout=30).stdout.strip()
+        script = (f'. "{LIB}"\necho "UNDER [$(loop_under {part})] [$(loop_under {loop})]"\n'
+                  f'on_image {part} && echo "ON IMAGE"\n'
+                  f'echo "DISKS [$(spec_disks UUID={uuid})] DEVICE [$(spec_device UUID={uuid})]"\n'
+                  f'echo "IMAGES [$(spec_images UUID={uuid})] LOOPS [$(spec_loops UUID={uuid})]"\n')
+        r = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=60)
+        assert f"UNDER [{loop}] [{loop}]" in r.stdout and "ON IMAGE" in r.stdout, r.stdout + r.stderr
+        assert "DISKS [] DEVICE []" in r.stdout, r.stdout
+        assert f"IMAGES [{part} ({img})] LOOPS [{loop}]" in r.stdout, r.stdout
+    finally:
+        subprocess.run(["losetup", "-d", loop], capture_output=True, timeout=30)
+
+
 @pytest.mark.parametrize(("case", "said"), [("a first move", False), ("the line names it", True), ("the line taken out and kept", True),
                                            ("the line taken out, the run's own copy", True), ("a move off a disk", False),
-                                           ("the line taken out, the first move's note", True), ("the note a link", False)])
+                                           ("the line taken out, the first move's note", True), ("the note a link", False),
+                                           ("the note, the card's database older", True),
+                                           # the sceptic, round S: Dawn ran on the card since (the line taken out, as the
+                                           # texts say for a lost disk): the copy holds what was changed there since
+                                           ("the note, Dawn ran on the card since", False), ("the line kept, Dawn ran on the card since", False)])
 def test_copying_the_sd_cards_copy_after_a_move_says_how_old_it_is(tmp_path: Path, case: str, said: bool) -> None:
     """The sceptic, round O (S1): once Dawn's data had moved off the card, a run that copied the SD card's copy onto a
     disk (the line's disk lost, and taken out as the refusal said; or the disk found empty) did so without a word that
@@ -1750,6 +1938,14 @@ def test_copying_the_sd_cards_copy_after_a_move_says_how_old_it_is(tmp_path: Pat
     # with neither .dawn-keep nor .dawn-bak, the copy went on without a word); a link there is not taken for it
     if case == "the line taken out, the first move's note":
         (sd / ".dawn-moved-off").write_text("")
+    if case.startswith(("the note,", "the line kept,")):
+        (sd / ".dawn-moved-off").write_text("")
+        os.utime(sd / ".dawn-moved-off", (1_700_000_000, 1_700_000_000))
+        (sd / "dawn.db").write_text("")
+        when = 1_600_000_000 if case == "the note, the card's database older" else 1_800_000_000
+        os.utime(sd / "dawn.db", (when, when))
+    if case == "the line kept, Dawn ran on the card since":
+        (etc / "fstab.dawn-keep").write_text(line)
     if case == "the note a link":
         (tmp_path / "elsewhere").write_text("")
         (sd / ".dawn-moved-off").symlink_to(tmp_path / "elsewhere")
@@ -1762,6 +1958,14 @@ def test_copying_the_sd_cards_copy_after_a_move_says_how_old_it_is(tmp_path: Pat
         assert (f"what goes onto /dev/sdc1 is the copy of Dawn's data on the SD card under {sd}, left there when the data moved off the card onto "
                 "a disk of its own: what was changed on that disk since is not in it, and an alarm deleted there since is back") in r.stdout
         assert "a backup saved since (Settings → Backup) can be restored once Dawn runs" in r.stdout
+    ran_since = case.endswith("Dawn ran on the card since")
+    assert ((f"note: what goes onto /dev/sdc1 is the copy of Dawn's data on the SD card under {sd}, which Dawn has run on since the data moved off "
+             "the card (") in r.stdout) is ran_since, r.stdout
+    if ran_since:
+        assert ("): what was changed on the card since is in it, and what was changed before that on the disk it had moved onto is not (should "
+                f"that disk still be readable: with its line back in {etc / 'fstab'} and the disk connected, a run with --data-device /dev/sdc1 moves "
+                "its data instead)") in r.stdout, r.stdout
+        assert "a backup saved since" not in r.stdout, r.stdout
 
 
 def test_a_line_for_a_disk_that_is_not_mounted_says_what_taking_it_out_means(tmp_path: Path) -> None:
@@ -1783,14 +1987,23 @@ def test_a_line_for_a_disk_that_is_not_mounted_says_what_taking_it_out_means(tmp
         "back), and that is what goes onto /dev/sdc1; a backup saved since (Settings → Backup) can be restored once Dawn runs"), r.stdout
 
 
-@pytest.mark.parametrize("others", ["", "/dev/sdc1"])
+@pytest.mark.parametrize("others", ["", "/dev/sdc1", "/dev/loop7"])
 def test_a_data_device_whose_uuid_another_disk_carries_is_refused(tmp_path: Path, others: str) -> None:
+    """...and one on an image attached with losetup (a backup of it, looked at): boot does not attach it, but the run
+    mounts the disk by its line, whose UUID could find the image (security review, round S: round S let it by)."""
     env = stand_ins(tmp_path, blkid=f'echo /dev/sdb1; for d in {others}; do echo "$d"; done')
     funcs = install_fns("die", "interrupted", "uuid_alone")
-    script = PART_HEAD.format(lib=LIB, mp="/var/lib/dawn") + "DATA_DEVICE=/dev/sdb1\n" + funcs + PART_TAIL + 'uuid_alone abcd-1234 /dev/sdb1\necho went on\n'
+    looped = 'loop_under() { if [ "$1" = /dev/loop7 ]; then echo /dev/loop7; fi; }\nloop_image() { echo /srv/backup.img; }\n'
+    script = PART_HEAD.format(lib=LIB, mp="/var/lib/dawn") + looped + "DATA_DEVICE=/dev/sdb1\n" + funcs + PART_TAIL + 'uuid_alone abcd-1234 /dev/sdb1\necho went on\n'
     r = run_part(script, env)
-    assert [a for c, a, _ in ran(tmp_path) if c == "blkid"] == ["-c /dev/null -o device -t UUID=abcd-1234"]
-    if not others:
+    asked = [a for c, a, _ in ran(tmp_path) if c == "blkid"]
+    assert set(asked) == {"-c /dev/null -o device -t UUID=abcd-1234"} and len(asked) == {"": 2, "/dev/sdc1": 1, "/dev/loop7": 3}[others], asked
+    if others == "/dev/loop7":
+        assert r.returncode == 1 and "went on" not in r.stdout, r.stdout
+        assert ("FATAL=the filesystem on /dev/sdb1 has the same UUID (abcd-1234) as what is on an image attached with losetup: /dev/loop7 "
+                "(/srv/backup.img) (a copy of it, say), which the mount by the line in /etc/fstab could find in its place") in r.stdout, r.stdout
+        assert "FIX=detach it (sudo losetup -d /dev/loop7): boot does not attach it either; then run this again" in r.stdout, r.stdout
+    elif not others:
         assert r.returncode == 0 and "went on" in r.stdout, r.stdout
     else:
         assert r.returncode == 1 and "went on" not in r.stdout, r.stdout
@@ -1866,7 +2079,7 @@ def test_a_disk_that_may_not_be_dawns_is_not_handed_to_dawn(tmp_path: Path, moun
     text = INSTALL.read_text()
     block = text[text.index('DATA_OWNED="$DATA_MP"\n'):text.index("# config.yaml is the dawn user's file")]
     env = stand_ins(tmp_path, mountpoint="exit 0" if mounted else "exit 1", findmnt="echo /dev/sda1", losetup="exit 1", chown="true")
-    script = (PART_HEAD.format(lib=LIB, mp=data) + f'DAWN_USER=dawn DATA_AT_START="{start}"\n' + install_fns("die", "warn", "fail_later", "src_name", "sd_copy_fix")
+    script = (PART_HEAD.format(lib=LIB, mp=data) + f'DAWN_USER=dawn DATA_AT_START="{start}"\n' + install_fns("die", "warn", "fail_later", "sd_copy_fix")
               + 'as_dawn() { "$@"; }\n' + PART_TAIL.replace("trap interrupted INT TERM\n", "") + block + 'echo "went on"\n')
     r = run_part(script, env)
     chowns = [a for c, a, _ in ran(tmp_path) if c == "chown"]
