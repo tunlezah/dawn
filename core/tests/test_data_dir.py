@@ -51,6 +51,11 @@ def test_what_fstab_mounts_at_a_place(tmp_path: Path) -> None:
     assert datadir.fstab_source("/var/lib/dawn", fstab) == "UUID=0123" and datadir.fstab_source("/var/lib/daw", fstab) is None
     fstab.write_text("UUID=0123 /var/lib/x/../dawn ext4 defaults 0 2\n")
     assert datadir.fstab_source("/var/lib/dawn", fstab) is None
+    # fields are split at spaces and tabs only, as libmount and the installer split them
+    fstab.write_text("UUID=0123\t/var/lib/dawn\text4\tdefaults 0 2\nUUID=4567\xa0/var/lib/dawn ext4 defaults 0 2\n")
+    assert datadir.fstab_source("/var/lib/dawn", fstab) == "UUID=0123"
+    fstab.write_text("UUID=4567\xa0/var/lib/dawn ext4 defaults 0 2\nLABEL=x\u2028/var/lib/dawn ext4 defaults 0 2\n")
+    assert datadir.fstab_source("/var/lib/dawn", fstab) is None
 
 
 def test_what_is_mounted_is_read_from_mountinfo(tmp_path: Path) -> None:
@@ -64,6 +69,13 @@ def test_what_is_mounted_is_read_from_mountinfo(tmp_path: Path) -> None:
     assert datadir.is_mounted(place, mi) and not os.path.ismount(place)
     # no /proc: what os.path.ismount says
     assert datadir.is_mounted("/", tmp_path / "no-mountinfo") and not datadir.is_mounted(place, tmp_path / "no-mountinfo")
+    # a mount anyone may make (FUSE: fsname=, or a mount point in a directory of one's own) whose text, which the
+    # kernel writes as it is, would read as a line of its own for the data directory, split at more than spaces and
+    # newlines (security review, round O): not mounted
+    esc = str(place).replace(" ", chr(92) + "040")  # as the kernel writes it
+    for a, b in (("\x1c", "\x1f"), ("\u2028", "\xa0"), ("\x85", "\v")):
+        mi.write_text(MOUNTINFO + f"62 22 0:51 / /home/someone/m rw,relatime shared:9 - fuse x{a}1{b}1{b}0:0{b}/{b}{esc} rw\n")
+        assert not datadir.is_mounted(place, mi), repr((a, b))
 
 
 def test_the_data_is_away_only_when_fstab_names_a_disk_for_it_that_is_not_mounted(tmp_path: Path) -> None:
@@ -101,16 +113,27 @@ def test_the_sd_cards_copy_is_not_opened_while_the_data_disk_is_away(tmp_path: P
     assert p.read_bytes() == before and not Path(f"{p}-wal").exists() and not Path(f"{p}-shm").exists()
 
 
-def test_station_slides_are_kept_elsewhere_or_not_at_all_when_the_data_directory_cannot_be_written(tmp_path: Path) -> None:
+def test_station_slides_are_not_kept_when_the_data_directory_cannot_be_written(tmp_path: Path) -> None:
+    """Not in the runtime directory either: it is in memory, and slides for ever new service ids would fill it
+    (security review, round O)."""
     blocked = tmp_path / "data"
     blocked.write_text("a file where the directory would be")  # no directory can be made in it
-    spare = tmp_path / "run"
-    cache = LogoCache(blocked, spare=spare)
-    assert cache.dir == spare / "logos"
-    assert cache.store("c221", b"\x89PNG...", "image/png") == spare / "logos" / "c221.png" and cache.path_for("c221")
-    nowhere = LogoCache(blocked, spare=blocked)
+    nowhere = LogoCache(blocked)
     assert nowhere.dir is None and nowhere.store("c221", b"x", "image/png") is None and nowhere.path_for("c221") is None
     assert nowhere.url("c221") == "/api/dab/logo/c221?v=0"
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["data"]  # nothing made anywhere else
+    readonly = tmp_path / "ro"
+    readonly.mkdir()
+    (readonly / "logos").mkdir()
+    (readonly / "logos").chmod(0o555)
+    try:
+        if not os.access(readonly / "logos", os.W_OK):  # (root writes it all the same)
+            assert LogoCache(readonly).dir is None
+    finally:
+        (readonly / "logos").chmod(0o755)
+    cache = LogoCache(tmp_path / "ok")
+    assert cache.dir == tmp_path / "ok" / "logos"
+    assert cache.store("c221", b"\x89PNG...", "image/png") == tmp_path / "ok" / "logos" / "c221.png" and cache.path_for("c221")
 
 
 @pytest.fixture()
@@ -142,9 +165,12 @@ async def started(cfg: Path, diag: int = 0, between=None) -> tuple[dict, dict, o
 
 
 async def test_dawn_core_starts_without_a_data_directory(blocked_data: Path) -> None:
+    from dawn_core.dab.service import DabService
     health, state, ctx, _ = await started(blocked_data)
     assert health["ok"] and state["alarms"]["degraded"]  # the face rings what it remembers
     assert ctx.db.mode == "memory" and ctx.data_away is None
+    # no station slides are kept: not in the runtime directory instead, which is in memory (security review, round O)
+    assert ctx.registry.get(DabService).logos.dir is None and not (ctx.runtime_dir / "logos").exists()
 
 
 async def test_dawn_core_starts_with_neither_a_data_nor_a_runtime_directory(blocked_data: Path, tmp_path: Path, monkeypatch) -> None:
@@ -178,6 +204,25 @@ async def test_dawn_core_runs_without_its_data_while_its_disk_is_away(tmp_config
     assert f"take the line for {data} out of /etc/fstab (keep it, to put it back) and reboot" in away["hint"]
     assert back["status"] == "fail" and "and is now; dawn-core still runs on an empty in-memory database" in back["detail"]
     assert "sudo systemctl restart dawn-core" in back["hint"]
+
+
+async def test_the_line_taken_out_while_the_disk_is_away_is_not_said_to_be_the_disk_back(tmp_config: Path, tmp_path: Path, monkeypatch) -> None:
+    """The texts' way to Dawn on the SD card's copy: the line out of /etc/fstab, then a restart. Between the two, the disk
+    is not mounted: Diagnostics said it "is now", and to restart "to use the disk"."""
+    data = tmp_path / "data"
+    data.mkdir(exist_ok=True)
+    seed_sd_copy(data / "dawn.db")
+    fstab, mi = tmp_path / "fstab", tmp_path / "mountinfo"
+    fstab.write_text(FSTAB + f"UUID=feed-0001 {data} ext4 defaults,nofail,x-systemd.device-timeout=30s 0 2\n")
+    mi.write_text(MOUNTINFO)
+    monkeypatch.setattr(datadir, "FSTAB", fstab)
+    monkeypatch.setattr(datadir, "MOUNTINFO", mi)
+    line_out = lambda: fstab.write_text(FSTAB)  # noqa: E731
+    _, _, ctx, (away, gone) = await started(tmp_config, diag=2, between=line_out)
+    assert ctx.db.mode == "memory" and ctx.data_away and away["status"] == "fail" and "is not opened" in away["detail"]
+    assert gone["status"] == "fail" and "/etc/fstab no longer names it" in gone["detail"] and "is now" not in gone["detail"]
+    assert "To run Dawn on the copy on the SD card" in gone["hint"] and "sudo systemctl restart dawn-core" in gone["hint"]
+    assert "Start dawn-core again to use the disk" not in gone["hint"]
 
 
 async def test_an_unreadable_database_is_not_said_to_be_away(tmp_config: Path, tmp_path: Path) -> None:

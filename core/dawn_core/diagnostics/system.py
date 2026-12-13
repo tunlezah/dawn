@@ -10,7 +10,7 @@ from typing import Any
 
 from ..context import DawnContext
 from ..logging_setup import RING
-from ..system.datadir import data_away
+from ..system.datadir import fstab_source, is_mounted
 from .checks import Check, ago
 from .host import Host
 
@@ -131,8 +131,10 @@ async def collect(ctx: DawnContext, host: Host) -> dict[str, Any]:
             "db_mode": ctx.db.mode, "db_open_error": ctx.db.open_error, "db_path": str(ctx.db.path), "db_stale": ctx.db.stale,
             "db_dir_problem": getattr(ctx.db, "dir_problem", None),
             "data_away": getattr(ctx, "data_away", None), "data_dir": str(ctx.data_dir),
-            # looked at once more: the disk mounted since dawn-core started (by hand, or late) is used once it starts again
-            "data_back": bool(getattr(ctx, "data_away", None)) and data_away(ctx.data_dir) is None,
+            # looked at once more, as dawn-core would at its next start: the disk mounted since (by hand, or late) is used
+            # then; with the line taken out of /etc/fstab since, and nothing mounted, the SD card's copy is
+            "data_back": bool(getattr(ctx, "data_away", None)) and is_mounted(ctx.data_dir),
+            "data_line_gone": bool(getattr(ctx, "data_away", None)) and fstab_source(ctx.data_dir) is None,
         },
     }
 
@@ -384,6 +386,12 @@ def checks(f: dict[str, Any]) -> list[Check]:
             "mounted when dawn-core started, and is now; dawn-core still runs on an empty in-memory database: no alarms, presets or stations are known.",
             "The face rings by itself at the time of the last alarm it heard of. Start dawn-core again to use the disk: sudo systemctl restart dawn-core "
             "(or reboot).")
+    elif s.get("data_away") and s.get("data_line_gone"):
+        add("system", "database", "Database", "fail", f"Dawn's data is on a disk of its own, which was not mounted at {s.get('data_dir')} when dawn-core "
+            "started, and /etc/fstab no longer names it; dawn-core still runs on an empty in-memory database: no alarms, presets or stations are known.",
+            "The face rings by itself at the time of the last alarm it heard of. To run Dawn on the copy on the SD card (its alarms, settings and "
+            "stations as they were the day the data moved off the card): sudo systemctl restart dawn-core (or reboot); what is changed then stays "
+            "on the SD card, under the disk, once the line is back. To use the disk instead: put its line back in /etc/fstab, connect it, and reboot.")
     elif s.get("data_away"):
         add("system", "database", "Database", "fail", f"Dawn's data is on a disk of its own, which /etc/fstab mounts at {s.get('data_dir')}, and it was not "
             "mounted when dawn-core started. The copy of Dawn's database on the SD card under it (as old as the day the data moved off the card) "

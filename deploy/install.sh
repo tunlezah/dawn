@@ -787,8 +787,9 @@ bring_up_fstab_data() {
   fi
   lopts="$(printf '%s\n' "$line" | awk '{ print $4 }')"
   # Options with which mount would put something else there than the filesystem as it is looked at here (a part of the
-  # disk further on, a directory in it, other owners or modes on it): the line is not used, and no disk looked at
-  bad="$(printf '%s\n' "$lopts" | tr ',' '\n' | grep -i -E '^(offset|sizelimit|x-mount\.(subdir|idmap|owner|group|mode))(=|$)' | paste -sd ',' - || true)"
+  # disk further on, the filesystem as a backup copy of its superblock has it, a directory in it, other owners or modes
+  # on it): the line is not used, and no disk looked at
+  bad="$(printf '%s\n' "$lopts" | tr ',' '\n' | grep -i -E '^(offset|sizelimit|sb|x-mount\.(subdir|idmap|owner|group|mode))(=|$)' | paste -sd ',' - || true)"
   if [ -n "$bad" ]; then
     DATA_NOT_UP="its line in /etc/fstab has $bad, with which what is mounted there would not be the filesystem as this run looks at it (its top, with its owners), so this run does not mount it"
     DATA_NOT_UP_FIX="take $bad out of that line and run this again; or, if it is to stay, reboot (the Pi mounts it so at boot, and Dawn starts on it) and run this again then: what is mounted there is looked at as it is"
@@ -1049,10 +1050,11 @@ elif [ "$DATA_IMAGE_MB" -gt 0 ]; then data_image
 fi
 adopt_copy
 check_data_fstab_line
-data_spec_alone
 # Dawn runs again as soon as its data is in place, not only at the end of the run: the builds that follow can take an
 # hour on a first install, and an alarm set for that hour still rings
 start_after_data
+# after Dawn is started again: blkid reads every disk, which a slow or failing one can make last minutes
+data_spec_alone
 # Everything in Dawn's data is the dawn user's, and is made so here at every run: what is on the SD card, and a disk
 # mounted there that holds Dawn's data and nothing else, or nothing yet (holds_dawns_data, data_is_empty). Any other
 # disk mounted there (at boot, say, by a line in /etc/fstab that names a device as /dev/sdX, which finds whichever disk
@@ -1719,6 +1721,8 @@ verify() {
   done
   if [ "$ok" -eq 1 ]; then
     db="$(printf '%s' "$body" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("database") or "")' 2>/dev/null || true)"
+    # what the dawn user's process says is printed only when it is one of the words it may say (no terminal escapes)
+    case "$db" in ''|rw|ro|memory) ;; *) db=unknown;; esac
     if [ -z "$db" ] || [ "$db" = rw ]; then
       printf '  %-18s running, version %s, alarm engine alive\n' dawn-core "$INSTALLED_VERSION"
     else
@@ -1733,7 +1737,7 @@ verify() {
     fi
   else
     printf '  %-18s NOT HEALTHY\n' dawn-core
-    if [ -n "$body" ]; then echo "    it answers, but not as version $INSTALLED_VERSION with its alarm engine alive: $(printf '%s' "$body" | head -c 300)"; fi
+    if [ -n "$body" ]; then echo "    it answers, but not as version $INSTALLED_VERSION with its alarm engine alive: $(printf '%s' "$body" | head -c 300 | LC_ALL=C tr -c '[:print:]' '?')"; fi
     show_unit dawn-core 40
     # (a disk at Dawn's data that was left as it is, not handed to the dawn user, is the likeliest cause of all;
     # DATA_OWNED is set, empty, only then)

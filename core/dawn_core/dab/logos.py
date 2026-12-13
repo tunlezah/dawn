@@ -53,23 +53,22 @@ class LogoCache:
     """One image per service, named after the service id. The id comes from welle-cli (and from the URL of a logo
     request): only a real id becomes a file name, so nothing is written, listed or deleted outside the cache."""
 
-    def __init__(self, data_dir: Path, spare: Path | None = None):
-        """In the data directory; in `spare` (the runtime directory, emptied at each boot) when dawn-core cannot write
-        that (a data directory that is root's, or missing); with neither, no slide is kept. A cache: never a reason
-        for dawn-core not to start."""
+    def __init__(self, data_dir: Path):
+        """In the data directory; when dawn-core cannot write that (a data directory that is root's, or missing), no
+        slide is kept: the web shows the station's monogram. Not in the runtime directory instead, which is in memory
+        (/run, or /tmp) and which a transmitter in range, with slides for ever new service ids, would fill (security
+        review, round O). A cache: never a reason for dawn-core not to start."""
         self.dir: Path | None = None
-        for d in (data_dir / "logos", *((spare / "logos",) if spare is not None else ())):
-            try:
-                d.mkdir(parents=True, exist_ok=True)
-            except OSError as e:
-                log.warning("cannot keep station slides in %s: %s", d, e)
-                continue
-            if os.access(d, os.W_OK | os.X_OK):
-                self.dir = d
-                break
-            log.warning("cannot keep station slides in %s: not writable", d)
-        if self.dir is None:
-            log.error("no directory for station slides: none are kept")
+        d = data_dir / "logos"
+        try:
+            d.mkdir(parents=True, exist_ok=True)
+        except OSError as e:
+            log.error("cannot keep station slides in %s (%s): none are kept", d, e)
+            return
+        if os.access(d, os.W_OK | os.X_OK):
+            self.dir = d
+        else:
+            log.error("cannot keep station slides in %s (not writable): none are kept", d)
 
     @staticmethod
     def valid(sid: str) -> bool:

@@ -193,6 +193,26 @@ def test_the_installer_and_dawn_core_agree_on_the_line_for_dawns_data(tmp_path: 
         assert (units[0] / "var-lib-dawn.mount").exists() is installer, (place, installer)
 
 
+@pytest.mark.parametrize(("sep", "is_line"), [(" ", True), ("\t", True), ("\v", False), ("\f", False), ("\r", False), ("\x1c", False), ("\x1f", False),
+                                             ("\x85", False), ("\xa0", False), ("\u2028", False)])
+def test_the_installer_dawn_core_and_systemd_split_a_line_alike(tmp_path: Path, sep: str, is_line: bool) -> None:
+    """libmount (systemd's generator, mount) and awk split an fstab line at spaces and tabs only; dawn-core's
+    str.split() split at these others too, and saw a line for its data directory where neither of them did
+    (security review, round O)."""
+    from dawn_core.system.datadir import fstab_source
+    fstab = tmp_path / "fstab"
+    fstab.write_text(f"proc /proc proc defaults 0 0\nUUID=ab-cd{sep}/var/lib/dawn ext4 defaults,nofail 0 2\n")
+    assert (out("fstab_line_for", str(fstab), "/var/lib/dawn") != "") is is_line
+    assert (fstab_source("/var/lib/dawn", fstab) is not None) is is_line
+    if FSTAB_GENERATOR.is_file() and os.access(FSTAB_GENERATOR, os.X_OK):
+        units = [tmp_path / d for d in ("normal", "early", "late")]
+        for d in units:
+            d.mkdir()
+        subprocess.run([str(FSTAB_GENERATOR), *map(str, units)], capture_output=True, timeout=30,
+                       env={**os.environ, "SYSTEMD_FSTAB": str(fstab), "SYSTEMD_PROC_CMDLINE": "", "SYSTEMD_LOG_LEVEL": "emerg"})
+        assert (units[0] / "var-lib-dawn.mount").exists() is is_line
+
+
 def test_a_line_for_a_mount_point_takes_the_place_of_the_one_there(tmp_path: Path) -> None:
     fstab = tmp_path / "fstab"
     before = ("# /dev/sda1 /var/lib/dawn ext4 defaults 0 2\nproc /proc proc defaults 0 0\n/dev/sda1\t/var/lib/dawn\text4\tdefaults 0 2\n"
@@ -1188,6 +1208,8 @@ def test_a_uuid_on_two_disks_is_said_at_every_run_while_one_is_mounted(tmp_path:
     ("memory", "", "alarm engine alive, without its database as it should be (memory)", "it could not be read: no alarms are known"),
     ("ro", "", "alarm engine alive, without its database as it should be (ro)", "it could only be read: the alarms are read from it"),
     ("memory", "1", "alarm engine alive, without its database as it should be (memory)", None),  # Dawn's data away: said already
+    # the dawn user's process saying anything else, terminal escapes say (security review, round O): not printed
+    ("\x1b]52;c;ZXZpbA==\x07\x1b[1A\x1b[2Kmemory", "", "alarm engine alive, without its database as it should be (unknown)", "it could not be read: no alarms are known"),
 ])
 def test_the_end_of_the_run_says_when_dawn_core_runs_without_its_database(tmp_path: Path, database: str | None, said_already: str, line: str, warned: str | None) -> None:
     """dawn-core answering, with its alarm engine alive, is healthy; but one without its database (unreadable, or its
@@ -1200,6 +1222,7 @@ def test_the_end_of_the_run_says_when_dawn_core_runs_without_its_database(tmp_pa
     r = run_part(script, env)
     assert r.returncode == 0 and line in r.stdout, r.stdout
     assert f"warnings: {int(warned is not None)} failures: 0" in r.stdout, r.stdout
+    assert "\x1b" not in r.stdout and "\x07" not in r.stdout
     if warned:
         assert f"dawn-core runs, but not on its database in /var/lib/dawn as it should: {warned}" in r.stdout
         assert "Settings → Diagnostics → System → Database says why, and what to do" in r.stdout
@@ -1255,6 +1278,8 @@ def seed_disk(d: Path, names: list[str]) -> None:
     # is looked at; the options Dawn's own line has, and others like them, are not
     ("a directory in it", ["dawn.db"], "1 its line in /etc/fstab has X-mount.subdir=dawn, with which what is mounted there would not be the filesystem as this run looks at it"),
     ("further on the disk", ["dawn.db"], "1 its line in /etc/fstab has offset=1048576,sizelimit=8388608, with which"),
+    # ext4 then reads the root directory through a backup superblock's group descriptors (security review, round O)
+    ("a backup superblock", ["dawn.db"], "1 its line in /etc/fstab has sb=32768, with which"),
     ("other owners", ["dawn.db"], "1 its line in /etc/fstab has x-mount.Owner=dawn,X-mount.group=dawn,X-mount.mode=0777, with which"),
     ("an idmapped mount", ["dawn.db"], "1 its line in /etc/fstab has X-mount.idmap=/proc/1/ns/user, with which"),
     ("harmless options", ["dawn.db"], "0 mounted now, from DEV"),
@@ -1275,12 +1300,13 @@ def test_what_fstab_names_is_mounted_first_only_when_it_is_dawns_data(tmp_path: 
     fstab = tmp_path / "fstab"
     image = case in ("the image", "an image others can change")
     two = ("a uuid on two disks", "a partuuid on two disks")
-    refused = ("a directory in it", "further on the disk", "other owners", "an idmapped mount")
+    refused = ("a directory in it", "further on the disk", "a backup superblock", "other owners", "an idmapped mount")
     spec = {"by uuid": "UUID=abcd-1234", "a uuid on two disks": "UUID=abcd-1234", "a partuuid on two disks": "PARTUUID=0a1b2c3d-01",
             "a link to the disk": str(tmp_path / "by-id-usb-disk"), "a directory in it": "UUID=abcd-1234"}.get(case, str(dev))
     if case == "a link to the disk":
         (tmp_path / "by-id-usb-disk").symlink_to(dev)
     opts = {"a directory in it": "defaults,X-mount.subdir=dawn,nofail", "further on the disk": "offset=1048576,sizelimit=8388608,nofail",
+            "a backup superblock": "defaults,sb=32768,nofail",
             "other owners": "defaults,x-mount.Owner=dawn,X-mount.group=dawn,X-mount.mode=0777", "an idmapped mount": "X-mount.idmap=/proc/1/ns/user,nofail",
             "harmless options": "defaults,noatime,data=journal,nofail,x-systemd.device-timeout=30s,X-mount.mkdir,loop=/dev/loop5"}.get(
         case, f"{'loop,' if image else ''}defaults,nofail")
@@ -1513,8 +1539,11 @@ def test_the_main_flow_says_dawn_runs_without_its_data_while_its_disk_is_away() 
             'data until it is: it knows no alarms, stations or settings, and the face rings the next alarm it remembers') in flow
     assert '"$DATA_NOT_UP_FIX: that mounts it and starts Dawn on it. ($(sd_instead))"' in flow
     assert "Dawn runs on the copy on the SD card" not in text and "Dawn starts from it should" not in text
-    # a UUID or a label on two disks is said at every run, once the data step has done what it does
-    assert "\nadopt_copy\ncheck_data_fstab_line\ndata_spec_alone\n" in text and text.count("\ndata_spec_alone\n") == 1
+    # a UUID or a label on two disks is said at every run, once the data step has done what it does, and once Dawn runs
+    # again (blkid reads every disk: a slow or failing one would keep Dawn stopped meanwhile; security review, round O)
+    assert text.count("\ndata_spec_alone\n") == 1
+    chain = text[text.index("\nadopt_copy\ncheck_data_fstab_line\n"):]
+    assert chain.index("\nstart_after_data\n") < chain.index("\ndata_spec_alone\n") < chain.index("\nDATA_OWNED=")
 
 
 @pytest.mark.parametrize("others", ["", "/dev/sdc1"])
@@ -1678,6 +1707,8 @@ def test_the_lock_message_says_how_to_end_an_update_that_holds_it() -> None:
     ("old", "", ["FAIL dawn-core did not come up healthy on http://127.0.0.1:8080/api/health within 2 s: no alarm will ring until it does (its state and last log lines are above)"]),
     ("down", "dawn-dab", ["FAIL dawn-core did not come up healthy on http://127.0.0.1:8080/api/health within 2 s: no alarm will ring until it does (its state and last log lines are above)",
                           "WARN dawn-dab is not running (failed): there is no DAB radio. That is as it should be while no RTL-SDR stick is plugged in, or if welle-cli did not build"]),
+    # an answer with terminal escapes in it (the dawn user's process writes it): printed with them as "?"
+    ("escapes", "", ["FAIL dawn-core did not come up healthy on http://127.0.0.1:8080/api/health within 2 s: no alarm will ring until it does (its state and last log lines are above)"]),
 ])
 def test_only_dawn_core_not_coming_up_fails_the_run(health: str, inactive: str, want: list[str]) -> None:
     """The check at the end of a run, as install.sh has it, with curl, systemctl and journalctl stood in for: dawn-core
@@ -1686,7 +1717,8 @@ def test_only_dawn_core_not_coming_up_fails_the_run(health: str, inactive: str, 
     text = INSTALL.read_text()
     funcs = "".join(function_body(text, f) for f in ("health", "check_unit", "verify"))
     funcs += re.search(r"^show_unit\(\) .*\n", text, re.M).group(0)
-    bodies = {"ok": '{"alarms_alive": true, "version": "0.9.0"}', "old": '{"alarms_alive": true, "version": "0.8.0"}'}
+    bodies = {"ok": '{"alarms_alive": true, "version": "0.9.0"}', "old": '{"alarms_alive": true, "version": "0.8.0"}',
+              "escapes": '{"alarms_alive": true, "version": "0.8.0"}\x1b]52;c;ZXZpbA==\x07\x1b[1A\x1b[2K'}
     script = f"""set -Eeuo pipefail
 step() {{ :; }}; sleep() {{ :; }}; unit_known() {{ return 0; }}
 warn() {{ echo "WARN $1"; }}; fail_later() {{ echo "FAIL $1"; }}
@@ -1703,6 +1735,9 @@ verify
     assert r.returncode == 0, r.stderr
     assert [line for line in r.stdout.splitlines() if line.startswith(("WARN ", "FAIL "))] == want, r.stdout
     assert ("NOT HEALTHY" in r.stdout) == (health != "ok")
+    assert "\x1b" not in r.stdout and "\x07" not in r.stdout
+    if health == "escapes":
+        assert 'it answers, but not as version 0.9.0 with its alarm engine alive: {"alarms_alive": true, "version": "0.8.0"}?]52;c;ZXZpbA==??[1A?[2K' in r.stdout
 
 
 def test_what_root_installs_comes_from_the_tree_it_runs() -> None:
@@ -1921,6 +1956,9 @@ async def test_a_journalctl_that_takes_too_long_is_read_to_its_end_and_not_left_
         assert len(started) == 1 and len(router_system._journal_late) == 1
         assert await asyncio.wait_for(started[0].wait(), 15) == 0  # it ends: it used to stay blocked on the pipe for ever
         await asyncio.wait_for(asyncio.gather(*router_system._journal_late), 5)
+        # gather() finishes at once for a task that is done already (Python 3.12 and later), before that task's own
+        # done callbacks (the discard) have run: they run at the loop's next turn
+        await asyncio.sleep(0)
         assert not router_system._journal_late
     finally:
         for p in started:

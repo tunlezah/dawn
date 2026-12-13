@@ -19,6 +19,11 @@ from pathlib import Path
 FSTAB = Path("/etc/fstab")
 MOUNTINFO = Path("/proc/self/mountinfo")
 _OCTAL = re.compile(r"\\([0-7]{3})")  # fstab and mountinfo write a space as \040, a tab as \011, a backslash as \134
+# Fields are split where the kernel (mountinfo: at single spaces, lines at newlines) and libmount (fstab: at spaces and
+# tabs) split them, and nowhere else: str.split() also splits at characters the kernel writes as they are (\x1c-\x1f,
+# \v, \f, \r, U+0085, U+00A0, U+2028), with which a mount anyone may make (FUSE) could read as one at the data
+# directory (security review, round O)
+_FSTAB_FIELDS = re.compile(r"[ \t]+")
 
 
 def _unescape(s: str) -> str:
@@ -40,12 +45,12 @@ def _place(s: str) -> str:
 def fstab_source(path: str | Path, fstab: Path | None = None) -> str | None:
     """What /etc/fstab mounts at `path` (the first field of its line, as written), or None: no line, or no file."""
     try:
-        lines = (fstab or FSTAB).read_text(errors="replace").splitlines()
+        lines = (fstab or FSTAB).read_text(errors="replace").split("\n")
     except OSError:
         return None
     want = _place(str(path))
     for raw in lines:
-        fields = raw.split()
+        fields = _FSTAB_FIELDS.split(raw.strip(" \t"))
         if len(fields) < 2 or fields[0].startswith("#"):
             continue
         if _place(_unescape(fields[1])) == want:
@@ -58,11 +63,11 @@ def is_mounted(path: str | Path, mountinfo: Path | None = None) -> bool:
     device numbers (os.path.ismount) misses. Without /proc, os.path.ismount is all there is."""
     real = os.path.realpath(path)
     try:
-        lines = (mountinfo or MOUNTINFO).read_text(errors="replace").splitlines()
+        lines = (mountinfo or MOUNTINFO).read_text(errors="replace").split("\n")
     except OSError:
         return os.path.ismount(real)
     for line in lines:
-        fields = line.split()
+        fields = line.split(" ")
         if len(fields) > 4 and _unescape(fields[4]) == real:
             return True
     return False

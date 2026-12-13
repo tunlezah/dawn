@@ -93,7 +93,7 @@ end it still restarts Dawn's services and the ones around them, as every run did
   the very device that was looked at, not what the line finds once more. A UUID or a label (`UUID=`, `LABEL=`,
   `PARTUUID=`, `PARTLABEL=`) that more than one disk carries is not mounted at all, and an image only when nobody but
   root could have written it; nor is anything, when the line has an option with which mount would put something
-  other there than what was looked at (`offset=`, `sizelimit=`, `X-mount.subdir=`, `X-mount.idmap=`,
+  other there than what was looked at (`offset=`, `sizelimit=`, `sb=`, `X-mount.subdir=`, `X-mount.idmap=`,
   `X-mount.owner=`, `X-mount.group=`, `X-mount.mode=`): the warning says to take it out, or, to keep it, to reboot,
   after which what is mounted there is looked at as it is.
   If Dawn ran on the copy on the SD card while the disk was away (its line taken out of `/etc/fstab`, or, before
@@ -186,8 +186,10 @@ end it still restarts Dawn's services and the ones around them, as every run did
   writes) or not the `dawn` user's (the top of a fresh disk, or the SD card's directory an earlier install left
   root's): systemd started it again every 2 s, with no face. It runs on an empty database, the face rings the next
   alarm it remembers, and the face and *Diagnostics → System → Database* say what is wrong with the directory and
-  to run the installer again; station slides go to the runtime directory, and with that one unusable too, a private
-  temporary one. Database errors are shown in the driver's own words, without SQLAlchemy's link.
+  to run the installer again. No station slides are kept meanwhile (the station's monogram stands in: not in the
+  runtime directory, which is in memory), and the runtime directory is a private temporary one when neither the
+  configured one nor `run/` in the data directory can be used. Database errors are shown in the driver's own words,
+  without SQLAlchemy's link.
 - The empty in-memory database that stands in for one that cannot be read was a different one, empty and without
   tables, in every thread but the first: Diagnostics' DAB and system checks failed ("no such table"), and its
   history was written into nothing. It is one connection now, used by one thread at a time (shared without that,
@@ -271,6 +273,11 @@ value in `config.yaml` could make the root-run installer and updater do. What it
   run until the unit's 45-minute limit.
 - The advice for a web UI that cannot be built on the Pi named a fixed path in `/tmp`, where another user could have
   put a directory of their own first; it is `make deploy` from another computer now.
+- The end of a run prints, of dawn-core's answer (dawn-core runs as `dawn`), only the words it may say there, and
+  anything else with its control characters as `?`: no terminal escapes reach root's terminal or the install log.
+  dawn-core splits `/etc/fstab` and its mount table only where libmount and the kernel do, so that no mount anyone
+  may make (with FUSE) reads as one at `/var/lib/dawn`; and it keeps no station slides in memory (`/run`) when its
+  data directory cannot be written: a transmitter in range, with slides for ever new services, would fill it.
 
 Not changed, and the largest risk that remains: root runs `/opt/dawn/deploy/install.sh` (by hand and from *Update
 now*), and the `dawn` user owns `/opt/dawn`, as it always has. Code running as `dawn` can therefore change what root
