@@ -34,20 +34,23 @@ class DawnContext:
         self.sim = is_sim()
         self.store = StateStore(tz=self.config.general.timezone)
         self.data_dir = self._data_dir()
-        # Dawn's data on a disk that /etc/fstab names and that is not mounted: the copy on the SD card under it is read,
-        # not written (db/engine.py), and the face keeps its own memory of the next alarm (alarms/service.py)
+        # Dawn's data on a disk that /etc/fstab names and that is not mounted: a copy of the SD card's copy under it is
+        # worked on, in the runtime directory (db/engine.py), and the face keeps its own memory of the next alarm
+        # (alarms/service.py)
         self.data_away = data_away(self.data_dir)
         self.runtime_dir = self._runtime_dir()
-        self.db = Database(self.data_dir / "dawn.db", away=self.data_away)
+        self.db = Database(self.data_dir / "dawn.db", away=self.data_away, work_dir=self._away_dir() if self.data_away else None)
         self.registry = ServiceRegistry()
         self.liveness = Liveness()  # the loops inside dawn-core (liveness.py); checked on every heartbeat
         self.last_activity = time.monotonic()  # someone used the clock (controls, a write to the API): cool mode waits
         self.store.on_beat = lambda: self.liveness.beat("state-pump")
         self.store.on_restart = lambda task: self.liveness.task("state-pump", task)
         self.ws_hub: Any = None  # api.ws.WsHub, set by the app (Diagnostics lists the connected clients)
+        self.auth_secret: str | None = None  # sessions' secret while the database cannot be written (api/auth.py)
         self.store.state.system.sim = self.sim
         self.store.state.system.config_error = cfg_mgr.last_error  # a file that only partly validated at start
         self.store.state.system.storage_error = None if self.db.mode == "rw" else (self.db.open_error or "its database cannot be written")
+        self.store.state.system.storage_lasts = None if self.db.mode == "rw" else self.db.keeps
         self.cfg_mgr.on_change(self._on_config)
         self.cfg_mgr.on_error(self._on_config_error)
 
@@ -86,6 +89,17 @@ class DawnContext:
         q = Path(tempfile.mkdtemp(prefix="dawn-core-"))
         log.error("the runtime directory is %s", q)
         return q
+
+    def _away_dir(self) -> Path:
+        """Where the copy of the SD card's copy is worked on while Dawn's data disk is away: the runtime directory (in
+        memory on a Pi, /run/dawn, kept until it restarts, and across restarts of dawn-core), not one in the data
+        directory, which is the SD card's then; a private temporary directory in that case."""
+        rt = self.runtime_dir.resolve()
+        if rt == self.data_dir.resolve() or self.data_dir.resolve() in rt.parents:
+            d = Path(tempfile.mkdtemp(prefix="dawn-core-away-"))
+            log.error("the copy of Dawn's data is worked on in %s (the runtime directory is in the data directory)", d)
+            return d
+        return rt / "away"
 
     def note_activity(self) -> None:
         """A touch, the controls, a change from the web: cool mode (power/) ends at once and waits idle_after_s."""

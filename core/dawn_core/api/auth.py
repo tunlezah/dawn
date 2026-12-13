@@ -10,7 +10,9 @@ say so in a header (`is_local`).
 
 A session is the expiry time signed with a key made of a random secret and the PIN, so a new PIN signs every
 session out; the secret is also replaced when the PIN changes, so going back to an earlier PIN does not bring that
-PIN's sessions back.
+PIN's sessions back. While the database cannot be written (Dawn's data disk away, and the SD card's old copy read;
+or a card gone read-only), the secret is one of this process's own, kept in memory: the copy's is as old as the copy,
+and would sign again sessions ended on the disk since, and a copy without one could not be given one.
 """
 
 from __future__ import annotations
@@ -48,6 +50,12 @@ def is_local(conn: HTTPConnection) -> bool:
 
 
 def _secret(ctx: DawnContext) -> str:
+    if ctx.db.mode != "rw":
+        # (security review, round Q: a session revoked on the disk was good again with the disk away, and a copy with
+        # no secret made every login fail)
+        if not getattr(ctx, "auth_secret", None):
+            ctx.auth_secret = secrets.token_hex(32)
+        return ctx.auth_secret
     s = ctx.db.get("auth.secret")
     if not s:
         s = secrets.token_hex(32)
@@ -84,7 +92,10 @@ def check_token(ctx: DawnContext, token: str | None) -> bool:
 def install_auth(app: FastAPI, ctx: DawnContext) -> None:
     def new_pin_new_secret(old: DawnConfig, new: DawnConfig) -> None:
         if old.web.auth.pin != new.web.auth.pin:
-            ctx.db.set("auth.secret", secrets.token_hex(32))
+            if ctx.db.mode != "rw":
+                ctx.auth_secret = secrets.token_hex(32)
+            else:
+                ctx.db.set("auth.secret", secrets.token_hex(32))
 
     ctx.cfg_mgr.on_change(new_pin_new_secret)
 

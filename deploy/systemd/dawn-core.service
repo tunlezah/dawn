@@ -2,8 +2,8 @@
 Description=Dawn core (state, alarms, audio arbiter, API)
 Documentation=https://github.com/tunlezah/dawn
 # Dawn's data, when it is on a partition of its own (a line in /etc/fstab, with nofail): waited for at boot, up to that
-# line's device timeout, but not required. Without it dawn-core starts all the same, on the old copy on the SD card
-# under the mount point, read and not written while the line names a disk there (dawn_core/system/datadir.py): its
+# line's device timeout, but not required. Without it dawn-core starts all the same, on a copy of the old copy on the
+# SD card under the mount point, made in memory, while the line names a disk there (dawn_core/system/datadir.py): its
 # alarms ring as they were. Nothing here has systemd mount whatever the line finds, or hand it to the dawn user (see
 # StateDirectory= below)
 After=network.target chrony.service bluetooth.service user@@UID@.service var-lib-dawn.mount

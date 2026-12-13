@@ -1,6 +1,6 @@
 // The face's backup alarm logic, without a browser (src/face/backup.ts).
 import { test, expect } from '@playwright/test';
-import { LOCAL_AFTER_MS, LOCAL_MAX_MS, hear, owedRing, type Heard } from '../src/face/backup';
+import { LOCAL_AFTER_MS, LOCAL_MAX_MS, hear, owedRing, rungByCore, type Heard } from '../src/face/backup';
 import { EMPTY_STATE } from '../src/shared/types';
 
 const T = Date.parse('2026-10-07T06:30:00+11:00');
@@ -57,4 +57,21 @@ test('a ring stops at the end core gave it, snoozed or not', () => {
   expect(owedRing(late, Date.parse('2026-10-07T07:34:00+11:00') + LOCAL_AFTER_MS, [])).toBeNull(); // the snooze outlasts the hour
   const old: Heard = { next: null, ring: { label: 'Work', started: next.at, snoozedUntil: null }, at: T + 60_000 }; // from an older core
   expect(owedRing(old, T + LOCAL_MAX_MS, [])).toBeNull();
+});
+
+test('an occurrence core rang is not rung again by the face, while core is degraded too', () => {
+  // the sceptic, round Q: core on the SD card's old copy (degraded all the while) rang alarm 1 at 06:30 and it was
+  // stopped at 06:30:20; at 06:30:45 the face, which had heard of the same occurrence, rang it again
+  const heard: Heard = { next, ring: null, at: T - 3_600_000 };
+  const ringing = { kind: 'alarm' as const, alarm_id: 1, label: 'Work', started_at: '2026-10-07T06:30:02+11:00', snoozed_until: null, snooze_count: 0,
+    source: 'chime:gentle_bell', fallback: false, tier: 'source' as const, fallback_reason: null, audible: true, face_beep: false, volume_target: 70, ends_at: null };
+  const s = { ...EMPTY_STATE, alarms: { ...EMPTY_STATE.alarms, degraded: true, ringing } };
+  const key = rungByCore(heard, s);
+  expect(key).toBe(`alarm:1:${next.at}`);
+  expect(owedRing(heard, T + LOCAL_AFTER_MS, [key!])).toBeNull();
+  // another alarm, another time, or no ring: nothing
+  expect(rungByCore(heard, { ...s, alarms: { ...s.alarms, ringing: { ...ringing, alarm_id: 2 } } })).toBeNull();
+  expect(rungByCore(heard, { ...s, alarms: { ...s.alarms, ringing: { ...ringing, started_at: '2026-10-06T06:30:02+11:00' } } })).toBeNull();
+  expect(rungByCore(heard, { ...s, alarms: { ...s.alarms, ringing: null } })).toBeNull();
+  expect(rungByCore(heard, { ...s, alarms: { ...s.alarms, ringing: { ...ringing, kind: 'nap' as const } } })).toBeNull();
 });

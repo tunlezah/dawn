@@ -12,11 +12,13 @@ from pathlib import Path
 
 import pytest
 from httpx import ASGITransport, AsyncClient
+from sqlmodel import select
 
 from dawn_core.app import create_app
 from dawn_core.config import ConfigManager
 from dawn_core.dab.logos import LogoCache
 from dawn_core.db import Database
+from dawn_core.db.models import AlarmRow
 from dawn_core.system import datadir
 
 FSTAB = """\
@@ -130,36 +132,80 @@ def seed_sd_copy(path: Path) -> bytes:
     return path.read_bytes()
 
 
-def test_the_sd_cards_copy_is_read_and_not_written_while_the_data_disk_is_away(tmp_path: Path) -> None:
-    """The owner's choice after the sceptic's round-O review: with the disk away, the alarms of the SD card's old copy
-    ring (rather than none but the face's one remembered alarm, once, and on a clock without a panel, none), and
-    nothing is written to it (what was set meanwhile would be hidden under the disk once it is back)."""
-    p = tmp_path / "dawn.db"
-    before = seed_sd_copy(p)
-    away = "its data disk (UUID=x) is not mounted"
-    db = Database(p, away=away)
-    assert db.mode == "ro" and not db.degraded and db.away == away and not db.stale
-    assert db.open_error == f"{away}: the copy on the SD card under it, as old as the day the data moved off the card, is read, not written"
-    assert db.get("audio.volume") == 77  # the old copy's
-    assert db.try_set("audio.volume", 40) is False and db.write_errors == 1  # nothing is written
+def wal_only_copy(sd: Path) -> dict[str, bytes]:
+    """What a dawn-core stopped with SIGTERM leaves (the sceptic, round Q): dawn.db a page or so, every table and row
+    only in its -wal (SQLite moves the log into the file at 1000 pages, hours of an idle clock). Made so: a database
+    written and left open, its files copied as they are then."""
+    import shutil
+    import sqlite3
+
+    live = tmp = sd.parent / "live"
+    tmp.mkdir()
+    db = Database(tmp / "dawn.db")
+    db.set("audio.volume", 33)
+    c = sqlite3.connect(tmp / "dawn.db")
+    c.execute("insert into alarm (label, enabled, time, repeat, days, skip_public_holidays, source, volume, ramp_seconds, snooze_minutes,"
+              " fallback_after_s, max_ring_minutes, skip_next, light_wake, light_wake_minutes, created_at, updated_at)"
+              " values ('only in the wal', 1, '06:45', 'daily', '', 0, 'chime:gentle_bell', 30, 60, 9, 15, 60, 0, 0, 10, '2026-01-01 00:00:00', '2026-01-01 00:00:00')")
+    c.commit()
+    sd.mkdir(exist_ok=True)
+    for f in live.iterdir():
+        shutil.copyfile(f, sd / f.name)
+    c.close()
     db.engine.dispose()
-    assert p.read_bytes() == before and not Path(f"{p}-wal").exists() and not Path(f"{p}-shm").exists()
-    # a write-ahead log beside it, which an immutable open does not read: said
-    Path(f"{p}-wal").write_bytes(b"\0" * 64)
-    db = Database(p, away=away)
-    assert db.mode == "ro" and db.stale and "its write-ahead log is not read" in db.open_error
-    Path(f"{p}-wal").unlink()
-    # no copy there (a first install straight onto a disk), or none that can be read: nothing is known, nothing made
+    with sqlite3.connect(f"file:{sd / 'dawn.db'}?mode=ro&immutable=1", uri=True) as ro:  # dawn.db alone: no tables at all
+        assert ro.execute("select name from sqlite_master").fetchall() == []
+    return {f.name: f.read_bytes() for f in sd.iterdir()}
+
+
+def test_the_sd_cards_copy_is_worked_on_in_a_copy_while_the_data_disk_is_away(tmp_path: Path) -> None:
+    """The owner's choices after the sceptic's rounds O and Q: with the disk away, the SD card's old copy rings its
+    alarms, and what is changed lasts until the disk is back. It is copied, with its -wal (round Q: an immutable read
+    of dawn.db alone saw no tables at all after a stop), into the runtime directory, and worked on there; nothing on the
+    SD card is written; within a boot the same copy is worked on again (round Q: a stopped alarm rang again)."""
+    sd, run = tmp_path / "sd", tmp_path / "run" / "away"
+    files = wal_only_copy(sd)
+    away = "its data disk (UUID=x) is not mounted"
+    db = Database(sd / "dawn.db", away=away, work_dir=run)
+    assert db.mode == "away" and not db.degraded and db.away == away and db.work_path == run / "dawn.db"
+    assert db.open_error == f"{away}: Dawn runs on a copy of the copy on the SD card under it, as old as the day the data moved off the card"
+    assert db.keeps == "until Dawn's data disk is back, or the Pi restarts"
+    assert db.get("audio.volume") == 33  # from the -wal
+    with db.session() as s:
+        assert [r.label for r in s.exec(select(AlarmRow)).all()] == ["only in the wal"]
+    db.set("audio.volume", 40)  # changes work, on the copy
+    db.engine.dispose()
+    assert {f.name: f.read_bytes() for f in sd.iterdir()} == files  # not a byte of the SD card's files changed, none made
+    # dawn-core started again in the same boot: the same copy, with what was changed
+    db = Database(sd / "dawn.db", away=away, work_dir=run)
+    assert db.mode == "away" and db.get("audio.volume") == 40
+    db.engine.dispose()
+    # the SD card's copy changed since (Dawn ran on it, the line taken out, and put back): copied again
+    (sd / "dawn.db-wal").write_bytes((sd / "dawn.db-wal").read_bytes())
+    os.utime(sd / "dawn.db-wal", (2_000_000_000, 2_000_000_000))
+    db = Database(sd / "dawn.db", away=away, work_dir=run)
+    assert db.get("audio.volume") == 33
+    db.engine.dispose()
+    # no copy there (a first install straight onto a disk): nothing is known, nothing made
     empty = tmp_path / "none"
     empty.mkdir()
-    db = Database(empty / "dawn.db", away=away)
+    db = Database(empty / "dawn.db", away=away, work_dir=tmp_path / "run2")
     assert db.mode == "memory" and db.degraded and db.open_error == f"{away}; there is no copy of Dawn's database on the SD card under it"
-    assert list(empty.iterdir()) == []
+    assert db.keeps == "until Dawn restarts" and list(empty.iterdir()) == []
+    # one that cannot be read, and ones that open and are not Dawn's (an empty file, another program's database):
+    # nothing is known, and said why (the sceptic, round Q: a garbage file was taken for a copy whose alarms ring)
+    import sqlite3
+
     (empty / "dawn.db").write_bytes(b"not a database" * 50)
-    db = Database(empty / "dawn.db", away=away)
-    assert db.mode in ("ro", "memory")
-    if db.mode == "memory":
-        assert db.open_error.startswith(f"{away}; the copy on the SD card under it cannot be read (")
+    db = Database(empty / "dawn.db", away=away, work_dir=tmp_path / "run3")
+    assert db.mode == "memory" and db.open_error.startswith(f"{away}; the copy on the SD card under it cannot be read (DatabaseError: "), db.open_error
+    for name, make in (("empty", lambda f: f.write_bytes(b"")), ("another's", lambda f: sqlite3.connect(f).execute("create table notes(x)").connection.commit())):
+        f = tmp_path / name / "dawn.db"
+        f.parent.mkdir()
+        make(f)
+        db = Database(f, away=away, work_dir=tmp_path / name / "run")
+        assert db.mode == "memory" and db.open_error.startswith(f"{away}; the copy on the SD card under it is not Dawn's database ("), (name, db.open_error)
+        assert db.get("audio.volume") is None  # memory: the tables are there, and empty
 
 
 def test_station_slides_are_not_kept_when_the_data_directory_cannot_be_written(tmp_path: Path, monkeypatch) -> None:
@@ -183,6 +229,25 @@ def test_station_slides_are_not_kept_when_the_data_directory_cannot_be_written(t
     cache = LogoCache(tmp_path / "ok")
     assert cache.dir == tmp_path / "ok" / "logos"
     assert cache.store("c221", b"\x89PNG...", "image/png") == tmp_path / "ok" / "logos" / "c221.png" and cache.path_for("c221")
+
+
+def test_the_station_slides_kept_are_bounded(tmp_path: Path, monkeypatch) -> None:
+    """Security review, round Q: a transmitter in range, with slides for ever new service ids, or large ones, could
+    fill the SD card's root filesystem (where <data>/logos is without a data disk). At most MAX_SLIDES services keep a
+    slide, the oldest going first, and none larger than any DAB slideshow sends."""
+    from dawn_core.dab import logos
+
+    monkeypatch.setattr(logos, "MAX_SLIDES", 5)
+    cache = LogoCache(tmp_path / "data")
+    for i in range(8):
+        assert cache.store(f"c{i:03x}", b"\x89PNG" + bytes([i]), "image/png") is not None
+        os.utime(cache.dir / f"c{i:03x}.png", (1_000_000 + i, 1_000_000 + i))
+    kept = sorted(f.name for f in cache.dir.iterdir())
+    assert kept == ["c003.png", "c004.png", "c005.png", "c006.png", "c007.png"], kept
+    # a new slide for a service that has one takes nothing else's place
+    assert cache.store("c004", b"\x89PNG new", "image/png") and len(list(cache.dir.iterdir())) == 5
+    assert cache.store("c4ff", b"x" * (logos.MAX_SLIDE_BYTES + 1), "image/png") is None and cache.path_for("c4ff") is None
+    assert len(list(cache.dir.iterdir())) == 5
 
 
 @pytest.fixture()
@@ -246,28 +311,69 @@ def away_setup(tmp_path: Path, monkeypatch, copy: bool = True) -> tuple[Path, Pa
     return data, fstab, mi, before
 
 
-async def test_dawn_core_rings_the_old_copy_read_only_while_its_disk_is_away(tmp_config: Path, tmp_path: Path, monkeypatch) -> None:
-    """The owner's choice after the sceptic's round-O review (F5): with the disk away, Dawn rings the alarms of the SD
-    card's old copy, read and not written, and the face its own remembered alarm too (alarms.degraded); everything that
-    says so says what rings."""
+async def test_dawn_core_rings_the_old_copy_and_takes_changes_while_its_disk_is_away(tmp_config: Path, tmp_path: Path, monkeypatch) -> None:
+    """The owner's choices after the sceptic's rounds O and Q (F5, F2): with the disk away, Dawn rings the alarms of the
+    SD card's old copy (a copy of it, made in memory), and the face its own remembered alarm too (alarms.degraded);
+    what is changed (an old alarm switched off, a new one) lasts until the disk is back or the Pi restarts, and nothing
+    on the SD card is written; everything that says so says what rings, and how long changes last."""
     data, fstab, mi, before = away_setup(tmp_path, monkeypatch)
+    # the database's files (the services' own files, dab.env and the like, are written there all the same: a known limit)
+    files = {f.name: f.read_bytes() for f in data.iterdir() if f.name.startswith("dawn.db")}
     # the disk is mounted while dawn-core runs (by hand, or late at boot): it is used once dawn-core starts again
     disk_comes = lambda: mi.write_text(MOUNTINFO + f"70 22 8:1 / {data} rw,nosuid,nodev shared:40 - ext4 /dev/sda1 rw\n")  # noqa: E731
-    health, state, ctx, (away, back) = await started(tmp_config, diag=2, between=disk_comes)
-    assert health["ok"] and ctx.db.mode == "ro" and ctx.data_away and health["database"] == "ro"
-    assert [a["label"] for a in state["alarms"]["items"]] == ["old copy 1"] and state["alarms"]["next"]["label"] == "old copy 1"
-    assert state["alarms"]["degraded"]  # the face keeps the next alarm it heard of before, and rings it too
-    assert state["alarms"]["degraded_reason"] == (f"its data disk, UUID=feed-0001, was not mounted at {data} when dawn-core started: the copy on "
-                                                  "the SD card under it, as old as the day the data moved off the card, is read, not written")
-    assert state["system"]["storage_error"] == state["alarms"]["degraded_reason"]
-    assert (data / "dawn.db").read_bytes() == before and not (data / "dawn.db-wal").exists() and not (data / "dawn.db-shm").exists()
-    # Diagnostics says what rings, and what to do
-    assert away["status"] == "fail" and "it was not mounted when dawn-core started. Until it is, dawn-core runs on the copy of its database" in away["detail"]
-    assert "read and not written: its alarms ring as they were that day (one deleted since can ring, one added since does not)" in away["detail"]
-    assert away["hint"].startswith("The face also rings the next alarm it remembers, where there is a panel. Connect the disk and reboot")
-    assert f"To run Dawn on the copy on the SD card and change it, take the line for {data} out of /etc/fstab (keep it, to put it back) and reboot" in away["hint"]
-    assert back["status"] == "fail" and "and is now; dawn-core still runs on the copy of its database on the SD card" in back["detail"]
-    assert "sudo systemctl restart dawn-core" in back["hint"]
+    app = create_app(ConfigManager(tmp_config, poll_s=10))
+    async with app.router.lifespan_context(app):
+        ctx = app.state.ctx
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test", headers={"X-Dawn-Client": "1"}) as c:
+            health, state = (await c.get("/api/health")).json(), (await c.get("/api/state")).json()
+            assert health["ok"] and ctx.db.mode == "away" and ctx.data_away and health["database"] == "away"
+            assert [a["label"] for a in state["alarms"]["items"]] == ["old copy 1"] and state["alarms"]["next"]["label"] == "old copy 1"
+            assert state["alarms"]["degraded"]  # the face keeps the next alarm it heard of before, and rings it too
+            reason = (f"its data disk, UUID=feed-0001, was not mounted at {data} when dawn-core started: Dawn runs on a copy of the copy on the SD "
+                      "card under it, as old as the day the data moved off the card")
+            assert state["alarms"]["degraded_reason"] == reason and state["system"]["storage_error"] == reason
+            assert state["system"]["storage_lasts"] == "until Dawn's data disk is back, or the Pi restarts"
+            # changes work (the sceptic, round Q: each was a 500): the old alarm switched off, a new one set
+            old = (await c.get("/api/alarms")).json()[0]
+            r = await c.put(f"/api/alarms/{old['id']}", json={**{k: old[k] for k in ("label", "time", "repeat", "days", "source")}, "enabled": False},
+                            headers={"If-Match": old["version"]})
+            assert r.status_code == 200 and r.json()["enabled"] is False, r.text
+            assert (await c.post("/api/alarms", json={"label": "set while away", "time": "07:15"})).status_code == 201
+            assert sorted(a["label"] for a in (await c.get("/api/alarms")).json()) == ["old copy 1", "set while away"]
+            diag = await c.post("/api/diag/run")
+            assert diag.status_code == 200, diag.text
+            checks = {x["id"]: x for x in diag.json()["checks"]}
+            away = checks["system.database"]
+            assert away["status"] == "fail" and "it was not mounted when dawn-core started. Until it is, dawn-core runs on a copy of the copy of its database" in away["detail"]
+            assert "its alarms ring as they were that day (one deleted since can ring: switch it off, skip it or delete it, here or on the face" in away["detail"]
+            assert "what is changed now lasts until the disk is back or the Pi restarts (neither the SD card nor the disk is written)" in away["detail"]
+            assert away["hint"].startswith("The face also rings the next alarm it remembers, where there is a panel. Connect the disk and reboot")
+            assert "system.db_writes" not in checks and not any("Could not run" in x.get("detail", "") for x in checks.values())  # it all runs
+            disk_comes()
+            back = {x["id"]: x for x in (await c.post("/api/diag/run")).json()["checks"]}["system.database"]
+            assert "and is now; dawn-core still runs on a copy of the copy of its database" in back["detail"] and "sudo systemctl restart dawn-core" in back["hint"]
+    assert {f.name: f.read_bytes() for f in data.iterdir() if f.name.startswith("dawn.db")} == files and (data / "dawn.db").read_bytes() == before
+
+
+async def test_diagnostics_collects_a_connected_disk_and_what_is_wrong_with_the_directory(tmp_config: Path, tmp_path: Path, monkeypatch) -> None:
+    """The sceptic, round Q (F7): with collect() never asking whether the away disk is connected, nor taking the kind
+    of the directory's problem, every test passed (checks() alone was tested, with facts handed to it). Asked here of a
+    dawn-core that runs: the disk connected (udev's link stood in for), and storage gone read-only."""
+    data, _, _, _ = away_setup(tmp_path, monkeypatch)
+    monkeypatch.setattr(datadir, "_is_block", lambda p: p == "/dev/disk/by-uuid/feed-0001")
+    app = create_app(ConfigManager(tmp_config, poll_s=10))
+    async with app.router.lifespan_context(app):
+        ctx = app.state.ctx
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test", headers={"X-Dawn-Client": "1"}) as c:
+            db = {x["id"]: x for x in (await c.post("/api/diag/run")).json()["checks"]}["system.database"]
+            assert "although it is connected (/dev/disk/by-uuid/feed-0001)" in db["detail"]
+            assert "sudo e2fsck -f /dev/disk/by-uuid/feed-0001 mends what it can" in db["hint"]
+            # what engine.py found wrong with the directory reaches the hint (storage gone read-only: not the installer's)
+            ctx.data_away = None
+            ctx.db.mode, ctx.db.open_error = "memory", f"the data directory {data} is on storage that is read-only"
+            ctx.db.dir_problem, ctx.db.dir_kind = ctx.db.open_error, "read_only"
+            db = {x["id"]: x for x in (await c.post("/api/diag/run")).json()["checks"]}["system.database"]
+            assert "The storage it is on has gone read-only" in db["hint"] and "installer cannot change that" in db["hint"], db["hint"]
 
 
 async def test_with_no_copy_on_the_sd_card_only_the_face_rings_and_that_is_said(tmp_config: Path, tmp_path: Path, monkeypatch) -> None:
@@ -277,7 +383,8 @@ async def test_with_no_copy_on_the_sd_card_only_the_face_rings_and_that_is_said(
     health, state, ctx, (away,) = await started(tmp_config, diag=1)
     assert ctx.db.mode == "memory" and state["alarms"]["degraded"] and not state["alarms"]["items"]
     assert "there is no copy of Dawn's database on the SD card under it" in state["system"]["storage_error"]
-    assert "an empty in-memory database, with no copy on the SD card under it to read" in away["detail"]
+    assert "an empty in-memory database, with no copy on the SD card under it that it can use" in away["detail"]
+    assert state["system"]["storage_lasts"] == "until Dawn restarts"
     assert away["hint"].startswith("Only the face rings, the next alarm it remembers, once, and only where there is a panel: a clock without one rings nothing.")
     assert not (data / "dawn.db").exists()
 
@@ -288,10 +395,59 @@ async def test_the_line_taken_out_while_the_disk_is_away_is_not_said_to_be_the_d
     data, fstab, _, _ = away_setup(tmp_path, monkeypatch)
     line_out = lambda: fstab.write_text(FSTAB)  # noqa: E731
     _, _, ctx, (away, gone) = await started(tmp_config, diag=2, between=line_out)
-    assert ctx.db.mode == "ro" and ctx.data_away and away["status"] == "fail" and "read and not written" in away["detail"]
+    assert ctx.db.mode == "away" and ctx.data_away and away["status"] == "fail" and "runs on a copy of the copy of its database" in away["detail"]
     assert gone["status"] == "fail" and "/etc/fstab no longer names it" in gone["detail"] and "is now" not in gone["detail"]
     assert "To run Dawn on the copy on the SD card, and change it" in gone["hint"] and "sudo systemctl restart dawn-core" in gone["hint"]
     assert "Start dawn-core again to use the disk" not in gone["hint"]
+
+
+async def test_sessions_while_the_disk_is_away_are_signed_with_a_secret_of_this_dawn_cores_own(tmp_config: Path, tmp_path: Path, monkeypatch) -> None:
+    """Security review, round Q: with the disk away, sessions were signed with the SD card's copy's auth.secret, as old
+    as the copy, so a session ended on the disk since (a PIN changed and back) was good again; and a copy with none
+    made every login fail (500: the secret could not be written). A secret of this process's own signs them then."""
+    import hashlib
+    import hmac
+    import time
+
+    import yaml
+
+    data, _, _, _ = away_setup(tmp_path, monkeypatch, copy=False)
+    old = Database(data / "dawn.db")
+    old.set("auth.secret", "s0-the-copys-own")
+    old.engine.dispose()
+    for extra in ("-wal", "-shm"):
+        Path(f"{data / 'dawn.db'}{extra}").unlink(missing_ok=True)
+    cfg = yaml.safe_load(tmp_config.read_text())
+    cfg.setdefault("web", {}).setdefault("auth", {})["pin"] = "1234"
+    tmp_config.write_text(yaml.safe_dump(cfg))
+    app = create_app(ConfigManager(tmp_config, poll_s=10))
+    async with app.router.lifespan_context(app):
+        ctx = app.state.ctx
+        assert ctx.db.mode == "away"
+        phone = AsyncClient(transport=ASGITransport(app=app, client=("192.168.1.50", 50000)), base_url="http://test", headers={"X-Dawn-Client": "1"})
+        async with phone as c:
+            # a session the copy's secret signed (from Dawn on the card, or an earlier time away) is no session now
+            exp = str(int(time.time()) + 3600)
+            old_token = f"{exp}.{hmac.new(b's0-the-copys-own|1234', exp.encode(), hashlib.sha256).hexdigest()}"
+            c.cookies.set("dawn_session", old_token)
+            assert (await c.get("/api/state")).status_code == 401
+            c.cookies.clear()
+            r = await c.post("/api/auth/login", json={"pin": "1234"})
+            assert r.status_code == 200, r.text
+            assert (await c.get("/api/state")).status_code == 200
+            assert ctx.auth_secret and ctx.auth_secret != "s0-the-copys-own" and ctx.db.get("auth.secret") == "s0-the-copys-own"
+            # a new PIN gives a new secret, here too: the session made under the old one ends
+            before = ctx.auth_secret
+            await ctx.cfg_mgr.update({"web": {"auth": {"pin": "4321"}}})
+            assert ctx.auth_secret != before and (await c.get("/api/state")).status_code == 401
+    # a copy with no secret in it: the login works all the same (it was 500)
+    (data / "dawn.db").unlink()
+    away_setup(tmp_path, monkeypatch)
+    app = create_app(ConfigManager(tmp_config, poll_s=10))
+    async with app.router.lifespan_context(app):
+        assert app.state.ctx.db.mode == "away" and app.state.ctx.db.get("auth.secret") is None
+        async with AsyncClient(transport=ASGITransport(app=app, client=("192.168.1.50", 50000)), base_url="http://test", headers={"X-Dawn-Client": "1"}) as c:
+            assert (await c.post("/api/auth/login", json={"pin": "4321"})).status_code == 200
 
 
 async def test_a_backup_is_not_restored_while_dawn_cannot_save_it(tmp_config: Path, tmp_path: Path, monkeypatch) -> None:

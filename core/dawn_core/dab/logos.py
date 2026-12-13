@@ -47,6 +47,11 @@ def monogram_svg(sid: str, label: str, size: int = 256) -> str:
 
 
 _SID = re.compile(r"[0-9a-f]{1,8}")  # a service id as norm_sid() writes it
+# A bound on what a transmitter in range can make Dawn keep (slides for ever new service ids, or large ones), on the SD
+# card's root filesystem when there is no data disk (security review, round Q): far more services than any place
+# receives, the oldest slide going first; and a slide as large as no DAB slideshow sends (50 kB at most: ETSI TS 101 499)
+MAX_SLIDES = 300
+MAX_SLIDE_BYTES = 512 * 1024
 
 
 class LogoCache:
@@ -89,15 +94,30 @@ class LogoCache:
             return None
         if self.dir is None:
             return None
+        if len(data) > MAX_SLIDE_BYTES:
+            log.warning("not storing a slide of %d bytes for %s: more than any DAB slideshow sends", len(data), sid)
+            return None
         ext = _EXT.get(content_type.split(";")[0].strip().lower(), "jpg")
-        for old in self.dir.glob(f"{sid}.*"):
+        mine = list(self.dir.glob(f"{sid}.*"))
+        for old in mine:
             if old.suffix != f".{ext}":
                 old.unlink(missing_ok=True)
+        if not mine:
+            self._make_room()
         p = self.dir / f"{sid}.{ext}"
         tmp = p.with_suffix(p.suffix + ".tmp")
         tmp.write_bytes(data)
         tmp.replace(p)
         return p
+
+    def _make_room(self) -> None:
+        """Room for one more service's slide: the oldest go while there are MAX_SLIDES."""
+        try:
+            slides = sorted((f for f in self.dir.iterdir() if f.is_file() and self.valid(f.stem)), key=lambda f: f.stat().st_mtime) if self.dir else []
+        except OSError:
+            return
+        for old in slides[: max(0, len(slides) - MAX_SLIDES + 1)]:
+            old.unlink(missing_ok=True)
 
     def version(self, sid: str) -> int:
         p = self.path_for(sid)

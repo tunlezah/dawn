@@ -423,6 +423,9 @@ class SystemState(BaseModel):
     # why dawn-core cannot save to its database (it runs on an empty one in memory, or reads it only): what is changed
     # (alarms, presets, stations) is not kept; every page of the web app says so while this is set
     storage_error: str | None = None
+    # how long what is changed lasts then ("until Dawn restarts", "until Dawn's data disk is back, or the Pi restarts"),
+    # or None when nothing is kept at all (a database that can only be read)
+    storage_lasts: str | None = None
     services: dict[str, str] = Field(default_factory=dict)
     task_failures: list[dict] = Field(default_factory=list)  # background tasks that raised: last 20 (name, at, error)
     loops_dead: list[str] = Field(default_factory=list)  # loops inside dawn-core found dead or stale (liveness.py)

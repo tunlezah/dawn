@@ -419,13 +419,15 @@ def test_system_checks_report_self_repair_and_the_database() -> None:
         assert "sudo chmod u+rwx /var/lib/dawn lets dawn-core write there again" in (d.hint or "") and "installer" not in (d.hint or "")
     # the data disk away, and connected all the same: its check at boot failed, most likely (the sceptic, round O)
     away = "its data disk, UUID=c0ffee00, was not mounted at /var/lib/dawn when dawn-core started, and the old copy on the SD card under it is not opened"
-    for here in (None, "/dev/disk/by-uuid/c0ffee00"):
+    for here in (None, "/dev/disk/by-uuid/c0ffee00", "/dev/disk/by-label/dawn\\x20data"):
         f = {**base, "system": {**base["system"], "db_mode": "memory", "db_open_error": away, "data_away": away, "data_dir": "/var/lib/dawn", "data_disk_here": here}}
         d = {x.id: x for x in system.checks(f)}["system.database"]
-        assert d.status == "fail" and ("although it is connected (/dev/disk/by-uuid/c0ffee00)" in d.detail) is bool(here)
+        assert d.status == "fail" and (f"although it is connected ({here})" in d.detail) is bool(here)
         assert ("Connect the disk and reboot" in (d.hint or "")) is not here
         if here:
-            assert "journalctl -b -u 'systemd-fsck@*' says): sudo e2fsck -f /dev/disk/by-uuid/c0ffee00 mends what it can" in (d.hint or "")
+            # quoted: a label's \\x20 (udev's space) survives being pasted into a shell (security review, round Q)
+            want = "/dev/disk/by-uuid/c0ffee00" if "uuid" in here else "'/dev/disk/by-label/dawn\\x20data'"
+            assert f"journalctl -b -u 'systemd-fsck@*' says): sudo e2fsck -f {want} mends what it can" in (d.hint or ""), d.hint
         assert "take the line for /var/lib/dawn out of /etc/fstab" in (d.hint or "")
     # not a directory: the installer stops at it (only root can have put it there), so it is moved aside first (the
     # sceptic, round O: the hint was to run the installer, which then failed with a text that blamed the SD card)

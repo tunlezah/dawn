@@ -140,7 +140,7 @@ airplay_conf_with_name() (
 # filesystem's lost+found. A test holds these lists to every name the code makes there.
 DAWNS_DATA_FILES=(dawn.db dawn.db-wal dawn.db-shm dawn.db-journal weather.json update.env update-result.json '.update-result.????????'
   dab.env heat-poweroff.json heat-restart.json gps-timepulse.json gps-timepulse.tmp sdr-lib-warning apt-pkgs.sha256
-  .dawn-copy-unfinished .dawn-copy-complete)
+  .dawn-copy-unfinished .dawn-copy-complete .dawn-moved-off)
 DAWNS_DATA_DIRS=(media logos run lost+found)
 # DAWNS_DATA_FIND: the find(1) test for one of those, each of its own type (a link is neither)
 DAWNS_DATA_FIND=('(' -false)
@@ -157,11 +157,20 @@ top_names() {
   [ -z "$out" ] || printf '%s\n' "$out" | awk 'NR <= 5'
 }
 # printable: what a process of the dawn user's wrote (a unit's journal and status), or a disk's label, as it is shown to
-# root: control characters (C0 but tab and newline, DEL, and C1) as "?", and what is not UTF-8 left out, so that no
-# terminal escape reaches root's terminal or a log; UTF-8 text stays as it is (journalctl -o cat prints escapes)
+# root, so that no terminal escape reaches root's terminal or a log (journalctl -o cat prints them as they are). In a
+# UTF-8 locale, it is decoded strictly (what is not UTF-8, as iconv -c let through bytes above U+10FFFF and 5- and
+# 6-byte forms: security review, round Q), and controls (C0 but tab and newline, DEL, C1), format characters (bidi
+# overrides, zero widths), line and paragraph separators, unassigned and private code points are "?"; UTF-8 text
+# stays (systemctl's ● and tree lines). Otherwise ASCII only: in an 8-bit charset, a UTF-8 byte can be a C1 control.
 printable() {
-  if command -v iconv >/dev/null 2>&1; then
-    LC_ALL=C tr '\000' '?' | { iconv -f UTF-8 -t UTF-8 -c 2>/dev/null || true; } | LC_ALL=C sed 's/[\x01-\x08\x0b-\x1f\x7f]/?/g; s/\xc2[\x80-\x9f]/?/g'
+  if [ "$(locale charmap 2>/dev/null)" = UTF-8 ] && command -v python3 >/dev/null 2>&1; then
+    python3 -I -c '
+import sys, unicodedata
+bad = {"Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp"}
+for line in sys.stdin.buffer:
+    text = line.decode("utf-8", "replace")
+    sys.stdout.buffer.write("".join(c if c in "\t\n" or (c != "�" and unicodedata.category(c) not in bad) else "?" for c in text).encode())
+' 2>/dev/null || true
   else
     LC_ALL=C tr -c '[:print:]\t\n' '?'
   fi
@@ -217,7 +226,19 @@ spec_others() {
 spec_device() {
   local d
   blkid -c /dev/null -o device -t "$1" 2>/dev/null | while read -r d; do
-    if [ -b "$d" ]; then echo "$d"; break; fi
+    # (an image attached with losetup is no disk: boot mounts none for such a line, and a run mounted a backup of the
+    # disk so as Dawn's data: the sceptic, round Q)
+    if [ -b "$d" ] && [ -z "$(loop_image "$d")" ]; then echo "$d"; break; fi
+  done
+}
+# loop_image <device>: the image file behind a loop device (one that losetup attached), or nothing
+loop_image() { head -n 1 "/sys/class/block/${1##*/}/loop/backing_file" 2>/dev/null || true; }
+# spec_images <UUID=...|LABEL=...|...>: the images attached with losetup that carry it, as "<loop device> (<image>)"
+spec_images() {
+  local d f
+  blkid -c /dev/null -o device -t "$1" 2>/dev/null | while read -r d; do
+    f="$(loop_image "$d")"
+    if [ -n "$f" ]; then echo "$d ($f)"; fi
   done
 }
 # root_only_path <file>: status 0 when only root can change <file> (links resolved), or put another in its place: it

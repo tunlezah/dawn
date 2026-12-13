@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { useDawn } from '../shared/store';
+import { storageNotice } from '../shared/storage';
 import { navigate, usePath } from '../shared/router';
 import { api } from '../shared/api';
 import { Home } from './pages/Home';
@@ -116,11 +117,9 @@ export function App() {
         {!connected && <div className="mb-3 text-sm text-warn chip">Reconnecting to {state.system.hostname || 'dawn'}…</div>}
         {state.system.config_error && <div className="mb-3 text-sm text-err chip">Config error: {state.system.config_error}</div>}
         {state.system.storage_error && (
-          // every page: presets and stations changed now are lost too, not only alarms (the sceptic, round O)
-          <div className="mb-3 text-sm text-warn chip" role="status">
-            Dawn cannot save to its storage right now ({state.system.storage_error}): alarms, presets and stations changed now are not
-            kept, and are gone when Dawn restarts; the face rings from what it last knew. Diagnostics says why, and what to do.
-          </div>
+          // every page: presets and stations changed now are not kept for good either, not only alarms (the sceptic,
+          // rounds O and Q); how long they last, and whether a face rings too
+          <div className="mb-3 text-sm text-warn chip" role="status">{storageNotice(state)}</div>
         )}
         <Page path={path} />
       </main>

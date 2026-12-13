@@ -3,10 +3,12 @@
 The installer can put Dawn's data on a disk of its own (`--data-device`, `--data-image-mb`), mounted over the data
 directory by a line in /etc/fstab with `nofail`: a disk missing at boot (or slower than its 30 s, or failing its check
 at boot) does not stop the Pi. What is in the directory then is the copy on the SD card from the day the data moved off
-it. dawn-core reads the database in it, and never writes it (db/engine.py): its alarms ring as they were that day (one
-deleted since can ring, one added since does not), and nothing is changed in it, which would be hidden, without a
-word, once the disk is mounted again. Without such a copy, it runs on an empty in-memory database. Either way the face
-also rings the next alarm it remembers, and the face, the web app and Diagnostics say why.
+it. dawn-core works on a copy of the database in it, with its write-ahead log, made in memory (db/engine.py): its
+alarms ring as they were that day (one deleted since can ring, and can be switched off; one added since does not),
+what is changed lasts until the disk is back or the Pi restarts, and nothing on the SD card is written (what was
+changed there would be hidden, without a word, once the disk is mounted again). Without such a copy, it runs on an
+empty in-memory database. Either way the face also rings the next alarm it remembers, and the face, the web app and
+Diagnostics say why.
 It looks once, at start: the installer, or the next boot, mounts the disk and starts it again; taking the line out
 of /etc/fstab puts Dawn back on the SD card, written.
 """
@@ -21,8 +23,8 @@ from pathlib import Path
 FSTAB = Path("/etc/fstab")
 MOUNTINFO = Path("/proc/self/mountinfo")
 # fstab and mountinfo write a space as \040, a tab as \011, a newline as \012, a backslash as \134: those four only are
-# read (libmount reads no other, nor does systemd: a line for /var/lib/\144awn is no line for /var/lib/dawn; the
-# sceptic, round O)
+# read, as systemd's fstab generator reads them, which makes the mount boot does: a line for /var/lib/\144awn is no
+# line for /var/lib/dawn at boot (the sceptic, round O). (mount(8) itself reads any \ooo: security review, round Q.)
 _OCTAL = re.compile(r"\\(040|011|012|134)")
 # Fields are split where the kernel (mountinfo: at single spaces, lines at newlines) and libmount (fstab: at spaces and
 # tabs) split them, and nowhere else: str.split() also splits at characters the kernel writes as they are (\x1c-\x1f,
@@ -94,9 +96,10 @@ def _is_block(path: str) -> bool:
         return False
 
 
-def disk_connected(src: str, is_block=_is_block) -> str | None:
+def disk_connected(src: str, is_block=None) -> str | None:
     """The path of the disk an fstab line's first field names (UUID=, LABEL=, PARTUUID=, PARTLABEL=: udev's links in
     /dev/disk; or /dev/...), when it is connected now; None when it is not, or the line names no disk (an image)."""
+    is_block = is_block or _is_block  # (looked up when called: Diagnostics' own call, as a test stands one in)
     key, sep, value = src.partition("=")
     if sep and key in _BY:
         names = [_udev_name(value)] + ([value.lower()] if key == "UUID" and value.lower() != value else [])

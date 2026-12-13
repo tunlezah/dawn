@@ -65,6 +65,19 @@ export function hear(s: UIState, now: number, prev: Heard | null = null): Heard 
   };
 }
 
+/** The remembered occurrence (`alarm:<id>:<at>`) that core is ringing now, or null. The face owes no ring for it then,
+ *  before or after: core rang it, and its stop is core's (the sceptic, round Q: while core ran on the SD card's old copy,
+ *  `degraded` the whole time, the face rang again an alarm core had rung and that had been stopped). */
+export function rungByCore(heard: Heard | null, s: UIState): string | null {
+  const r = s.alarms.ringing;
+  const n = heard?.next;
+  if (!r || r.kind !== 'alarm' || !n || r.alarm_id !== n.id) return null;
+  const at = Date.parse(n.at);
+  const started = Date.parse(r.started_at);
+  if (!Number.isFinite(at) || !Number.isFinite(started) || started < at - 60_000 || started > at + LOCAL_MAX_MS) return null;
+  return `alarm:${n.id}:${n.at}`;
+}
+
 interface Saved { heard: Heard | null; silenced: string[] }
 
 function load(): Saved {
@@ -194,8 +207,10 @@ export function useBackup(s: UIState, connected: boolean): Backup {
   useEffect(() => {
     if (!connected || s.version === 0) return;
     const heard = hear(s, Date.now(), saved.current.heard);
-    saved.current = { ...saved.current, heard };
-    const what = JSON.stringify([heard.next, heard.ring]);
+    const rung = rungByCore(heard, s);
+    const silenced = rung && !saved.current.silenced.includes(rung) ? [...saved.current.silenced, rung].slice(-20) : saved.current.silenced;
+    saved.current = { ...saved.current, heard, silenced };
+    const what = JSON.stringify([heard.next, heard.ring, silenced]);
     if (what !== persisted.current) {
       persisted.current = what;
       save(saved.current);

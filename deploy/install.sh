@@ -282,28 +282,42 @@ held() { env --ignore-signal=INT,TERM "$@"; }
 sd_instead() {
   echo "To run Dawn on the copy on the SD card and change it, with the alarms, settings and stations it had that day: sudo cp -p /etc/fstab /etc/fstab.dawn-keep, take the line for $DATA_MP out of /etc/fstab, then sudo systemctl daemon-reload && sudo systemctl restart dawn-core. What is changed then stays on the SD card, hidden under the disk once the line is back (sudo cp -p /etc/fstab.dawn-keep /etc/fstab) and the disk mounted"
 }
-# away_runs_on: what Dawn runs on while /etc/fstab names a disk for $DATA_MP that is not mounted. dawn-core reads the
-# copy of its database on the SD card under it, and writes nothing to it (core/dawn_core/db/engine.py): its alarms ring
-# as they were, and nothing set meanwhile is hidden under the disk once it is back. Without such a copy, nothing is
-# known, and only the face rings, once, where there is a panel (the sceptic, round O: the texts said the face rang,
-# and not that it is one alarm, nor that a clock without a panel then rings nothing).
+# away_runs_on: what Dawn runs on while /etc/fstab names a disk for $DATA_MP that is not mounted. dawn-core works on a
+# copy of the copy of its database on the SD card under it (with its write-ahead log), made in memory
+# (core/dawn_core/db/engine.py): its alarms ring as they were, what is changed lasts until the disk is back or the Pi
+# restarts, and nothing on the SD card is written. Without such a copy, nothing is known, and only the face rings, once,
+# where there is a panel (the sceptic, round O: the texts said the face rang, and not that it is one alarm, nor that a
+# clock without a panel then rings nothing). (dawn_db_ok looks at the file's start only: Diagnostics says what dawn-core
+# made of it.)
 away_runs_on() {
   if dawn_db_ok "$DATA_MP"; then
-    echo "Until it is, Dawn runs on the copy of its data on the SD card under $DATA_MP, read and not written: its alarms ring as they were the day the data moved off the card (one deleted since can ring, one added since does not), nothing changed meanwhile is kept, and the face also rings the next alarm it remembers"
+    echo "Until it is, Dawn runs on a copy of its data on the SD card under $DATA_MP, made in memory: its alarms ring as they were the day the data moved off the card (one deleted since can ring: switch it off from the phone or the face; one added since does not), what is changed meanwhile lasts until the disk is back or the Pi restarts (neither the SD card nor the disk is written), and the face also rings the next alarm it remembers"
   else
-    echo "Until it is, Dawn runs without its data (there is no copy of it on the SD card under $DATA_MP to read): only the face rings, the next alarm it remembers, once, and only where there is a panel; a clock without one rings nothing"
+    echo "Until it is, Dawn runs without its data (there is no copy of it on the SD card under $DATA_MP to use): only the face rings, the next alarm it remembers, once, and only where there is a panel; a clock without one rings nothing"
   fi
 }
 # start_after_data: what stop_for_data stopped is started again, as soon as Dawn's data is in place or the run ends.
 # When Dawn's data was on a device of its own (DATA_WAS_ON: as this run began, or since) and is not mounted now (a move
 # cut off, or one whose mounts did not work), what /etc/fstab names is mounted first, as at boot. Should that not work,
 # Dawn starts all the same, as it does at boot then: while /etc/fstab names a disk for $DATA_MP that is not mounted,
-# dawn-core reads the copy on the SD card under it (as old as the day the data moved off the card) and writes nothing
-# to it (away_runs_on). With no line for $DATA_MP in /etc/fstab (a disk that was mounted there by hand, and a move off
+# dawn-core works on a copy of the copy on the SD card under it (as old as the day the data moved off the card), made
+# in memory, and writes nothing to the card (away_runs_on). With no line for $DATA_MP in /etc/fstab (a disk that was mounted there by hand, and a move off
 # it whose mounts did not work: the file is put back as it was), dawn-core would run on that copy and change it, now
 # and at the next boot: Dawn is left stopped then, and what a reboot does is said.
 start_after_data() {
   local units
+  if [ -n "$DATA_WAS_ON" ] && [ -z "$DATA_AWAY_SAID" ] && ! mountpoint -q "$DATA_MP"; then
+    # With a line for it in /etc/fstab, Dawn runs again before what the line names is looked for, on a copy of the SD
+    # card's copy (away_runs_on): blkid and boot's check can take minutes on a slow or failing disk, and
+    # no alarm would ring meanwhile (security review, round Q). bring_up_fstab_data stops it again only to mount.
+    if [ -n "$(fstab_line_for /etc/fstab "$DATA_MP")" ] && [ "${#STOPPED_FOR_DATA[@]}" -gt 0 ]; then
+      units="${STOPPED_FOR_DATA[*]}"
+      if systemctl start "${STOPPED_FOR_DATA[@]}"; then
+        echo "$units started again, on a copy of Dawn's data on the SD card, while what /etc/fstab names for $DATA_MP is looked at"
+        STOPPED_FOR_DATA=()
+      fi
+    fi
+  fi
   if [ -n "$DATA_WAS_ON" ] && [ -z "$DATA_AWAY_SAID" ] && ! mountpoint -q "$DATA_MP" && ! bring_up_fstab_data; then
     DATA_AWAY_SAID=1
     if [ -z "$(fstab_line_for /etc/fstab "$DATA_MP")" ]; then
@@ -539,8 +553,8 @@ done
 mkdir -p "$DATA_MP" /etc/dawn
 # The directory on the SD card is the dawn user's before this run mounts anything over it (a first install that puts
 # Dawn's data on a partition of its own, say, and the chown -R below then reaches the partition): with that partition
-# missing at boot, Dawn starts on what is here (and only reads the old database in it: away_runs_on), and with its
-# line taken out of /etc/fstab, runs on it and changes it. Nothing is mounted there, so it is the SD card's, and Dawn's. It is
+# missing at boot, Dawn starts on a copy of what is here (made in memory: away_runs_on), and with its line taken out
+# of /etc/fstab, runs on it and changes it. Nothing is mounted there, so it is the SD card's, and Dawn's. It is
 # changed from inside it, asked once more there: a mount that comes there meanwhile (a late disk at boot) is either
 # seen by that, and nothing is changed, or comes after it, and covers the directory this is in, which is still the SD
 # card's. A link there is left as it is.
@@ -556,6 +570,9 @@ DATA_OPTS="defaults,noatime,nosuid,nodev,data=journal,nofail,x-systemd.device-ti
 # not mounted there, either one says that the copy is not Dawn's data: it did not finish (too little space, Ctrl-C, the
 # power), or it did and Dawn went on with the data it had, so the copy is older. Either way the copy is made again.
 UNFINISHED=.dawn-copy-unfinished COPIED=.dawn-copy-complete
+# left on the SD card, in $DATA_MP, by the move of Dawn's data off it: what is there is as old as that day, however the
+# line in /etc/fstab goes later (the sceptic, round Q: taken out, the run that copied it said nothing of its age)
+MOVED_OFF=.dawn-moved-off
 blk() {  # blk <TYPE|PTTYPE|UUID> <device or image>: what blkid finds there ("" for nothing); status 1 when it cannot tell
   local out rc=0
   out="$(blkid -p -o value -s "$1" "$2" 2>/dev/null)" || rc=$?
@@ -573,7 +590,8 @@ boot_check() {
   local rc=0 out
   command -v e2fsck >/dev/null 2>&1 || return 0
   out="$(e2fsck -p "$1" 2>&1)" || rc=$?
-  if [ -n "$out" ]; then printf '%s\n' "$out" | printable | sed 's/^/  e2fsck: /'; fi
+  # (at most 60 lines: a disk can make e2fsck say one for each of its files; security review, round Q)
+  if [ -n "$out" ]; then printf '%s\n' "$out" | head -n 60 | printable | sed 's/^/  e2fsck: /'; fi
   if [ $((rc & ~3)) -ne 0 ]; then return "$rc"; fi
   if [ "$rc" -ne 0 ]; then echo "the check of $1 that boot makes (e2fsck -p) mended what it found"; fi
   return 0
@@ -612,8 +630,8 @@ stop_for_data() {
 }
 # sd_copy_fix <device>: how to see the alarms, settings and stations in $DATA_MP on the SD card, hidden under the mount
 # of <device>, and keep what is to be kept of them. While /etc/fstab names a disk for $DATA_MP that is not mounted,
-# dawn-core reads that copy without its write-ahead log (immutable: away_runs_on), which would miss what was changed in
-# it last, so the line comes out for the while; starting Dawn's units mounts nothing (see dawn-core.service)
+# dawn-core works on a copy of that copy, made in memory once in a boot (away_runs_on), so the line comes out for the
+# while, and Dawn runs on the SD card's copy itself; starting Dawn's units mounts nothing (see dawn-core.service)
 sd_copy_fix() {
   echo "they are still there, under it. To see them, Dawn runs on them for a while: sudo systemctl stop dawn-face dawn-core dawn-timed dawn-dab && sudo umount $DATA_MP && sudo cp -p /etc/fstab /etc/fstab.dawn-keep; take the line for $DATA_MP out of /etc/fstab; sudo systemctl daemon-reload && sudo systemctl start dawn-core dawn-timed dawn-dab dawn-face. To keep all of them, save a backup in Settings now (it is downloaded). Then sudo cp -p /etc/fstab.dawn-keep /etc/fstab and reboot: Dawn runs on $1 again, and restoring that backup puts the SD card's alarms, stations and settings in place of all of those on $1. (Or set again by hand what is to be kept of them)"
 }
@@ -692,14 +710,15 @@ copy_data_onto() {
   # /etc/fstab names a disk for it, or did: taken out, and kept in /etc/fstab.dawn-keep, as the texts say, or in
   # .dawn-bak, which a run writes before it changes the file), it is as old as that day, and nothing in it says so (the
   # sceptic, round O: a lost disk's data was replaced by it without a word)
-  if [ "$moving" != 1 ] && { [ "$in_fstab" = 1 ] || { [ -z "$(fstab_line_for /etc/fstab "$DATA_MP")" ] \
+  if [ "$moving" != 1 ] && { [ "$in_fstab" = 1 ] || { [ -f "$DATA_MP/$MOVED_OFF" ] && [ ! -L "$DATA_MP/$MOVED_OFF" ]; } \
+       || { [ -z "$(fstab_line_for /etc/fstab "$DATA_MP")" ] \
        && { [ -n "$(fstab_line_for /etc/fstab.dawn-keep "$DATA_MP")" ] || [ -n "$(fstab_line_for /etc/fstab.dawn-bak "$DATA_MP")" ]; }; }; }; then
-    warn "what goes onto $dev is the copy of Dawn's data that was on the SD card under $DATA_MP, as old as the day the data moved off the card onto a disk of its own: what was changed since is not in it, and an alarm deleted since is back" \
+    warn "what goes onto $dev is the copy of Dawn's data on the SD card under $DATA_MP, left there when the data moved off the card onto a disk of its own: what was changed on that disk since is not in it, and an alarm deleted there since is back" \
          "should Dawn's data still be on a disk that can be read (the one it moved onto), that is the newer: with its line in /etc/fstab (put back from /etc/fstab.dawn-keep, if it was taken out) and the disk connected, run this again with --data-device $dev, and the data moves from it. Otherwise a backup saved since (Settings → Backup) can be restored once Dawn runs, and puts the newer data in place"
   fi
   echo "copying Dawn's data (alarms, settings, stations) from $from onto $dev"
   # (what of Dawn's is there: the lost+found at the top of a device in use is no part of it)
-  if ! as_dawn find "$DATA_MP" -mindepth 1 -maxdepth 1 "${DAWNS_DATA_FIND[@]}" ! -name lost+found ! -name "$UNFINISHED" ! -name "$COPIED" -exec cp -a -t "$STAGE" -- {} +; then
+  if ! as_dawn find "$DATA_MP" -mindepth 1 -maxdepth 1 "${DAWNS_DATA_FIND[@]}" ! -name lost+found ! -name "$UNFINISHED" ! -name "$COPIED" ! -name "$MOVED_OFF" -exec cp -a -t "$STAGE" -- {} +; then
     case "$dev" in
       *.new) room="ask for a larger image (--data-image-mb): it is made again, at that size";;
       /var/dawn-data.img) room="sudo rm $dev (it holds nothing but this copy), and ask for a larger image (--data-image-mb)";;
@@ -712,7 +731,9 @@ copy_data_onto() {
   { sync -f "$STAGE" && as_dawn mv -f -- "$STAGE/$UNFINISHED" "$STAGE/$COPIED" && sync -f "$STAGE"; } \
     || die "the copy on $dev could not be marked complete (the message above says why)" "sudo fsck $dev checks it; then run this again: the copy is made again"
   stage_unmount
-  if [ "$moving" != 1 ]; then echo "the copy on the SD card stays where it was, under the mount: should ${dev%.new} ever be missing at boot, Dawn runs on it, read and not written, until ${dev%.new} is back: its alarms ring as they are now, nothing changed meanwhile is kept, and the face also rings the next alarm it remembers"; fi
+  # (as the dawn user, whose directory it is; taken away again should the mount not be made: mount_data)
+  if [ "$moving" != 1 ]; then as_dawn touch -- "$DATA_MP/$MOVED_OFF" || true; fi
+  if [ "$moving" != 1 ]; then echo "the copy on the SD card stays where it was, under the mount: should ${dev%.new} ever be missing at boot, Dawn runs on a copy of it made in memory until ${dev%.new} is back: its alarms ring as they are now, what is changed meanwhile lasts until then (or a restart of the Pi), and the face also rings the next alarm it remembers"; fi
 }
 # adopt_copy: once $DATA_MP is mounted, for good, from a filesystem the data was copied onto, that copy is Dawn's data
 # and its marker goes (as the dawn user: the top of that filesystem is its directory). It must: a run that found it
@@ -769,6 +790,8 @@ mount_data() {
   fi
   trap interrupted INT TERM  # (a Ctrl-C that came in the meantime is not acted on: the run ends here all the same)
   unmark_copy "$dev" "$opts"
+  # the data did not move off the card: no note says it did
+  if ! mountpoint -q "$DATA_MP"; then as_dawn rm -f -- "$DATA_MP/$MOVED_OFF" || true; fi
   die "$dev does not mount at $DATA_MP with the line '$line' in /etc/fstab, so Dawn's data stays where it was" "$fix"
 }
 # move_data_mount <the device in use> <its successor's fstab line>: once the copy is made, $DATA_MP is unmounted from
@@ -807,7 +830,8 @@ move_data_mount() {
 # bring_up_fstab_data: $DATA_MP has a line in /etc/fstab and is not mounted (what it names was missing at boot, say, or
 # a run was cut off while it moved Dawn's data): what the line names is mounted there, as at boot, if it holds Dawn's
 # data and nothing else. It is looked at first where nobody else can get at it (stage_try_mount), and nothing on it is
-# changed: a line that names a device as /dev/sdX finds whichever disk has that name today. What is looked at is what
+# changed but what boot's own check mends, as at boot (boot_check): a line that names a device as /dev/sdX finds
+# whichever disk has that name today. What is looked at is what
 # is mounted (not the line once more, nor with an option of the line that mounts something else than what was looked
 # at), a UUID or a label in the line must be on one disk alone, and an image must be root's alone (root_only_path). A
 # complete copy counts as Dawn's data here: a move cut off once /etc/fstab named its new device leaves one, and it is
@@ -816,7 +840,7 @@ move_data_mount() {
 # start_after_data).
 DATA_NOT_UP="" DATA_NOT_UP_FIX=""
 bring_up_fstab_data() {
-  local line spec dev lopts bad others opt="" why="" again ref src sd_newer=0 passno rc
+  local line spec dev lopts bad others opt="" why="" again ref src sd_newer=0 passno rc images elsewhere
   line="$(fstab_line_for /etc/fstab "$DATA_MP")"
   spec="${line%%[[:space:]]*}"
   DATA_NOT_UP="" DATA_NOT_UP_FIX="run this again"
@@ -843,6 +867,14 @@ bring_up_fstab_data() {
   if [ -z "$dev" ] || [ ! -e "$dev" ]; then
     DATA_NOT_UP="$spec, which /etc/fstab mounts there, is not there"
     DATA_NOT_UP_FIX="see that it is connected (lsblk -f lists the disks there are), then run this again"
+    case "$spec" in
+      UUID=*|LABEL=*|PARTUUID=*|PARTLABEL=*)
+        images="$(spec_images "$spec" | paste -sd ' ' - | printable)"
+        if [ -n "$images" ]; then
+          DATA_NOT_UP="$spec, which /etc/fstab mounts there, is on no disk, only on an image attached with losetup: $images (a copy of the disk, say), which boot does not mount for such a line"
+          DATA_NOT_UP_FIX="connect the disk Dawn's data is on, then run this again (sudo losetup -d <the loop device> detaches the image); an image is used only when the line names its path"
+        fi;;
+    esac
     return 1
   fi
   # (one name for it from here on, links resolved: what is looked at is what is mounted)
@@ -873,6 +905,16 @@ bring_up_fstab_data() {
   # Boot's check first, where boot makes it (a disk, with a pass number in the line): a disk it leaves errors on, boot
   # does not mount, and neither does this run (the sceptic, round O: it did, unchecked, and Dawn wrote on it until the
   # next boot left it unmounted again)
+  # mounted somewhere else (by hand, say): said so (e2fsck stops at it, and the run said that boot would not mount it,
+  # with an advice that cannot work: the sceptic, round Q)
+  if [ "$opt" != loop ]; then
+    elsewhere="$(findmnt -n -o TARGET --source "$dev" 2>/dev/null | head -n 1 | printable || true)"
+    if [ -n "$elsewhere" ]; then
+      DATA_NOT_UP="$dev, which /etc/fstab mounts there, is mounted at $elsewhere already"
+      DATA_NOT_UP_FIX="unmount it there (sudo umount $elsewhere), then run this again"
+      return 1
+    fi
+  fi
   passno="$(printf '%s\n' "$line" | awk '{ print $6 }')"
   if [ "$opt" != loop ] && [ "${passno:-0}" != 0 ]; then
     boot_check "$dev" || {
@@ -975,9 +1017,6 @@ data_device() {
     echo "$DATA_DEVICE holds an ext4 filesystem: it is used, not formatted"
     # before the line in /etc/fstab is looked at, whose lookup could find the other disk with this UUID
     if [ -n "$uuid" ]; then uuid_alone "$uuid" "$real"; fi
-    # boot checks it (the line this run writes has a pass number) and does not mount it with errors left: nor is it used
-    boot_check "$real" || die "the filesystem on $DATA_DEVICE has errors that the check at boot (e2fsck -p) does not mend, or could not be checked so (what e2fsck said is above): boot would not mount it, so it is not used" \
-                              "sudo e2fsck -f $DATA_DEVICE mends what it can (it asks before each change), then run this again; or, if nothing on it is wanted, sudo wipefs -a $DATA_DEVICE empties it, and the next run formats it"
   fi
   if [ -z "$from" ] && [ -n "$line" ]; then
     # a line from an earlier run is kept when it names this very filesystem; anything else is not this script's to edit
@@ -988,6 +1027,12 @@ data_device() {
       die "/etc/fstab already has a line for $DATA_MP that is not this filesystem: $line" \
           "this run did not mount the disk that line names (${DATA_NOT_UP:-nothing is mounted there}). If that disk holds Dawn's data and can be connected: connect it and run this again as it is; it is mounted, and Dawn's data copied from it onto $DATA_DEVICE (a run without --data-device says what keeps it from being mounted, and what to do). $(lost_disk_way "$DATA_DEVICE")"
     fi
+  fi
+  # boot checks it (the line this run writes has a pass number) and does not mount it with errors left: nor is it used.
+  # After the refusals above, as e2fsck -p mends what it safely can: a refused run changes nothing on it.
+  if [ "$plan" = use ]; then
+    boot_check "$real" || die "the filesystem on $DATA_DEVICE has errors that the check at boot (e2fsck -p) does not mend, or could not be checked so (what e2fsck said is above): boot would not mount it, so it is not used" \
+                              "sudo e2fsck -f $DATA_DEVICE mends what it can (it asks before each change), then run this again; or, if nothing on it is wanted, sudo wipefs -a $DATA_DEVICE empties it, and the next run formats it"
   fi
   if [ "$plan" = format ]; then
     if [ -n "$fstype" ]; then echo "formatting $DATA_DEVICE as ext4: the $fstype filesystem on it is erased, as --format-data-device says"
@@ -1108,7 +1153,7 @@ done
 if [ -d "$STAGE_ROOT" ]; then chmod 0700 "$STAGE_ROOT"; fi
 # Set up by an earlier run (or by hand) and not mounted now: what /etc/fstab names is mounted first, if it holds Dawn's
 # data (bring_up_fstab_data), whatever else this run is to do with the data. Dawn runs on the older copy underneath
-# meanwhile, read and not written (away_runs_on); and a run cut off in a move leaves the data that is to be moved, or
+# meanwhile, on a copy of it made in memory (away_runs_on); and a run cut off in a move leaves the data that is to be moved, or
 # the move made, on the disk named there.
 if [ -n "$(fstab_line_for /etc/fstab "$DATA_MP")" ] && ! mountpoint -q "$DATA_MP" && ! bring_up_fstab_data; then
   if [ -n "$DATA_DEVICE" ] || [ "$DATA_IMAGE_MB" -gt 0 ]; then echo "note: $DATA_MP is not mounted, although /etc/fstab mounts Dawn's data there: $DATA_NOT_UP"
@@ -1796,14 +1841,15 @@ verify() {
   if [ "$ok" -eq 1 ]; then
     db="$(printf '%s' "$body" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("database") or "")' 2>/dev/null || true)"
     # what the dawn user's process says is printed only when it is one of the words it may say (no terminal escapes)
-    case "$db" in ''|rw|ro|memory) ;; *) db=unknown;; esac
+    case "$db" in ''|rw|ro|memory|away) ;; *) db=unknown;; esac
     if [ -z "$db" ] || [ "$db" = rw ]; then
       printf '  %-18s running, version %s, alarm engine alive\n' dawn-core "$INSTALLED_VERSION"
     else
       printf '  %-18s running, version %s, alarm engine alive, without its database as it should be (%s)\n' dawn-core "$INSTALLED_VERSION" "$db"
       # (said already when Dawn's data is on a disk that is not mounted)
       if [ -z "$DATA_AWAY_SAID" ]; then
-        if [ "$db" = ro ]; then db="it could only be read: the alarms are read from it, and nothing can be saved"
+        if [ "$db" = away ]; then db="it runs on a copy of the SD card's copy, as with Dawn's data disk away"
+        elif [ "$db" = ro ]; then db="it could only be read: the alarms are read from it, and nothing can be saved"
         else db="it could not be read: no alarms are known, and the face rings the next one it remembers"; fi
         warn "dawn-core runs, but not on its database in $DATA_MP as it should: $db" \
              "Settings → Diagnostics → System → Database says why, and what to do; journalctl -u dawn-core -n 50 too"

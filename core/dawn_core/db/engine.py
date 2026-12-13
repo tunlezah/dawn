@@ -7,9 +7,12 @@ starting. The file is opened for writing; if that fails it is opened read-only
 (the alarms are read, nothing can be saved); if even that fails an empty
 in-memory database stands in, and `mode` says so for Diagnostics and the face.
 When Dawn's data is on a disk that is not mounted (`away`), the file here is
-the SD card's old copy (system/datadir.py): it is read, never written, as a
-read-only card is: its alarms ring as they were, and nothing set meanwhile
-is hidden under the disk once it is back.
+the SD card's old copy (system/datadir.py). Dawn works on a copy of it, with
+its write-ahead log (what a stopped dawn-core leaves holds its newest changes,
+or every table, only there), made in the runtime directory: in memory, kept
+until the Pi restarts. Its alarms ring as they were the day the data moved
+off the card; what is changed lasts until the disk is back or the Pi
+restarts; nothing on the SD card, nor on the disk, is written.
 
 An in-memory database exists only on its connection: it is one connection,
 shared by every thread (Diagnostics and its history run in threads of their
@@ -22,6 +25,8 @@ import json
 import logging
 import os
 import pwd
+import shutil
+import sqlite3
 import stat
 import threading
 import time
@@ -50,16 +55,21 @@ def _why(e: BaseException) -> str:
 
 
 class Database:
-    def __init__(self, path: str | Path, away: str | None = None):
+    def __init__(self, path: str | Path, away: str | None = None, work_dir: Path | None = None):
         """`away`: why the file is not Dawn's database as it is now (Dawn's data is on a disk that is not mounted, and
-        the file is the SD card's old copy under it: system/datadir.py). It is then only read (immutable: no lock, no
-        -wal or -shm made, nothing written), or, when there is none to read, not used at all."""
+        the file is the SD card's old copy under it: system/datadir.py). A copy of it is worked on then, in `work_dir`
+        (_away); with none to copy, nothing is known."""
         self.path = Path(path)
         self.away = away
+        self.work_path: Path | None = None  # the copy worked on while away
+        # how long what is changed lasts, when it is not for good (the face, the web app and Diagnostics say it)
+        self.keeps: str | None = None
         self.write_errors = 0  # writes that failed (storage read-only or full); Diagnostics shows them
         self.last_write_error: str | None = None
         self._write_error_logged = 0.0
-        self.mode = "rw"  # rw | ro (the file is read, nothing can be saved) | memory (nothing could be read)
+        # rw | ro (the file is read, nothing can be saved) | memory (nothing could be read) | away (a copy of the SD
+        # card's old copy is worked on: _away)
+        self.mode = "rw"
         self.open_error: str | None = None  # why it is not rw
         # what is wrong with the directory, said plainly (missing, or another user's): Diagnostics says to run the
         # installer then, rather than to check the SD card; dir_kind is which (missing, unreachable, not_dir, read_only,
@@ -75,25 +85,7 @@ class Database:
             self.mode = "memory"
             return
         if away is not None:
-            # the alarms of that day ring, rather than none (the face's one remembered alarm, once; on a clock without
-            # a panel, nothing): the owner's choice, after the sceptic's round-O review
-            if self.path.is_file():
-                try:
-                    self.engine = self._open(f"sqlite:///file:{self.path}?mode=ro&immutable=1&uri=true", create=False)
-                    self.mode = "ro"
-                    self.open_error = f"{away}: the copy on the SD card under it, as old as the day the data moved off the card, is read, not written"
-                    self.stale = self._wal_unread()
-                    if self.stale:
-                        self.open_error += "; its write-ahead log is not read, so what was changed in it last may be missing"
-                    log.critical("%s is read, not written: %s; its alarms ring as they were, nothing is saved", self.path, away)
-                    return
-                except Exception as e:  # noqa: BLE001
-                    self.open_error = f"{away}; the copy on the SD card under it cannot be read ({_why(e)})"
-            else:
-                self.open_error = f"{away}; there is no copy of Dawn's database on the SD card under it"
-            log.critical("%s not read: %s; running with an empty in-memory database: no alarms are known", self.path, self.open_error)
-            self.engine = self._open("sqlite://", create=True)
-            self.mode = "memory"
+            self._away(away, work_dir)
             return
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -124,6 +116,71 @@ class Database:
                          self.path, self.open_error if self.dir_problem is None else f"{self.dir_problem}; read-only: {_why(e)}")
         self.engine = self._open("sqlite://", create=True)
         self.mode = "memory"
+        self.keeps = "until Dawn restarts"
+
+    def _away(self, away: str, work_dir: Path | None) -> None:
+        """Dawn's data disk away. The SD card's copy is copied, with its write-ahead log, into `work_dir` and opened
+        there as Dawn's database: its alarms ring as they were the day the data moved off the card (the owner's choice
+        after the sceptic's round-O review: rather than none but the face's one remembered alarm, and on a clock without
+        a panel, none), and what is changed on it lasts until the disk is back or the Pi restarts (the owner's choice
+        after round Q: refused, an old alarm could be neither switched off nor skipped). The copy is read as a rw open
+        sees it, -wal and all (the sceptic, round Q: an immutable read of dawn.db alone saw no tables at all after a
+        stop, for hours after an install), and nothing on the SD card is written. The copy made earlier in this boot,
+        from the same files, is the one worked on again: what was changed, and what rang, are kept across a restart of
+        dawn-core (round Q: a stopped alarm rang again)."""
+        why = "there is no copy of Dawn's database on the SD card under it"
+        if self.path.is_file():
+            try:
+                if work_dir is None:
+                    raise OSError("no runtime directory to make a copy in")
+                work = self._working_copy(work_dir)
+                with sqlite3.connect(work) as c:  # its -wal read in; a copy that opens and is not Dawn's is not taken
+                    c.execute("SELECT 1 FROM kv, alarm, preset LIMIT 0").fetchall()
+                self.engine = self._open(f"sqlite:///{work}", create=True)
+                self.mode, self.work_path = "away", work
+                self.keeps = "until Dawn's data disk is back, or the Pi restarts"
+                self.open_error = f"{away}: Dawn runs on a copy of the copy on the SD card under it, as old as the day the data moved off the card"
+                log.critical("%s is copied to %s and run on: %s", self.path, work, away)
+                return
+            except sqlite3.DatabaseError as e:  # (OperationalError too: no such table)
+                what = "is not Dawn's database" if "no such table" in str(e) else "cannot be read"
+                why = f"the copy on the SD card under it {what} ({_why(e)})"
+            except Exception as e:  # noqa: BLE001
+                why = f"the copy on the SD card under it cannot be read or copied ({_why(e)})"
+        self.open_error = f"{away}; {why}"
+        self.keeps = "until Dawn restarts"
+        log.critical("%s not used: %s; running with an empty in-memory database: no alarms are known", self.path, self.open_error)
+        self.engine = self._open("sqlite://", create=True)
+        self.mode = "memory"
+
+    def _working_copy(self, work_dir: Path) -> Path:
+        """dawn.db and its -wal, copied into `work_dir` (made the first time in this boot, or when the SD card's files
+        have changed since: their sizes and times are kept beside the copy)."""
+        def stamp(f: Path) -> list[int] | None:
+            try:
+                st = f.stat()
+            except FileNotFoundError:
+                return None
+            return [st.st_size, st.st_mtime_ns]
+
+        wal = self.path.with_name(self.path.name + "-wal")
+        mark = json.dumps([stamp(self.path), stamp(wal)])
+        work, made = work_dir / "dawn.db", work_dir / "copied-from.json"
+        work_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        try:
+            if work.is_file() and made.read_text() == mark:
+                return work
+        except OSError:
+            pass
+        made.unlink(missing_ok=True)
+        for f in work_dir.glob("dawn.db*"):
+            f.unlink()
+        if wal.is_file():
+            shutil.copyfile(wal, work_dir / "dawn.db-wal")
+        shutil.copyfile(self.path, work_dir / "dawn.db.part")
+        os.replace(work_dir / "dawn.db.part", work)
+        made.write_text(mark)
+        return work
 
     def _wal_unread(self) -> bool:
         """A write-ahead log beside the file, which an immutable open does not read."""
@@ -179,8 +236,10 @@ class Database:
         if create:
             SQLModel.metadata.create_all(engine)
         else:
-            with engine.connect() as conn:  # prove it can be read before relying on it
-                conn.execute(text("SELECT name FROM sqlite_master LIMIT 1")).fetchall()
+            # prove it can be read, and is Dawn's, before relying on it: an empty file, or another SQLite database, opens
+            # all the same, and every service that reads it then failed to start (security review, round Q)
+            with engine.connect() as conn:
+                conn.execute(text("SELECT 1 FROM kv, alarm, preset LIMIT 0")).fetchall()
         return engine
 
     @property

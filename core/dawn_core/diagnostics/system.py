@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import shlex
 import time
 from datetime import datetime, timedelta
 from typing import Any
@@ -143,15 +144,18 @@ async def collect(ctx: DawnContext, host: Host) -> dict[str, Any]:
 
 
 def _data_away(s: dict[str, Any], add: Any) -> None:
-    """Dawn's data on a disk that was not mounted when dawn-core started. The copy on the SD card under it is read, not
-    written (db/engine.py: the owner's choice after the sceptic's round-O review), so its alarms ring as they were the
-    day the data moved off the card; or, with none there, nothing is known. Then: mounted since, the line taken out
-    since, or neither, the disk connected or not (the sceptic, round O: one that fails its check at boot is)."""
-    d, ro = s.get("data_dir"), s.get("db_mode") == "ro"
-    runs_on = ("the copy of its database on the SD card under it, as old as the day the data moved off the card, read and not written: its alarms "
-               "ring as they were that day (one deleted since can ring, one added since does not), and nothing changed now is kept" if ro else
-               "an empty in-memory database, with no copy on the SD card under it to read: no alarms, presets or stations are known")
-    face = ("The face also rings the next alarm it remembers, where there is a panel. " if ro else
+    """Dawn's data on a disk that was not mounted when dawn-core started. A copy of the SD card's copy under it is worked
+    on (db/engine.py: the owner's choices after the sceptic's rounds O and Q), so its alarms ring as they were the day
+    the data moved off the card, and what is changed lasts until the disk is back or the Pi restarts; or, with none to
+    use, nothing is known. Then: mounted since, the line taken out since, or neither, the disk connected or not (the
+    sceptic, round O: one that fails its check at boot is)."""
+    d, copy = s.get("data_dir"), s.get("db_mode") == "away"
+    runs_on = ("a copy of the copy of its database on the SD card under it, as old as the day the data moved off the card, made in memory: its "
+               "alarms ring as they were that day (one deleted since can ring: switch it off, skip it or delete it, here or on the face; one added "
+               "since does not), and what is changed now lasts until the disk is back or the Pi restarts (neither the SD card nor the disk is written)"
+               if copy else
+               "an empty in-memory database, with no copy on the SD card under it that it can use: no alarms, presets or stations are known")
+    face = ("The face also rings the next alarm it remembers, where there is a panel. " if copy else
             "Only the face rings, the next alarm it remembers, once, and only where there is a panel: a clock without one rings nothing. ")
     if s.get("data_back"):
         add("system", "database", "Database", "fail", f"Dawn's data is on a disk of its own, which /etc/fstab mounts at {d}. It was not mounted when "
@@ -170,7 +174,7 @@ def _data_away(s: dict[str, Any], add: Any) -> None:
             face + (
                 # the sceptic, round O: a disk with errors that boot's check does not mend is not mounted at any boot
                 "A disk that is connected and not mounted at boot has, most likely, errors that the check at boot does not mend (journalctl -b -u "
-                f"'systemd-fsck@*' says): sudo e2fsck -f {here} mends what it can (it asks before each change), then reboot; or run the installer "
+                f"'systemd-fsck@*' says): sudo e2fsck -f {shlex.quote(here)} mends what it can (it asks before each change), then reboot; or run the installer "
                 "(sudo /opt/dawn/deploy/install.sh --update), which checks it as boot does, says what it finds, and mounts it once it is sound. "
                 if here else
                 "Connect the disk and reboot, or run the installer (sudo /opt/dawn/deploy/install.sh --update): it mounts the disk once it is sure "
