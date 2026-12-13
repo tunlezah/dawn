@@ -210,26 +210,34 @@ data_kind() { if [ -b "$1" ]; then echo disk; elif [ -f "$1" ]; then echo image;
 new_uuid_cmd() {
   echo "sudo e2fsck -f -p $1; [ \$? -lt 4 ] && sudo tune2fs -U random $1 (should e2fsck say RUN fsck MANUALLY, sudo e2fsck -f $1 asks what to mend; then the same again)"
 }
-# spec_others <UUID=... or LABEL=...> <device>: the devices other than <device> that carry the same UUID or label (a
+# spec_disks <UUID=, LABEL=, PARTUUID= or PARTLABEL=...>: the disks that carry it, as boot finds them: probed afresh
+# (blkid -c /dev/null), never from blkid's cache, which names any file that root once looked at with blkid (an image
+# of the disk kept as a backup, say: the sceptic, round O, had a run mount such a backup as Dawn's data, where findfs
+# had answered from that cache; boot mounts /dev/disk/by-*, which udev makes for block devices alone); and no image
+# attached with losetup (a loop device with a file behind it), which boot does not attach, so mounts for no such line
+# (the sceptic, round Q: a run mounted a backup of the disk so, as Dawn's data; and one attached beside the disk was
+# taken for a second disk, which made a run refuse the disk with words that were not so: spec_images names them)
+spec_disks() {
+  local d
+  blkid -c /dev/null -o device -t "$1" 2>/dev/null | while read -r d; do
+    if [ -n "$d" ] && [ -z "$(loop_image "$d")" ]; then echo "$d"; fi
+  done || true
+}
+# spec_others <UUID=... or LABEL=...> <device>: the disks other than <device> that carry the same UUID or label (a
 # copy of a disk made with dd, say): boot would mount whichever it finds first
 spec_others() {
   local d
-  blkid -c /dev/null -o device -t "$1" 2>/dev/null | while read -r d; do
+  spec_disks "$1" | while read -r d; do
     [ "$(readlink -f -- "$d")" = "$(readlink -f -- "$2")" ] || echo "$d"
   done
 }
-# spec_device <UUID=, LABEL=, PARTUUID= or PARTLABEL=...>: the disk that carries it, found as boot finds one: among
-# block devices only, probed afresh (blkid -c /dev/null), never from blkid's cache, which names any file that root
-# once looked at with blkid (an image of the disk kept as a backup, say: the sceptic, round O, had a run mount such a
-# backup as Dawn's data, where findfs had answered from that cache; boot mounts /dev/disk/by-*, which udev makes for
-# block devices alone). The first, when more than one carries it (spec_others says which others).
+# spec_device <UUID=, LABEL=, PARTUUID= or PARTLABEL=...>: the disk that carries it (spec_disks), a block device; the
+# first, when more than one carries it (spec_others says which others)
 spec_device() {
   local d
-  blkid -c /dev/null -o device -t "$1" 2>/dev/null | while read -r d; do
-    # (an image attached with losetup is no disk: boot mounts none for such a line, and a run mounted a backup of the
-    # disk so as Dawn's data: the sceptic, round Q)
-    if [ -b "$d" ] && [ -z "$(loop_image "$d")" ]; then echo "$d"; break; fi
-  done
+  spec_disks "$1" | while read -r d; do
+    if [ -b "$d" ]; then echo "$d"; break; fi
+  done || true
 }
 # loop_image <device>: the image file behind a loop device (one that losetup attached), or nothing
 loop_image() { head -n 1 "/sys/class/block/${1##*/}/loop/backing_file" 2>/dev/null || true; }

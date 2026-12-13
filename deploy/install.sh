@@ -291,9 +291,9 @@ sd_instead() {
 # made of it.)
 away_runs_on() {
   if dawn_db_ok "$DATA_MP"; then
-    echo "Until it is, Dawn runs on a copy of its data on the SD card under $DATA_MP, made in memory: its alarms ring as they were the day the data moved off the card (one deleted since can ring: switch it off from the phone or the face; one added since does not), what is changed meanwhile lasts until the disk is back or the Pi restarts (neither the SD card nor the disk is written), and the face also rings the next alarm it remembers"
+    echo "Until Dawn starts with $DATA_MP mounted, it runs on a copy of its data on the SD card under $DATA_MP, made in memory: its alarms ring as they were the day the data moved off the card (one deleted since can ring: switch it off from the phone or the face; one added since does not), what is changed meanwhile lasts until the disk is back or the Pi restarts (neither the SD card nor the disk is written), and the face also rings the next alarm it remembers"
   else
-    echo "Until it is, Dawn runs without its data (there is no copy of it on the SD card under $DATA_MP to use): only the face rings, the next alarm it remembers, once, and only where there is a panel; a clock without one rings nothing"
+    echo "Until Dawn starts with $DATA_MP mounted, it runs without its data (there is no copy of it on the SD card under $DATA_MP to use): only the face rings, the next alarm it remembers, once, and only where there is a panel; a clock without one rings nothing"
   fi
 }
 # start_after_data: what stop_for_data stopped is started again, as soon as Dawn's data is in place or the run ends.
@@ -840,7 +840,7 @@ move_data_mount() {
 # start_after_data).
 DATA_NOT_UP="" DATA_NOT_UP_FIX=""
 bring_up_fstab_data() {
-  local line spec dev lopts bad others opt="" why="" again ref src sd_newer=0 passno rc images elsewhere
+  local line spec dev lopts bad others opt="" why="" again ref src sd_newer=0 passno rc images found loops elsewhere
   line="$(fstab_line_for /etc/fstab "$DATA_MP")"
   spec="${line%%[[:space:]]*}"
   DATA_NOT_UP="" DATA_NOT_UP_FIX="run this again"
@@ -869,10 +869,12 @@ bring_up_fstab_data() {
     DATA_NOT_UP_FIX="see that it is connected (lsblk -f lists the disks there are), then run this again"
     case "$spec" in
       UUID=*|LABEL=*|PARTUUID=*|PARTLABEL=*)
-        images="$(spec_images "$spec" | paste -sd ' ' - | printable)"
-        if [ -n "$images" ]; then
+        found="$(spec_images "$spec")"
+        if [ -n "$found" ]; then
+          images="$(printf '%s\n' "$found" | paste -sd ' ' - | printable)"
+          loops="$(printf '%s\n' "$found" | cut -d ' ' -f 1 | paste -sd ' ' - | printable)"
           DATA_NOT_UP="$spec, which /etc/fstab mounts there, is on no disk, only on an image attached with losetup: $images (a copy of the disk, say), which boot does not mount for such a line"
-          DATA_NOT_UP_FIX="connect the disk Dawn's data is on, then run this again (sudo losetup -d <the loop device> detaches the image); an image is used only when the line names its path"
+          DATA_NOT_UP_FIX="connect the disk Dawn's data is on (an image attached with losetup is mounted for no such line, by a run or by boot: sudo losetup -d $loops detaches it; to run Dawn on an image, the line names its path), then run this again"
         fi;;
     esac
     return 1
@@ -1129,7 +1131,8 @@ data_spec_alone() {
   spec="$(fstab_line_for /etc/fstab "$DATA_MP")"
   spec="${spec%%[[:space:]]*}"
   case "$spec" in UUID=*|LABEL=*|PARTUUID=*|PARTLABEL=*) ;; *) return 0;; esac
-  all="$(blkid -c /dev/null -o device -t "$spec" 2>/dev/null | paste -sd ' ' - || true)"
+  # (the disks: an image attached with losetup, to look at a backup, say, is none: spec_disks)
+  all="$(spec_disks "$spec" | paste -sd ' ' - || true)"
   [ "$(printf '%s\n' "$all" | wc -w)" -gt 1 ] || return 0
   src="$(src_name "$(findmnt -n -o SOURCE --mountpoint "$DATA_MP")")"
   # A new UUID changes no label and no partition's id (the sceptic, round O: followed for a LABEL= line, the next run

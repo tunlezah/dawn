@@ -170,7 +170,7 @@ def _data_away(s: dict[str, Any], add: Any) -> None:
     else:
         here = s.get("data_disk_here")
         add("system", "database", "Database", "fail", f"Dawn's data is on a disk of its own, which /etc/fstab mounts at {d}, and it was not mounted when "
-            f"dawn-core started{f', although it is connected ({here})' if here else ''}. Until it is, dawn-core runs on {runs_on}.",
+            f"dawn-core started{f', although it is connected ({here})' if here else ''}. Until dawn-core starts with it mounted, it runs on {runs_on}.",
             face + (
                 # the sceptic, round O: a disk with errors that boot's check does not mend is not mounted at any boot
                 "A disk that is connected and not mounted at boot has, most likely, errors that the check at boot does not mend (journalctl -b -u "

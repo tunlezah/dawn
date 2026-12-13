@@ -64,11 +64,12 @@ end it still restarts Dawn's services and the ones around them, as every run did
   old advice left both disks with the label, and the next run mounted neither). A UUID or a label is looked for among
   block devices only, as boot does, never in blkid's cache, which can name an image file (a backup of the disk) that
   root once looked at, nor on an image attached with `losetup`, which is named instead: a run mounted such a backup
-  as Dawn's data. A disk mounted somewhere else is said to be so, with the `umount` that lets the run go on (e2fsck
-  stopped at it, and the run said boot would not mount it). When a run copies the SD card's copy onto a disk after
-  the data had moved off the card (a line names a disk for it, or did, or the note the first move leaves on the card
-  says so), it says that copy is as old as that day, and that a backup saved since is the newer data. The directory
-  on the SD card is the `dawn` user's before the partition is mounted over it.
+  as Dawn's data; nor is one attached beside the disk taken for a second disk (a run refused the disk so, and
+  advised it a new UUID). A disk mounted somewhere else is said to be so, with the `umount` that lets the run go
+  on (e2fsck stopped at it, and the run said boot would not mount it). When a run copies the SD card's copy onto a
+  disk after the data had moved off the card (a line names a disk for it, or did, or the note the first move leaves
+  on the card says so), it says that copy is as old as that day, and that a backup saved since is the newer data. The
+  directory on the SD card is the `dawn` user's before the partition is mounted over it.
 - **Dawn's data comes along onto a partition or an image of its own**: what is in `/var/lib/dawn` (alarms, settings,
   stations) is copied onto it before `/var/lib/dawn` is mounted from it, with Dawn's services stopped meanwhile and
   started again as soon as the data is in place, however the run ends (unless it is killed outright). Should what

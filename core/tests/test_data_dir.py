@@ -344,7 +344,7 @@ async def test_dawn_core_rings_the_old_copy_and_takes_changes_while_its_disk_is_
             assert diag.status_code == 200, diag.text
             checks = {x["id"]: x for x in diag.json()["checks"]}
             away = checks["system.database"]
-            assert away["status"] == "fail" and "it was not mounted when dawn-core started. Until it is, dawn-core runs on a copy of the copy of its database" in away["detail"]
+            assert away["status"] == "fail" and "it was not mounted when dawn-core started. Until dawn-core starts with it mounted, it runs on a copy of the copy of its database" in away["detail"]
             assert "its alarms ring as they were that day (one deleted since can ring: switch it off, skip it or delete it, here or on the face" in away["detail"]
             assert "what is changed now lasts until the disk is back or the Pi restarts (neither the SD card nor the disk is written)" in away["detail"]
             assert away["hint"].startswith("The face also rings the next alarm it remembers, where there is a panel. Connect the disk and reboot")
