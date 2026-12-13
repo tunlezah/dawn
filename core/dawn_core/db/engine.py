@@ -6,8 +6,10 @@ cannot be opened, must not keep dawn-core (and with it every alarm) from
 starting. The file is opened for writing; if that fails it is opened read-only
 (the alarms are read, nothing can be saved); if even that fails an empty
 in-memory database stands in, and `mode` says so for Diagnostics and the face.
-The file is not opened at all when Dawn's data is on a disk that is not
-mounted (`away`): it is the SD card's old copy (system/datadir.py).
+When Dawn's data is on a disk that is not mounted (`away`), the file here is
+the SD card's old copy (system/datadir.py): it is read, never written, as a
+read-only card is: its alarms ring as they were, and nothing set meanwhile
+is hidden under the disk once it is back.
 
 An in-memory database exists only on its connection: it is one connection,
 shared by every thread (Diagnostics and its history run in threads of their
@@ -49,17 +51,21 @@ def _why(e: BaseException) -> str:
 
 class Database:
     def __init__(self, path: str | Path, away: str | None = None):
-        """`away`: why the file is not Dawn's database even if it is there (Dawn's data is on a disk that is not
-        mounted, and the file is the SD card's old copy under it: system/datadir.py). It is not opened then."""
+        """`away`: why the file is not Dawn's database as it is now (Dawn's data is on a disk that is not mounted, and
+        the file is the SD card's old copy under it: system/datadir.py). It is then only read (immutable: no lock, no
+        -wal or -shm made, nothing written), or, when there is none to read, not used at all."""
         self.path = Path(path)
+        self.away = away
         self.write_errors = 0  # writes that failed (storage read-only or full); Diagnostics shows them
         self.last_write_error: str | None = None
         self._write_error_logged = 0.0
         self.mode = "rw"  # rw | ro (the file is read, nothing can be saved) | memory (nothing could be read)
         self.open_error: str | None = None  # why it is not rw
         # what is wrong with the directory, said plainly (missing, or another user's): Diagnostics says to run the
-        # installer then, rather than to check the SD card
+        # installer then, rather than to check the SD card; dir_kind is which (missing, unreachable, not_dir, read_only,
+        # mode: its own, without write permission; not_writable: another user's)
         self.dir_problem: str | None = None
+        self.dir_kind: str | None = None
         # read-only, with a write-ahead log beside the file that this open cannot read: what was read is as of the last
         # checkpoint, so alarms changed since then are missing and the face's own memory of them is the better one
         self.stale = False
@@ -69,8 +75,23 @@ class Database:
             self.mode = "memory"
             return
         if away is not None:
-            self.open_error = away
-            log.critical("%s not opened: %s; running with an empty in-memory database: no alarms are known", self.path, away)
+            # the alarms of that day ring, rather than none (the face's one remembered alarm, once; on a clock without
+            # a panel, nothing): the owner's choice, after the sceptic's round-O review
+            if self.path.is_file():
+                try:
+                    self.engine = self._open(f"sqlite:///file:{self.path}?mode=ro&immutable=1&uri=true", create=False)
+                    self.mode = "ro"
+                    self.open_error = f"{away}: the copy on the SD card under it, as old as the day the data moved off the card, is read, not written"
+                    self.stale = self._wal_unread()
+                    if self.stale:
+                        self.open_error += "; its write-ahead log is not read, so what was changed in it last may be missing"
+                    log.critical("%s is read, not written: %s; its alarms ring as they were, nothing is saved", self.path, away)
+                    return
+                except Exception as e:  # noqa: BLE001
+                    self.open_error = f"{away}; the copy on the SD card under it cannot be read ({_why(e)})"
+            else:
+                self.open_error = f"{away}; there is no copy of Dawn's database on the SD card under it"
+            log.critical("%s not read: %s; running with an empty in-memory database: no alarms are known", self.path, self.open_error)
             self.engine = self._open("sqlite://", create=True)
             self.mode = "memory"
             return
@@ -82,7 +103,7 @@ class Database:
             self.engine = self._open(f"sqlite:///{self.path}", create=True)
             return
         except Exception as e:  # noqa: BLE001
-            self.dir_problem = self._dir_problem()
+            self.dir_kind, self.dir_problem = self._dir_problem() or (None, None)
             self.open_error = self.dir_problem or _why(e)
             log.error("cannot open %s for writing (%s); trying read-only", self.path, _why(e) if self.dir_problem is None else f"{self.dir_problem}: {_why(e)}")
         try:
@@ -90,12 +111,9 @@ class Database:
             self.engine = self._open(f"sqlite:///file:{self.path}?mode=ro&immutable=1&uri=true", create=False)
             self.mode = "ro"
             log.error("%s is read-only: alarms and settings are read from it, but nothing can be saved", self.path)
-            wal = self.path.with_name(self.path.name + "-wal")
-            try:
-                self.stale = wal.stat().st_size > 0
-            except OSError:
-                self.stale = False
+            self.stale = self._wal_unread()
             if self.stale:
+                wal = self.path.with_name(self.path.name + "-wal")
                 self.open_error = f"{self.open_error}; {wal.name} is present and an immutable open does not read it: changes since the last checkpoint are missing"
                 log.critical("%s has a write-ahead log this read-only open cannot read: alarms changed since the last checkpoint are missing", self.path)
             return
@@ -107,23 +125,39 @@ class Database:
         self.engine = self._open("sqlite://", create=True)
         self.mode = "memory"
 
-    def _dir_problem(self) -> str | None:
-        """What keeps this user from making the file in its directory, or None."""
+    def _wal_unread(self) -> bool:
+        """A write-ahead log beside the file, which an immutable open does not read."""
+        try:
+            return self.path.with_name(self.path.name + "-wal").stat().st_size > 0
+        except OSError:
+            return False
+
+    def _dir_problem(self) -> tuple[str, str] | None:
+        """What keeps this user from making the file in its directory (its kind, and in words), or None."""
         d = self.path.parent
         try:
             st = d.stat()
         except (FileNotFoundError, NotADirectoryError):
-            return f"the data directory {d} is missing"
+            return "missing", f"the data directory {d} is missing"
         except OSError as e:
-            return f"the data directory {d} cannot be reached ({e.strerror})"
+            return "unreachable", f"the data directory {d} cannot be reached ({e.strerror})"
         if not stat.S_ISDIR(st.st_mode):
-            return f"the data directory {d} is not a directory"
+            return "not_dir", f"the data directory {d} is not a directory"
         if not os.access(d, os.W_OK | os.X_OK):
+            # storage gone read-only is no one's to put right by owners (the sceptic, round O: it was said to be
+            # "dawn's, and dawn-core cannot write in it", and the installer was the advice)
+            try:
+                if os.statvfs(d).f_flag & os.ST_RDONLY:
+                    return "read_only", f"the data directory {d} is on storage that is read-only"
+            except OSError:
+                pass
+            if st.st_uid == os.geteuid():
+                return "mode", f"the data directory {d} is dawn-core's own, but its mode ({stat.filemode(st.st_mode)}) does not let it write there"
             try:
                 owner = pwd.getpwuid(st.st_uid).pw_name
             except KeyError:
                 owner = f"uid {st.st_uid}"
-            return f"the data directory {d} is {owner}'s, and dawn-core cannot write in it"
+            return "not_writable", f"the data directory {d} is {owner}'s, and dawn-core cannot write in it"
         return None
 
     def _open(self, url: str, *, create: bool) -> Engine:

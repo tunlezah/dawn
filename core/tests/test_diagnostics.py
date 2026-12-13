@@ -403,9 +403,36 @@ def test_system_checks_report_self_repair_and_the_database() -> None:
     # the data directory is missing, or another user's: the installer puts that right, not a look at the SD card
     why = "the data directory /var/lib/dawn is root's, and dawn-core cannot write in it"
     for mode in ("memory", "ro"):
-        f = {**base, "system": {**base["system"], "db_mode": mode, "db_open_error": why, "db_dir_problem": why, "data_dir": "/var/lib/dawn"}}
+        f = {**base, "system": {**base["system"], "db_mode": mode, "db_open_error": why, "db_dir_problem": why, "db_dir_kind": "not_writable", "data_dir": "/var/lib/dawn"}}
         d = {x.id: x for x in system.checks(f)}["system.database"]
         assert why in d.detail and "sudo /opt/dawn/deploy/install.sh --update" in (d.hint or "") and "SD card" not in (d.hint or "")
+    # storage gone read-only, and a mode of its own: neither is the installer's to put right (the sceptic, round O)
+    for mode in ("memory", "ro"):
+        why = "the data directory /var/lib/dawn is on storage that is read-only"
+        f = {**base, "system": {**base["system"], "db_mode": mode, "db_open_error": why, "db_dir_problem": why, "db_dir_kind": "read_only", "data_dir": "/var/lib/dawn"}}
+        d = {x.id: x for x in system.checks(f)}["system.database"]
+        assert why in d.detail and "has gone read-only" in (d.hint or "") and "installer cannot change that" in (d.hint or ""), d.hint
+        assert "it makes the data directory the dawn user's" not in (d.hint or "")
+        why = "the data directory /var/lib/dawn is dawn-core's own, but its mode (dr-xr-xr-x) does not let it write there"
+        f = {**base, "system": {**base["system"], "db_mode": mode, "db_open_error": why, "db_dir_problem": why, "db_dir_kind": "mode", "data_dir": "/var/lib/dawn"}}
+        d = {x.id: x for x in system.checks(f)}["system.database"]
+        assert "sudo chmod u+rwx /var/lib/dawn lets dawn-core write there again" in (d.hint or "") and "installer" not in (d.hint or "")
+    # the data disk away, and connected all the same: its check at boot failed, most likely (the sceptic, round O)
+    away = "its data disk, UUID=c0ffee00, was not mounted at /var/lib/dawn when dawn-core started, and the old copy on the SD card under it is not opened"
+    for here in (None, "/dev/disk/by-uuid/c0ffee00"):
+        f = {**base, "system": {**base["system"], "db_mode": "memory", "db_open_error": away, "data_away": away, "data_dir": "/var/lib/dawn", "data_disk_here": here}}
+        d = {x.id: x for x in system.checks(f)}["system.database"]
+        assert d.status == "fail" and ("although it is connected (/dev/disk/by-uuid/c0ffee00)" in d.detail) is bool(here)
+        assert ("Connect the disk and reboot" in (d.hint or "")) is not here
+        if here:
+            assert "journalctl -b -u 'systemd-fsck@*' says): sudo e2fsck -f /dev/disk/by-uuid/c0ffee00 mends what it can" in (d.hint or "")
+        assert "take the line for /var/lib/dawn out of /etc/fstab" in (d.hint or "")
+    # not a directory: the installer stops at it (only root can have put it there), so it is moved aside first (the
+    # sceptic, round O: the hint was to run the installer, which then failed with a text that blamed the SD card)
+    why = "the data directory /var/lib/dawn is not a directory"
+    f = {**base, "system": {**base["system"], "db_mode": "memory", "db_open_error": why, "db_dir_problem": why, "db_dir_kind": "not_dir", "data_dir": "/var/lib/dawn"}}
+    d = {x.id: x for x in system.checks(f)}["system.database"]
+    assert why in d.detail and "move it aside (sudo mv /var/lib/dawn /var/lib/dawn.not-a-directory), then run the installer" in (d.hint or "")
 
 
 def test_dab_history_tells_an_alarms_restart_from_the_supervisors() -> None:

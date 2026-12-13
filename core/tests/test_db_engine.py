@@ -127,7 +127,9 @@ def test_a_data_directory_that_is_missing_or_not_dawns_is_said_so(tmp_path: Path
     (tmp_path / "file").write_text("x")
     db = Database(tmp_path / "file" / "data" / "dawn.db")
     assert db.mode == "memory" and db.open_error == db.dir_problem == f"the data directory {tmp_path / 'file' / 'data'} is missing"
-    assert Database(tmp_path / "file" / "dawn.db").open_error == f"the data directory {tmp_path / 'file'} is not a directory"
+    assert db.dir_kind == "missing"
+    not_dir = Database(tmp_path / "file" / "dawn.db")
+    assert not_dir.open_error == f"the data directory {tmp_path / 'file'} is not a directory" and not_dir.dir_kind == "not_dir"
     # another user's (root's, to the dawn user: the top of a fresh disk, or what an old install left on the SD card)
     data, empty = tmp_path / "data", tmp_path / "empty"
     empty.mkdir()
@@ -143,9 +145,29 @@ def test_a_data_directory_that_is_missing_or_not_dawns_is_said_so(tmp_path: Path
 
     monkeypatch.setattr(Database, "_open", no_write)
     monkeypatch.setattr(os, "access", lambda p, mode, **kw: False if Path(p) in (data, empty) else real_access(p, mode, **kw))
+    # dawn-core is another user than the directory's owner here (the tests may run as its owner, root even)
+    me = os.geteuid()
+    monkeypatch.setattr(os, "geteuid", lambda: me + 4321)
     owner = pwd.getpwuid(data.stat().st_uid).pw_name
     db = Database(data / "dawn.db")  # read, nothing saved: the reason is the directory
     assert db.mode == "ro" and db.open_error == db.dir_problem == f"the data directory {data} is {owner}'s, and dawn-core cannot write in it"
+    assert db.dir_kind == "not_writable"
     assert db.get("audio.volume") == 42
     db = Database(empty / "dawn.db")  # nothing to read either
     assert db.mode == "memory" and db.degraded and db.open_error == f"the data directory {empty} is {owner}'s, and dawn-core cannot write in it"
+    # its own, without write permission: a mode to change, not an owner (nor the installer, which does not change modes)
+    monkeypatch.setattr(os, "geteuid", lambda: data.stat().st_uid)
+    db = Database(empty / "dawn.db")
+    assert db.dir_kind == "mode" and db.open_error.startswith(f"the data directory {empty} is dawn-core's own, but its mode (d")
+    # storage gone read-only (the sceptic, round O: it was said to be dawn's, with the installer as the advice)
+    real_statvfs = os.statvfs
+
+    class ReadOnly:
+        def __init__(self, p):
+            self.f_flag = real_statvfs(p).f_flag | os.ST_RDONLY
+
+    monkeypatch.setattr(os, "statvfs", lambda p: ReadOnly(p) if Path(p) in (data, empty) else real_statvfs(p))
+    db = Database(empty / "dawn.db")
+    assert db.dir_kind == "read_only" and db.open_error == f"the data directory {empty} is on storage that is read-only"
+    db = Database(data / "dawn.db")
+    assert db.mode == "ro" and db.dir_kind == "read_only" and db.get("audio.volume") == 42

@@ -156,6 +156,16 @@ top_names() {
          | LC_ALL=C tr -c '[:print:]\000' '?' | tr '\000' '\n')" || { echo "(what is there cannot be read)"; return 0; }
   [ -z "$out" ] || printf '%s\n' "$out" | awk 'NR <= 5'
 }
+# printable: what a process of the dawn user's wrote (a unit's journal and status), or a disk's label, as it is shown to
+# root: control characters (C0 but tab and newline, DEL, and C1) as "?", and what is not UTF-8 left out, so that no
+# terminal escape reaches root's terminal or a log; UTF-8 text stays as it is (journalctl -o cat prints escapes)
+printable() {
+  if command -v iconv >/dev/null 2>&1; then
+    LC_ALL=C tr '\000' '?' | { iconv -f UTF-8 -t UTF-8 -c 2>/dev/null || true; } | LC_ALL=C sed 's/[\x01-\x08\x0b-\x1f\x7f]/?/g; s/\xc2[\x80-\x9f]/?/g'
+  else
+    LC_ALL=C tr -c '[:print:]\t\n' '?'
+  fi
+}
 # dawns_data_strangers <directory>: what at its top is none of Dawn's (top_names)
 dawns_data_strangers() { top_names "$1" ! "${DAWNS_DATA_FIND[@]}"; }
 # dawn_db_ok <directory>: status 0 when its dawn.db is a database, as far as can be told without opening it as one: a
@@ -197,6 +207,17 @@ spec_others() {
   local d
   blkid -c /dev/null -o device -t "$1" 2>/dev/null | while read -r d; do
     [ "$(readlink -f -- "$d")" = "$(readlink -f -- "$2")" ] || echo "$d"
+  done
+}
+# spec_device <UUID=, LABEL=, PARTUUID= or PARTLABEL=...>: the disk that carries it, found as boot finds one: among
+# block devices only, probed afresh (blkid -c /dev/null), never from blkid's cache, which names any file that root
+# once looked at with blkid (an image of the disk kept as a backup, say: the sceptic, round O, had a run mount such a
+# backup as Dawn's data, where findfs had answered from that cache; boot mounts /dev/disk/by-*, which udev makes for
+# block devices alone). The first, when more than one carries it (spec_others says which others).
+spec_device() {
+  local d
+  blkid -c /dev/null -o device -t "$1" 2>/dev/null | while read -r d; do
+    if [ -b "$d" ]; then echo "$d"; break; fi
   done
 }
 # root_only_path <file>: status 0 when only root can change <file> (links resolved), or put another in its place: it

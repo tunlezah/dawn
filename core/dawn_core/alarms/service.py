@@ -994,7 +994,9 @@ class AlarmService(Service):
         # nothing could be read from the database, or what was read may miss recent changes (a read-only open that
         # cannot see the write-ahead log): the alarms are not to be trusted here, and the face rings from what it last
         # heard (alarms/degraded on the face)
-        unreliable = self.ctx.db.degraded or self.ctx.db.stale
+        # (and Dawn's data away: what is read is the SD card's old copy; the face keeps its own memory of the next
+        # alarm, and rings it too, should that be one the old copy does not have)
+        unreliable = self.ctx.db.degraded or self.ctx.db.stale or getattr(self.ctx.db, "away", None) is not None
         st.degraded = unreliable or (self._rows_error is not None and not self._rows_cache)
         st.degraded_reason = self.ctx.db.open_error if unreliable else self._rows_error
         self.ctx.store.touch()

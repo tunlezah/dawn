@@ -106,7 +106,9 @@ function Banners({ s, connected }: { s: UIState; connected: boolean }) {
   if (s.alarms.degraded) {
     return (
       <div className="am-banner warn" role="alert">
-        <span>Dawn cannot read its alarms right now{s.alarms.degraded_reason ? ` (${s.alarms.degraded_reason})` : ''}. This list may be out of date; the face still rings from what it last knew.</span>
+        {/* the storage itself (its database unreadable, or Dawn's data disk away and the SD card's old copy read): nothing changed is
+            kept; or only the alarm rows cannot be read */}
+        <span>{s.system.storage_error ? 'Dawn cannot save to its storage right now' : 'Dawn cannot read its alarms right now'}{s.alarms.degraded_reason ? ` (${s.alarms.degraded_reason})` : ''}. This list may be out of date; the face also rings from what it last knew.</span>
       </div>
     );
   }

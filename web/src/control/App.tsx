@@ -115,6 +115,13 @@ export function App() {
       <main className="flex-1 min-w-0 p-4 pb-24 sm:pb-6 max-w-3xl mx-auto w-full">
         {!connected && <div className="mb-3 text-sm text-warn chip">Reconnecting to {state.system.hostname || 'dawn'}…</div>}
         {state.system.config_error && <div className="mb-3 text-sm text-err chip">Config error: {state.system.config_error}</div>}
+        {state.system.storage_error && (
+          // every page: presets and stations changed now are lost too, not only alarms (the sceptic, round O)
+          <div className="mb-3 text-sm text-warn chip" role="status">
+            Dawn cannot save to its storage right now ({state.system.storage_error}): alarms, presets and stations changed now are not
+            kept, and are gone when Dawn restarts; the face rings from what it last knew. Diagnostics says why, and what to do.
+          </div>
+        )}
         <Page path={path} />
       </main>
       <nav className="sm:hidden fixed bottom-0 inset-x-0 border-t border-border bg-elev/95 backdrop-blur flex justify-around px-1 py-1.5 pb-[max(env(safe-area-inset-bottom),6px)] overflow-x-auto">

@@ -17,7 +17,7 @@ export const LOCAL_MAX_MS = 60 * 60_000; // an alarm stops an hour after it firs
 export const LOCAL_SNOOZE_MS = 9 * 60_000;
 const KEY = 'dawn.face.backup';
 export const DOWN_WHY = 'Dawn is not responding';
-export const DEGRADED_WHY = 'Dawn cannot read its alarms';
+export const DEGRADED_WHY = 'Dawn cannot use its alarms as saved';
 export const STUCK_WHY = 'Dawn is not keeping time';
 
 /** What the face last heard from core about alarms. */

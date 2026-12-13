@@ -34,8 +34,8 @@ class DawnContext:
         self.sim = is_sim()
         self.store = StateStore(tz=self.config.general.timezone)
         self.data_dir = self._data_dir()
-        # Dawn's data on a disk that /etc/fstab names and that is not mounted: the copy on the SD card under it is not
-        # used, and the database is an empty one in memory (system/datadir.py)
+        # Dawn's data on a disk that /etc/fstab names and that is not mounted: the copy on the SD card under it is read,
+        # not written (db/engine.py), and the face keeps its own memory of the next alarm (alarms/service.py)
         self.data_away = data_away(self.data_dir)
         self.runtime_dir = self._runtime_dir()
         self.db = Database(self.data_dir / "dawn.db", away=self.data_away)
@@ -47,6 +47,7 @@ class DawnContext:
         self.ws_hub: Any = None  # api.ws.WsHub, set by the app (Diagnostics lists the connected clients)
         self.store.state.system.sim = self.sim
         self.store.state.system.config_error = cfg_mgr.last_error  # a file that only partly validated at start
+        self.store.state.system.storage_error = None if self.db.mode == "rw" else (self.db.open_error or "its database cannot be written")
         self.cfg_mgr.on_change(self._on_config)
         self.cfg_mgr.on_error(self._on_config_error)
 

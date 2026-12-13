@@ -10,7 +10,7 @@ from typing import Any
 
 from ..context import DawnContext
 from ..logging_setup import RING
-from ..system.datadir import fstab_source, is_mounted
+from ..system.datadir import disk_connected, fstab_source, is_mounted
 from .checks import Check, ago
 from .host import Host
 
@@ -129,14 +129,76 @@ async def collect(ctx: DawnContext, host: Host) -> dict[str, Any]:
             "errors": recent[-8:], "error_count": len(recent), "update_running": st.system.update_running,
             "db_write_errors": ctx.db.write_errors, "db_last_write_error": ctx.db.last_write_error,
             "db_mode": ctx.db.mode, "db_open_error": ctx.db.open_error, "db_path": str(ctx.db.path), "db_stale": ctx.db.stale,
-            "db_dir_problem": getattr(ctx.db, "dir_problem", None),
+            "db_dir_problem": getattr(ctx.db, "dir_problem", None), "db_dir_kind": getattr(ctx.db, "dir_kind", None),
             "data_away": getattr(ctx, "data_away", None), "data_dir": str(ctx.data_dir),
             # looked at once more, as dawn-core would at its next start: the disk mounted since (by hand, or late) is used
             # then; with the line taken out of /etc/fstab since, and nothing mounted, the SD card's copy is
             "data_back": bool(getattr(ctx, "data_away", None)) and is_mounted(ctx.data_dir),
             "data_line_gone": bool(getattr(ctx, "data_away", None)) and fstab_source(ctx.data_dir) is None,
+            # away, and its disk connected now: boot did not mount it although it is there (its check at boot failed,
+            # most likely): "connect the disk" is no advice then
+            "data_disk_here": disk_connected(src) if getattr(ctx, "data_away", None) and (src := fstab_source(ctx.data_dir)) else None,
         },
     }
+
+
+def _data_away(s: dict[str, Any], add: Any) -> None:
+    """Dawn's data on a disk that was not mounted when dawn-core started. The copy on the SD card under it is read, not
+    written (db/engine.py: the owner's choice after the sceptic's round-O review), so its alarms ring as they were the
+    day the data moved off the card; or, with none there, nothing is known. Then: mounted since, the line taken out
+    since, or neither, the disk connected or not (the sceptic, round O: one that fails its check at boot is)."""
+    d, ro = s.get("data_dir"), s.get("db_mode") == "ro"
+    runs_on = ("the copy of its database on the SD card under it, as old as the day the data moved off the card, read and not written: its alarms "
+               "ring as they were that day (one deleted since can ring, one added since does not), and nothing changed now is kept" if ro else
+               "an empty in-memory database, with no copy on the SD card under it to read: no alarms, presets or stations are known")
+    face = ("The face also rings the next alarm it remembers, where there is a panel. " if ro else
+            "Only the face rings, the next alarm it remembers, once, and only where there is a panel: a clock without one rings nothing. ")
+    if s.get("data_back"):
+        add("system", "database", "Database", "fail", f"Dawn's data is on a disk of its own, which /etc/fstab mounts at {d}. It was not mounted when "
+            f"dawn-core started, and is now; dawn-core still runs on {runs_on}.",
+            face + "Start dawn-core again to use the disk: sudo systemctl restart dawn-core (or reboot).")
+    elif s.get("data_line_gone"):
+        add("system", "database", "Database", "fail", f"Dawn's data is on a disk of its own, which was not mounted at {d} when dawn-core started, and "
+            f"/etc/fstab no longer names it; dawn-core still runs on {runs_on}.",
+            face + "To run Dawn on the copy on the SD card, and change it (its alarms, settings and stations as they were the day the data moved off the "
+            "card): sudo systemctl restart dawn-core (or reboot); what is changed then stays on the SD card, under the disk, once the line is back. "
+            "To use the disk instead: put its line back in /etc/fstab, connect it, and reboot.")
+    else:
+        here = s.get("data_disk_here")
+        add("system", "database", "Database", "fail", f"Dawn's data is on a disk of its own, which /etc/fstab mounts at {d}, and it was not mounted when "
+            f"dawn-core started{f', although it is connected ({here})' if here else ''}. Until it is, dawn-core runs on {runs_on}.",
+            face + (
+                # the sceptic, round O: a disk with errors that boot's check does not mend is not mounted at any boot
+                "A disk that is connected and not mounted at boot has, most likely, errors that the check at boot does not mend (journalctl -b -u "
+                f"'systemd-fsck@*' says): sudo e2fsck -f {here} mends what it can (it asks before each change), then reboot; or run the installer "
+                "(sudo /opt/dawn/deploy/install.sh --update), which checks it as boot does, says what it finds, and mounts it once it is sound. "
+                if here else
+                "Connect the disk and reboot, or run the installer (sudo /opt/dawn/deploy/install.sh --update): it mounts the disk once it is sure "
+                "it holds Dawn's data, and starts Dawn on it. ") +
+            f"To run Dawn on the copy on the SD card and change it, take the line for {d} out of /etc/fstab (keep it, to put it back) and reboot: "
+            "what is changed then stays on the SD card, under the disk, once the line is back.")
+
+
+def _dir_hint(s: dict[str, Any], installer: str, storage: str) -> str:
+    """What to do about a data directory dawn-core could not write: by what is wrong with it (db/engine.py's
+    dir_kind). The installer puts right a directory that is missing or another user's; not storage gone read-only
+    (the sceptic, round O: that was said to be dawn's, with the installer as the advice), nor a mode of dawn's own."""
+    kind, d = s.get("db_dir_kind"), s.get("data_dir")
+    if kind == "not_dir":
+        return _not_a_directory(d)
+    if kind == "read_only":
+        return ("The storage it is on has gone read-only (a failing SD card or disk, or errors that ext4 met: dmesg says which); the installer "
+                "cannot change that. Check it (fsck) and reboot once it is sound; restore a backup if what was on it is lost.")
+    if kind == "mode":
+        return f"sudo chmod u+rwx {d} lets dawn-core write there again (ls -ld {d} shows it now); then sudo systemctl restart dawn-core."
+    return installer if s.get("db_dir_problem") else storage
+
+
+def _not_a_directory(d: str | None) -> str:
+    """Something that is not a directory where the data directory goes: the installer stops at it (only root can have
+    put it there, and what it is, the installer cannot tell), so it is moved aside first."""
+    return (f"Something that is not a directory is at {d} (ls -ld {d} shows what): move it aside (sudo mv {d} {d}.not-a-directory), then run the "
+            "installer (sudo /opt/dawn/deploy/install.sh --update): it makes the data directory and starts Dawn again.")
 
 
 def _heat(f: dict[str, Any], add: Any) -> None:
@@ -381,37 +443,20 @@ def checks(f: dict[str, Any]) -> list[Check]:
     s = f["system"]
     if s["config_error"]:
         add("system", "config", "Configuration", "fail", f"config.yaml was rejected: {s['config_error']}", "Fix the value under Settings → All options; the last good config is in use.")
-    if s.get("data_away") and s.get("data_back"):
-        add("system", "database", "Database", "fail", f"Dawn's data is on a disk of its own, which /etc/fstab mounts at {s.get('data_dir')}. It was not "
-            "mounted when dawn-core started, and is now; dawn-core still runs on an empty in-memory database: no alarms, presets or stations are known.",
-            "The face rings by itself at the time of the last alarm it heard of. Start dawn-core again to use the disk: sudo systemctl restart dawn-core "
-            "(or reboot).")
-    elif s.get("data_away") and s.get("data_line_gone"):
-        add("system", "database", "Database", "fail", f"Dawn's data is on a disk of its own, which was not mounted at {s.get('data_dir')} when dawn-core "
-            "started, and /etc/fstab no longer names it; dawn-core still runs on an empty in-memory database: no alarms, presets or stations are known.",
-            "The face rings by itself at the time of the last alarm it heard of. To run Dawn on the copy on the SD card (its alarms, settings and "
-            "stations as they were the day the data moved off the card): sudo systemctl restart dawn-core (or reboot); what is changed then stays "
-            "on the SD card, under the disk, once the line is back. To use the disk instead: put its line back in /etc/fstab, connect it, and reboot.")
-    elif s.get("data_away"):
-        add("system", "database", "Database", "fail", f"Dawn's data is on a disk of its own, which /etc/fstab mounts at {s.get('data_dir')}, and it was not "
-            "mounted when dawn-core started. The copy of Dawn's database on the SD card under it (as old as the day the data moved off the card) "
-            "is not opened, and dawn-core runs on an empty in-memory database: no alarms, presets or stations are known.",
-            "The face rings by itself at the time of the last alarm it heard of. Connect the disk and reboot, or run the installer "
-            "(sudo /opt/dawn/deploy/install.sh --update): it mounts the disk once it is sure it holds Dawn's data, and starts Dawn on it. "
-            f"To run Dawn on the copy on the SD card instead, take the line for {s.get('data_dir')} out of /etc/fstab (keep it, to put it back) "
-            "and reboot: what is changed then stays on the SD card, under the disk, once the line is back.")
+    if s.get("data_away"):
+        _data_away(s, add)
     elif s.get("db_mode") == "memory":
         add("system", "database", "Database", "fail", f"{s.get('db_path')} could not be opened or read at start ({s.get('db_open_error')}); dawn-core runs on an empty in-memory database: "
             "no alarms, presets or stations are known.",
-            "The face rings by itself at the time of the last alarm it heard of. " + (
-                f"Run the installer (sudo /opt/dawn/deploy/install.sh --update): it makes the data directory the dawn user's (or mounts Dawn's disk there, once it is sure "
-                f"it holds Dawn's data) and starts Dawn again; ls -ld {s.get('data_dir')} shows what is there now." if s.get("db_dir_problem") else
+            "The face rings by itself at the time of the last alarm it heard of. " + _dir_hint(
+                s, f"Run the installer (sudo /opt/dawn/deploy/install.sh --update): it makes the data directory the dawn user's (or mounts Dawn's disk there, once it is "
+                   f"sure it holds Dawn's data) and starts Dawn again; ls -ld {s.get('data_dir')} shows what is there now.",
                 "Check the SD card (dmesg, fsck); restore a backup once the storage is sound; a reboot may be enough after a card remount."))
     elif s.get("db_mode") == "ro":
         stale = " Its write-ahead log could not be read, so alarms changed since the last checkpoint are missing here; the face rings from what it last heard." if s.get("db_stale") else ""
         add("system", "database", "Database", "fail", f"{s.get('db_path')} could only be opened read-only at start ({s.get('db_open_error')}): the alarms and settings are read from it, nothing can be saved.{stale}",
-            "Alarms ring as saved; changes made now are lost at the next restart. " + (
-                "Run the installer (sudo /opt/dawn/deploy/install.sh --update): it makes the data directory the dawn user's and starts Dawn again." if s.get("db_dir_problem") else
+            "Alarms ring as saved; changes made now are lost at the next restart. " + _dir_hint(
+                s, "Run the installer (sudo /opt/dawn/deploy/install.sh --update): it makes the data directory the dawn user's and starts Dawn again.",
                 "The storage has probably gone read-only (a failing SD card, or ext4 errors at boot). Check dmesg and reboot once the card is sound."))
     if s.get("db_write_errors"):
         add("system", "db_writes", "Saving to storage", "fail", f"{s['db_write_errors']} write(s) to the database failed since start; last: {s['db_last_write_error']}.",

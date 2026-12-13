@@ -1,24 +1,29 @@
 """Whether Dawn's data is where dawn-core finds it.
 
 The installer can put Dawn's data on a disk of its own (`--data-device`, `--data-image-mb`), mounted over the data
-directory by a line in /etc/fstab with `nofail`: a disk missing at boot (or slower than its 30 s) does not stop the
-Pi. What is in the directory then is the copy on the SD card from the day the data moved off it. dawn-core does not
-open the database in it: its alarms are as old as that day (an alarm deleted since would ring), and what was changed
-in it would be hidden, without a word, once the disk is mounted again. It runs without its data instead, on an empty
-in-memory database (the face rings the next alarm it remembers, as for an unreadable database), and says why.
+directory by a line in /etc/fstab with `nofail`: a disk missing at boot (or slower than its 30 s, or failing its check
+at boot) does not stop the Pi. What is in the directory then is the copy on the SD card from the day the data moved off
+it. dawn-core reads the database in it, and never writes it (db/engine.py): its alarms ring as they were that day (one
+deleted since can ring, one added since does not), and nothing is changed in it, which would be hidden, without a
+word, once the disk is mounted again. Without such a copy, it runs on an empty in-memory database. Either way the face
+also rings the next alarm it remembers, and the face, the web app and Diagnostics say why.
 It looks once, at start: the installer, or the next boot, mounts the disk and starts it again; taking the line out
-of /etc/fstab puts Dawn back on the SD card.
+of /etc/fstab puts Dawn back on the SD card, written.
 """
 
 from __future__ import annotations
 
 import os
 import re
+import stat
 from pathlib import Path
 
 FSTAB = Path("/etc/fstab")
 MOUNTINFO = Path("/proc/self/mountinfo")
-_OCTAL = re.compile(r"\\([0-7]{3})")  # fstab and mountinfo write a space as \040, a tab as \011, a backslash as \134
+# fstab and mountinfo write a space as \040, a tab as \011, a newline as \012, a backslash as \134: those four only are
+# read (libmount reads no other, nor does systemd: a line for /var/lib/\144awn is no line for /var/lib/dawn; the
+# sceptic, round O)
+_OCTAL = re.compile(r"\\(040|011|012|134)")
 # Fields are split where the kernel (mountinfo: at single spaces, lines at newlines) and libmount (fstab: at spaces and
 # tabs) split them, and nowhere else: str.split() also splits at characters the kernel writes as they are (\x1c-\x1f,
 # \v, \f, \r, U+0085, U+00A0, U+2028), with which a mount anyone may make (FUSE) could read as one at the data
@@ -73,10 +78,41 @@ def is_mounted(path: str | Path, mountinfo: Path | None = None) -> bool:
     return False
 
 
+_BY = {"UUID": "by-uuid", "LABEL": "by-label", "PARTUUID": "by-partuuid", "PARTLABEL": "by-partlabel"}
+_UDEV_KEEP = set("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz#+-.:=@_")
+
+
+def _udev_name(value: str) -> str:
+    """A label or id as udev names its link in /dev/disk/by-*: anything but [0-9A-Za-z#+-.:=@_] and UTF-8 as \\xNN."""
+    return "".join(c if c in _UDEV_KEEP or ord(c) > 127 else f"\\x{ord(c):02x}" for c in value)
+
+
+def _is_block(path: str) -> bool:
+    try:
+        return stat.S_ISBLK(os.stat(path).st_mode)
+    except OSError:
+        return False
+
+
+def disk_connected(src: str, is_block=_is_block) -> str | None:
+    """The path of the disk an fstab line's first field names (UUID=, LABEL=, PARTUUID=, PARTLABEL=: udev's links in
+    /dev/disk; or /dev/...), when it is connected now; None when it is not, or the line names no disk (an image)."""
+    key, sep, value = src.partition("=")
+    if sep and key in _BY:
+        names = [_udev_name(value)] + ([value.lower()] if key == "UUID" and value.lower() != value else [])
+        paths = [f"/dev/disk/{_BY[key]}/{n}" for n in names]
+    elif src.startswith("/dev/"):
+        paths = [src]
+    else:
+        return None
+    return next((p for p in paths if is_block(p)), None)
+
+
 def data_away(path: str | Path, fstab: Path | None = None, mountinfo: Path | None = None) -> str | None:
     """Why the data directory `path` does not hold Dawn's data, or None when it does: /etc/fstab mounts a disk there,
-    and nothing is mounted. Looked at when dawn-core starts, and said on the face and in Diagnostics, so short."""
+    and nothing is mounted. Looked at when dawn-core starts, and said on the face and in Diagnostics (with what is made
+    of the copy on the SD card: db/engine.py), so short."""
     src = fstab_source(path, fstab)
     if src is None or is_mounted(path, mountinfo):
         return None
-    return f"its data disk, {src}, was not mounted at {path} when dawn-core started, and the old copy on the SD card under it is not opened"
+    return f"its data disk, {src}, was not mounted at {path} when dawn-core started"
