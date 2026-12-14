@@ -43,7 +43,8 @@ export interface AlarmSummary {
   /** fingerprint of its settings: sent back as If-Match, it turns a stale overwrite into a 412 */
   version: string;
 }
-export interface NextAlarm { id: number; label: string; at: string; in_seconds: number; light_wake_at: string | null }
+/** `created`: when the alarm was made; with its id it names the alarm (SQLite gives an id again) */
+export interface NextAlarm { id: number; label: string; at: string; in_seconds: number; light_wake_at: string | null; created?: string | null }
 export interface RingingInfo {
   kind: 'alarm' | 'nap'; alarm_id: number | null; label: string; started_at: string; snoozed_until: string | null;
   /** the occurrence (scheduled time) of the alarm that rings; `test`: a test of it, not the alarm */
@@ -64,7 +65,7 @@ export interface AlarmsState {
   degraded: boolean; degraded_reason: string | null;
   /** Dawn's data disk away: the alarms of the SD card's copy the person has changed since, each with the occurrence it
    *  was due at when the copy was made: the face drops its ring of that very occurrence */
-  changed_away?: { id: number; at: string }[];
+  changed_away?: { id: number; at: string; created?: string | null }[];
   /** the alarm engine ticks; false: core answers but evaluates no alarm, and the face rings by itself */
   engine_alive: boolean;
 }

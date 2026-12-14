@@ -166,6 +166,9 @@ class NextAlarm(BaseModel):
     id: int
     label: str
     at: str
+    # when the alarm was made: with its id, which SQLite can give again to another, it names the alarm (the face keeps it
+    # with its memory of the next alarm: security review, round U)
+    created: str | None = None
     in_seconds: int
     light_wake_at: str | None = None  # when its light-wake starts, if it has one
 
@@ -175,6 +178,7 @@ class AwayChange(BaseModel):
     at when the copy was made (AlarmsState.changed_away)."""
     id: int
     at: str
+    created: str | None = None  # (NextAlarm.created)
 
 
 class RingingInfo(BaseModel):

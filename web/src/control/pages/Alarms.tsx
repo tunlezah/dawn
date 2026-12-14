@@ -1,5 +1,6 @@
 import { useEffect, useState as useReactState } from 'react';
 import { useState } from '../../shared/store';
+import { leaveHint } from '../../shared/storage';
 import { Card, ClockInput, Empty, Row, Sheet, Switch } from '../../shared/components';
 import { api, actions, ApiError, errorText, ifMatch } from '../../shared/api';
 import { fmtDayTime } from '../../shared/time';
@@ -102,7 +103,7 @@ export function Alarms() {
       </Card>
 
       <Card title="On leave">
-        <Row label="Suppress repeating alarms until" hint="Inclusive. One-off alarms still ring.">
+        <Row label="Suppress repeating alarms until" hint={leaveHint(s)}>
           <input type="date" value={leave} onChange={(e) => setLeave(e.target.value)} className="w-40" />
           <button className="btn btn-sm" onClick={() => api.put('/api/alarms/leave', { until: leave || null })}>Set</button>
           {s.alarms.on_leave_until && <button className="btn btn-sm btn-ghost" onClick={() => api.put('/api/alarms/leave', { until: null })}>Clear</button>}

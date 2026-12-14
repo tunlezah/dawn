@@ -113,6 +113,15 @@ def source_family(ref: str) -> str | None:
     return {"dab": "dab", "chime": "chime", "url": "media", "playlist": "media"}.get(scheme)
 
 
+def _created(row: AlarmRow) -> str | None:
+    """When the alarm was made, as said to the face (NextAlarm.created, AwayChange.created): with its id it names the alarm,
+    which an id alone does not (SQLite gives an id again)."""
+    c = getattr(row, "created_at", None)
+    if c is None:
+        return None
+    return c.isoformat() if hasattr(c, "isoformat") else str(c)
+
+
 class AlarmService(Service):
     name = "alarms"
 
@@ -129,7 +138,7 @@ class AlarmService(Service):
         self._last_summary: Any = None
         # what the engine changed but the database may not have taken (see the module docstring)
         self._handled: dict[int, str] = {}  # alarm id -> latest occurrence handled
-        self._away_ids: dict[int, str | None] | None = None  # Dawn's data disk away: the alarms the copy had (_away_base)
+        self._away_ids: dict[int, tuple[str | None, str | None]] | None = None  # Dawn's data disk away: the copy's alarms (_away_base)
         self._away_changed: set[int] = set()  # ... and those of them the person has changed since
         self._pulled: dict[int, str] = {}  # alarm id -> a stored stamp from a fast clock, to be ignored
         self._disabled: set[int] = set()  # once-alarms that switched themselves off
@@ -399,7 +408,7 @@ class AlarmService(Service):
             return None
         return Path(work).with_name("away-alarms.json")
 
-    def _away_base(self) -> dict[int, str | None] | None:
+    def _away_base(self) -> dict[int, tuple[str | None, str | None]] | None:
         """The alarms the SD card's copy had when it was copied (Dawn's data disk away), each with the occurrence it was
         due at then, or None when not away. Kept beside the copy, in memory (a restart of dawn-core in that boot reads
         it again; it goes with the copy; a backup never holds it: security review, round T). A change the person makes
@@ -413,11 +422,12 @@ class AlarmService(Service):
             try:
                 kept = json.loads(f.read_text()) if f.exists() else None
                 if isinstance(kept, dict) and isinstance(kept.get("base"), dict):
-                    self._away_ids = {int(k): (v if isinstance(v, str) else None) for k, v in kept["base"].items()}
+                    self._away_ids = {int(k): (str(v[0]) if v[0] else None, str(v[1]) if v[1] else None)
+                                      for k, v in kept["base"].items() if isinstance(v, list) and len(v) == 2}
                     self._away_changed = {int(i) for i in kept.get("changed") or [] if int(i) in self._away_ids}
                 else:
                     now = self.ctx.store.now()
-                    base: dict[int, str | None] = {}
+                    base: dict[int, tuple[str | None, str | None]] = {}
                     for row in self.rows_safe():
                         if row.id is None:
                             continue
@@ -425,7 +435,7 @@ class AlarmService(Service):
                             n = self.next_for(row, now)
                         except Exception:  # noqa: BLE001
                             n = None
-                        base[row.id] = n.isoformat(timespec="seconds") if n else None
+                        base[row.id] = (n.isoformat(timespec="seconds") if n else None, _created(row))
                     self._away_ids, self._away_changed = base, set()
                     self._away_save()
             except Exception:  # noqa: BLE001
@@ -439,7 +449,7 @@ class AlarmService(Service):
             return
         try:
             tmp = f.with_name(f.name + ".tmp")
-            tmp.write_text(json.dumps({"base": {str(k): v for k, v in self._away_ids.items()}, "changed": sorted(self._away_changed)}))
+            tmp.write_text(json.dumps({"base": {str(k): list(v) for k, v in self._away_ids.items()}, "changed": sorted(self._away_changed)}))
             tmp.replace(f)
         except OSError as e:
             log.error("cannot keep which alarms were changed while away (%s): a restart of dawn-core forgets them", e)
@@ -457,7 +467,7 @@ class AlarmService(Service):
         base = self._away_base()
         if base is None:
             return []
-        return [AwayChange(id=i, at=base[i]) for i in sorted(self._away_changed) if base.get(i)]
+        return [AwayChange(id=i, at=base[i][0], created=base[i][1]) for i in sorted(self._away_changed) if base.get(i) and base[i][0]]
 
     def patch(self, alarm_id: int, **fields: Any) -> AlarmRow | None:
         self._invalidate()
@@ -1064,6 +1074,7 @@ class AlarmService(Service):
         st.items = items
         st.next = NextAlarm(
             id=nxt[1].id or 0, label=nxt[1].label, at=nxt[0].isoformat(timespec="seconds"), in_seconds=int((nxt[0] - now).total_seconds()),
+            created=_created(nxt[1]),
             light_wake_at=(nxt[0] - timedelta(minutes=nxt[1].light_wake_minutes)).isoformat(timespec="seconds") if nxt[1].light_wake else None,
         ) if nxt else None
         st.on_leave_until = self._leave.isoformat() if self._leave else None

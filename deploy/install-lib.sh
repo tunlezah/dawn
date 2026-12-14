@@ -230,6 +230,20 @@ MOUNTED_FROM_SH="$(declare -f src_name mounted_from)"
 # moved_off_note: the note the first move of Dawn's data off the SD card leaves in $DATA_MP there ($MOVED_OFF): a plain
 # file of the dawn user's, not a link
 moved_off_note() { [ -f "$DATA_MP/$MOVED_OFF" ] && [ ! -L "$DATA_MP/$MOVED_OFF" ]; }
+# away_copy_too_large: status 0, and why, when the SD card's copy under $DATA_MP is more than dawn-core copies into
+# memory while Dawn's data disk is away (half of what is free in /run, 128 MiB at most: db/engine.py), so it runs
+# with no alarm known then (the sceptic, round U: said to ring the copy's alarms, it rang none)
+away_copy_too_large() {
+  local size=0 f free most
+  for f in "$DATA_MP/dawn.db" "$DATA_MP/dawn.db-wal"; do
+    if [ -f "$f" ] && [ ! -L "$f" ]; then size=$((size + $(stat -c %s -- "$f" 2>/dev/null || echo 0))); fi
+  done
+  free="$(df -B1 --output=avail /run 2>/dev/null | tail -n 1 | tr -dc 0-9)"
+  [ -n "$free" ] || return 1
+  most=$((free / 2)); if [ "$most" -gt $((128 * 1048576)) ]; then most=$((128 * 1048576)); fi
+  [ "$size" -gt "$most" ] || return 1
+  echo "the copy on the SD card under $DATA_MP is $((size / 1048576)) MiB, more than is copied into memory: half of what is free in /run, $((most / 1048576)) MiB"
+}
 # card_copy_date: when Dawn last wrote its database on the SD card under $DATA_MP (dawn.db or its -wal, whichever is
 # the newer: a run on the card writes the log), as YYYY-MM-DD HH:MM, or nothing. The copy there is as Dawn left it
 # then: a move off the card (Dawn stopped for it), or a run on the card since, with the line taken out (the sceptic,
@@ -279,13 +293,25 @@ loop_image() { head -n 1 "/sys/class/block/${1##*/}/loop/backing_file" 2>/dev/nu
 # device has in sysfs; lsblk's TYPE for what it is built on), never by an image's name, which a partition does not
 # have and a long one cannot be read (the security review and the sceptic, round S: a partition of a backup was
 # mounted as Dawn's data)
+SYSFS_BLOCK=/sys/class/block
 loop_under() {
-  local n
+  local n s seen=" " todo=()
   n="$(readlink -f -- "$1")"; n="${n##*/}"
-  if [ -n "$n" ] && [ -d "/sys/class/block/$n/loop" ]; then echo "/dev/$n"; return 0; fi
-  # (a loop device, or a partition of one, by its kernel name too, should lsblk not answer: never a disk then; security
-  # review, round T)
+  [ -n "$n" ] || return 0
+  # (a loop device, or a partition of one, by its kernel name: never a disk; security review, round T)
   if [[ "$n" =~ ^(loop[0-9]+)(p[0-9]+)?$ ]]; then echo "/dev/${BASH_REMATCH[1]}"; return 0; fi
+  # what it is built on, walked in sysfs, as the kernel has it now: a partition's disk, a device-mapper (or md)
+  # device's slaves, all the way down (security review, round U: lsblk not answering, one on a loop device was a disk)
+  todo=("$n")
+  while [ "${#todo[@]}" -gt 0 ]; do
+    n="${todo[0]}"; todo=("${todo[@]:1}")
+    case "$seen" in *" $n "*) continue;; esac
+    seen="$seen$n "
+    if [[ "$n" =~ ^(loop[0-9]+)(p[0-9]+)?$ ]]; then echo "/dev/${BASH_REMATCH[1]}"; return 0; fi
+    if [ -d "$SYSFS_BLOCK/$n/loop" ]; then echo "/dev/$n"; return 0; fi
+    if [ -e "$SYSFS_BLOCK/$n/partition" ]; then s="$(readlink -f -- "$SYSFS_BLOCK/$n/..")"; todo+=("${s##*/}"); fi
+    for s in "$SYSFS_BLOCK/$n/slaves/"*; do if [ -e "$s" ]; then todo+=("${s##*/}"); fi; done
+  done
   n="$(lsblk -nrso NAME,TYPE -- "$1" 2>/dev/null | awk '$2 == "loop" { print $1; exit }' || true)"
   if [ -n "$n" ]; then echo "/dev/$n"; fi
 }
@@ -299,19 +325,20 @@ spec_images() {
     if [ -n "$l" ]; then f="$(loop_image "$l")"; echo "$d (${f:-on $l})"; fi
   done || true
 }
-# loop_detach <loop device>: the commands that detach it. What of it is mounted is unmounted first, and what is built on
-# it (an image unlocked, kpartx) is named: losetup -d only marks a loop device that is in use, to go once it is no
-# longer (the sceptic, round T: followed with the backup's partition mounted, it changed nothing, and said nothing)
+# loop_detach <loop device>: the commands that detach it. What on it is mounted, of any kind, is unmounted first, then
+# what is built on it is closed (dmsetup remove: an image unlocked, kpartx's partitions), the nearest last; losetup -d
+# only marks a loop device that is in use, to go once it is no longer (the sceptic, rounds T and U: followed with the
+# backup's partition mounted, or a mapping on it, it changed nothing, and said nothing). A name that is not a loop
+# device's own is quoted (security review, round U)
 loop_detach() {
-  local d t cmd="" built=""
-  while read -r d t; do
-    case "$t" in
-      loop|part) if [ -n "$(findmnt -rn -o TARGET --source "$d" 2>/dev/null | head -n 1)" ]; then cmd="${cmd}sudo umount --all-targets $d && "; fi;;
-      "") ;;
-      *) built="$built $d";;
-    esac
-  done < <(lsblk -nrpo NAME,TYPE -- "$1" 2>/dev/null || true)
-  printf '%s\n' "${cmd}sudo losetup -d $1${built:+ (once what is built on it is closed:$built; lsblk $1 shows it)}"
+  local d q cmd="" close=""
+  while read -r d; do
+    [ -n "$d" ] || continue
+    q="$(printf '%q' "$d")"
+    if [ -n "$(findmnt -rn -o TARGET --source "$d" 2>/dev/null | head -n 1)" ]; then cmd="${cmd}sudo umount --all-targets $q && "; fi
+    if [[ ! "$d" =~ ^/dev/loop[0-9]+(p[0-9]+)?$ ]]; then close="sudo dmsetup remove $(printf '%q' "${d##*/}") && $close"; fi
+  done < <(lsblk -nrpo NAME -- "$1" 2>/dev/null || true)
+  printf '%s\n' "${cmd}${close}sudo losetup -d $1"
 }
 # loops_detach <UUID=...|LABEL=...|...>: loop_detach for each loop device under what spec_images names, one after another
 loops_detach() { spec_loops "$1" | while read -r l; do loop_detach "$l"; done | paste -sd ';' - | sed 's/;/; /g' || true; }

@@ -1,7 +1,7 @@
 // What the web app and the face say while Dawn's database is not its own as it should be (src/shared/storage.ts).
 import { readFileSync } from 'node:fs';
 import { test, expect } from '@playwright/test';
-import { alarmsBanner, savedToast, storageNotice } from '../src/shared/storage';
+import { alarmsBanner, leaveHint, savedToast, storageNotice } from '../src/shared/storage';
 import { EMPTY_STATE, type UIState } from '../src/shared/types';
 
 const away = "its data disk, UUID=c0ffee, was not mounted at /var/lib/dawn when dawn-core started: Dawn runs on a copy of the copy on the SD card under it, as old as the day the data moved off the card";
@@ -43,4 +43,13 @@ test("the face's alarm screen: its banner and the toast once an alarm is saved",
   const src = readFileSync(new URL('../src/face/alarms/AlarmManager.tsx', import.meta.url), 'utf8');
   expect(src).toContain('<span>{alarmsBanner(s)}</span>');
   expect(src).toContain('const kept = savedToast(s, when);');
+});
+
+test("the leave setting says, while Dawn's data disk is away, that the face still rings what it remembers", () => {
+  // the sceptic, round U: a leave set while away quieted core, and the face rang the alarm it remembers, unsaid
+  const s = with_({ storage_error: away, storage_lasts: lasts });
+  expect(leaveHint(s)).toBe("Inclusive. One-off alarms still ring. While Dawn's data disk is away, the face still rings the next alarm it "
+    + 'remembers: switch that alarm off or skip it, or stop it on the face.');
+  expect(leaveHint(with_({}, false))).toBe('Inclusive. One-off alarms still ring.');
+  expect(leaveHint({ ...s, system: { ...s.system, panel: 'none' } })).toBe('Inclusive. One-off alarms still ring.');
 });

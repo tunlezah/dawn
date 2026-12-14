@@ -30,3 +30,12 @@ export function savedToast(s: UIState, when: string): string | null {
   if (!s.system.storage_error) return null;
   return s.system.storage_lasts ? `Kept ${s.system.storage_lasts}${when}` : `Not kept: Dawn cannot save it${when}`;
 }
+
+/** What the leave setting says: and while Dawn's data disk is away, that the face's own ring of the alarm it remembers
+ *  is not quieted by it (the sceptic, round U: it rang, and nothing said so). */
+export function leaveHint(s: UIState): string {
+  const away = s.system.storage_lasts && s.alarms.degraded && s.system.panel !== 'none'
+    ? ' While Dawn\'s data disk is away, the face still rings the next alarm it remembers: switch that alarm off or skip it, or stop it on the face.'
+    : '';
+  return `Inclusive. One-off alarms still ring.${away}`;
+}

@@ -22,7 +22,8 @@ export const STUCK_WHY = 'Dawn is not keeping time';
 
 /** What the face last heard from core about alarms. */
 export interface Heard {
-  next: { id: number; label: string; at: string } | null;
+  // `created`: when the alarm was made (with its id, it names the alarm: SQLite gives an id again)
+  next: { id: number; label: string; at: string; created?: string | null } | null;
   // `beep`: core had asked the face to beep along (its own sound may not be getting out)
   // `ends`: when core would stop it (an hour from the first sound at most)
   ring: { label: string; started: string; snoozedUntil: string | null; beep?: boolean; ends?: string | null } | null;
@@ -59,7 +60,8 @@ export function owedRing(heard: Heard | null, now: number, silenced: readonly st
 export function hear(s: UIState, now: number, prev: Heard | null = null): Heard {
   const r = s.alarms.ringing;
   return {
-    next: s.alarms.degraded ? prev?.next ?? null : s.alarms.next ? { id: s.alarms.next.id, label: s.alarms.next.label, at: s.alarms.next.at } : null,
+    next: s.alarms.degraded ? prev?.next ?? null
+      : s.alarms.next ? { id: s.alarms.next.id, label: s.alarms.next.label, at: s.alarms.next.at, created: s.alarms.next.created ?? null } : null,
     ring: r ? { label: r.label, started: r.started_at, snoozedUntil: r.snoozed_until, beep: r.face_beep && !r.snoozed_until, ends: r.ends_at } : null,
     at: now,
   };
@@ -90,7 +92,15 @@ export function changedWhileAway(heard: Heard | null, s: UIState): string | null
   const n = heard?.next;
   if (!n || !s.alarms.degraded) return null;
   const at = Date.parse(n.at);
-  const changed = (s.alarms.changed_away ?? []).some((c) => c && c.id === n.id && Number.isFinite(at) && Date.parse(c.at) === at);
+  // The alarm itself, by its id and when it was made, which edits keep and SQLite never gives again: one moved on the
+  // disk (another time there) and switched off here is that alarm; two alarms SQLite gave one id, at one time, are two
+  // (the sceptic and the security review, round U). Where either side does not say when it was made (an older core),
+  // its id and the time it was due at.
+  const changed = (s.alarms.changed_away ?? []).some((c) => {
+    if (!c || c.id !== n.id) return false;
+    if (c.created && n.created) return c.created === n.created;
+    return Number.isFinite(at) && Date.parse(c.at) === at;
+  });
   return changed ? `alarm:${n.id}:${n.at}` : null;
 }
 
@@ -108,14 +118,23 @@ export function silencedAfter(heard: Heard, s: UIState, was: Pick<Saved, 'silenc
 
 export interface Saved { heard: Heard | null; silenced: string[]; away: string[] }
 
+/** What the face keeps in localStorage, read back (the page reloaded): what it heard, and what it holds back, for good and
+ *  while away (the sceptic, round U: the second, left out, was neither tested nor, then, kept). */
+export function parseSaved(text: string | null): Saved {
+  const v = JSON.parse(text || 'null');
+  if (!v || typeof v !== 'object') return { heard: null, silenced: [], away: [] };
+  const list = (x: unknown) => (Array.isArray(x) ? x.filter((k): k is string => typeof k === 'string').slice(-20) : []);
+  return { heard: v.heard ?? null, silenced: list(v.silenced), away: list(v.away) };
+}
+
+/** What decides whether it is written again: all of it but when core was last heard, which every state changes (the
+ *  writes go to an SD card). */
+export function persistKey(v: Saved): string {
+  return JSON.stringify([v.heard?.next ?? null, v.heard?.ring ?? null, v.silenced, v.away]);
+}
+
 function load(): Saved {
-  try {
-    const v = JSON.parse(localStorage.getItem(KEY) || 'null');
-    if (v && typeof v === 'object') {
-      return { heard: v.heard ?? null, silenced: Array.isArray(v.silenced) ? v.silenced.slice(-20) : [], away: Array.isArray(v.away) ? v.away.slice(-20) : [] };
-    }
-  } catch { /* private mode, or nothing saved */ }
-  return { heard: null, silenced: [], away: [] };
+  try { return parseSaved(localStorage.getItem(KEY)); } catch { return { heard: null, silenced: [], away: [] }; /* private mode, or nothing saved */ }
 }
 
 function save(v: Saved) {
@@ -239,7 +258,7 @@ export function useBackup(s: UIState, connected: boolean): Backup {
     const heard = hear(s, Date.now(), saved.current.heard);
     const held = silencedAfter(heard, s, saved.current);
     saved.current = { ...saved.current, heard, ...held };
-    const what = JSON.stringify([heard.next, heard.ring, held.silenced, held.away]);
+    const what = persistKey(saved.current);
     if (what !== persisted.current) {
       persisted.current = what;
       save(saved.current);

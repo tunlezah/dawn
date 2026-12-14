@@ -13,7 +13,7 @@ import time
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlmodel import delete, select
+from sqlmodel import select
 
 from ..db.engine import Database
 from ..db.models import MetricRow
@@ -96,11 +96,8 @@ class History:
             log.exception("cannot write history row")
 
     def prune(self, days: int) -> int:
-        cutoff = datetime.now(UTC) - timedelta(days=days)
-        with self.db.session() as s:
-            n = s.exec(delete(MetricRow).where(MetricRow.at < cutoff)).rowcount  # type: ignore[arg-type,attr-defined]
-            s.commit()
-        return int(n or 0)
+        # (in batches: Database.prune_in_batches)
+        return self.db.prune_in_batches(MetricRow, datetime.now(UTC) - timedelta(days=days))
 
     # ---- queries -----------------------------------------------------------
     def series(self, keys: list[str], hours: float, points: int = 240, now: float | None = None) -> dict[str, Any]:

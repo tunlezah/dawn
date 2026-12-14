@@ -1,7 +1,7 @@
 // The face's backup alarm logic, without a browser (src/face/backup.ts).
 import { readFileSync } from 'node:fs';
 import { test, expect } from '@playwright/test';
-import { LOCAL_AFTER_MS, LOCAL_MAX_MS, changedWhileAway, hear, owedRing, rungByCore, silencedAfter, type Heard } from '../src/face/backup';
+import { LOCAL_AFTER_MS, LOCAL_MAX_MS, changedWhileAway, hear, owedRing, parseSaved, persistKey, rungByCore, silencedAfter, type Heard } from '../src/face/backup';
 import { EMPTY_STATE } from '../src/shared/types';
 
 const T = Date.parse('2026-10-07T06:30:00+11:00');
@@ -93,7 +93,7 @@ test('while away, a remembered alarm the person changed is not rung by the face;
   // the sceptic, round S: the face remembered Work 06:30 from the disk; with the disk away, the person switched Work
   // off (skipped, deleted, moved it) on the phone; the face rang it all the same, and its toast had said "it is off"
   const heard: Heard = { next, ring: null, at: T - 3_600_000 };
-  const changed = (...c: { id: number; at: string }[]) => ({ ...EMPTY_STATE, alarms: { ...EMPTY_STATE.alarms, degraded: true, changed_away: c } });
+  const changed = (...c: { id: number; at: string; created?: string | null }[]) => ({ ...EMPTY_STATE, alarms: { ...EMPTY_STATE.alarms, degraded: true, changed_away: c } });
   const key = `alarm:1:${next.at}`;
   expect(changedWhileAway(heard, changed({ id: 1, at: next.at }))).toBe(key);
   expect(changedWhileAway(heard, changed({ id: 1, at: '2026-10-06T19:30:00+00:00' }))).toBe(key); // the same instant
@@ -107,6 +107,20 @@ test('while away, a remembered alarm the person changed is not rung by the face;
   expect(changedWhileAway(heard, { ...changed(), alarms: { ...changed().alarms, changed_away: [1] as never } })).toBeNull();
   expect(changedWhileAway(heard, { ...changed(), alarms: { ...changed().alarms, on_leave_until: '2026-10-07' } })).toBeNull();
   expect(changedWhileAway(null, changed({ id: 1, at: next.at }))).toBeNull();
+  // the sceptic and the security review, round U: by its id and when it was made (edits keep it; SQLite never gives
+  // it again). (E2) Gym, daily 06:00, on the copy, and Airport, once, 06:00, on the disk, both id 1: two alarms;
+  // (E1) Work moved on the disk to 06:45, switched off here at 06:30: the one alarm
+  const made: Heard = { next: { ...next, created: '2026-12-01T09:00:00+00:00' }, ring: null, at: T - 3_600_000 };
+  expect(changedWhileAway(made, changed({ id: 1, at: next.at, created: '2026-12-01T09:00:00+00:00' }))).toBe(key);
+  expect(changedWhileAway(made, changed({ id: 1, at: next.at, created: '2026-01-01T00:00:00+00:00' }))).toBeNull();
+  expect(changedWhileAway(made, changed({ id: 1, at: '2026-10-07T06:15:00+11:00', created: '2026-12-01T09:00:00+00:00' }))).toBe(key);
+  // where either side does not say when it was made, its id and the time it was due at decide
+  expect(changedWhileAway(made, changed({ id: 1, at: next.at }))).toBe(key);
+  expect(changedWhileAway(heard, changed({ id: 1, at: next.at, created: '2026-01-01T00:00:00+00:00' }))).toBe(key);
+  expect(changedWhileAway(heard, changed({ id: 1, at: '2026-10-07T06:15:00+11:00', created: '2026-01-01T00:00:00+00:00' }))).toBeNull();
+  // and what the face keeps of core's next alarm says when it was made (the round-V mutation W2 passed without this)
+  const live = { ...EMPTY_STATE, alarms: { ...EMPTY_STATE.alarms, next: { id: 1, label: 'Work', at: next.at, in_seconds: 60, light_wake_at: null, created: '2026-12-01T09:00:00+00:00' } } };
+  expect(hear(live, T).next).toEqual({ id: 1, label: 'Work', at: next.at, created: '2026-12-01T09:00:00+00:00' });
 });
 
 test('what useBackup holds back with each state core sends: the ring core rings, for good; what the person changed while away, while away', () => {
@@ -134,4 +148,19 @@ test('what useBackup holds back with each state core sends: the ring core rings,
   expect(hook).toContain('const held = silencedAfter(heard, s, saved.current);');
   expect(hook).toContain('saved.current = { ...saved.current, heard, ...held };');
   expect(hook).toContain('owedRing(saved.current.heard, now, [...saved.current.silenced, ...saved.current.away])');
+});
+
+test('what the face keeps across a reload: what it heard, and what it holds back, for good and while away', () => {
+  // the sceptic, round U (MW1, MW2): the list held back while away could be left out of what is read back, or of what
+  // decides a write, and every test passed
+  const heard: Heard = { next: { ...next, created: '2026-12-01T09:00:00+00:00' }, ring: null, at: T };
+  const v = { heard, silenced: ['ring:x'], away: [`alarm:1:${next.at}`] };
+  expect(parseSaved(JSON.stringify(v))).toEqual(v);
+  expect(parseSaved(null)).toEqual({ heard: null, silenced: [], away: [] });
+  expect(parseSaved('{"heard":null,"silenced":["a",3],"away":"x"}')).toEqual({ heard: null, silenced: ['a'], away: [] });
+  expect(persistKey(v)).not.toBe(persistKey({ ...v, away: [] }));
+  expect(persistKey(v)).toBe(persistKey({ ...v, heard: { ...heard, at: T + 60_000 } })); // (not when core was last heard)
+  const src = readFileSync(new URL('../src/face/backup.ts', import.meta.url), 'utf8');
+  expect(src).toContain('try { return parseSaved(localStorage.getItem(KEY)); }');
+  expect(src.slice(src.indexOf('export function useBackup('))).toContain('const what = persistKey(saved.current);');
 });

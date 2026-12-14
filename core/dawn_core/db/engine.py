@@ -56,8 +56,10 @@ def _why(e: BaseException) -> str:
 
 # the copy worked on while Dawn's data disk is away, in memory (Database._working_copy)
 MIB = 1024 * 1024
-AWAY_MAX = 64 * MIB  # at most, the file
-AWAY_LOG = 1 * MIB  # its write-ahead log, between checkpoints
+AWAY_COPY_MAX = 128 * MIB  # the largest copy made (and never more than half of what is free there)
+AWAY_GROWTH = 16 * MIB  # how much it may grow, at most (and never more than a quarter of what is left free)
+AWAY_LOG = 1 * MIB  # its write-ahead log, between checkpoints (deletes are made in batches: prune_in_batches)
+PRUNE_BATCH = 2000  # rows deleted in one transaction
 
 
 class AwayTooLarge(Exception):
@@ -168,10 +170,12 @@ class Database:
     def _working_copy(self, work_dir: Path) -> tuple[Path, int]:
         """dawn.db and its -wal, copied into `work_dir` (made the first time in this boot, or when the SD card's files
         have changed since: their sizes and times are kept beside the copy), and how large it may grow. That is in
-        memory (/run), which the rest of the system needs too (sudo, logind, the installer): a quarter of what is free
-        there as the copy is made, at most 64 MiB, kept with it for every start in that boot; a copy larger than that is
-        not made (security review, rounds S and T: changes from the LAN, with no PIN set, filled /run; the bound, taken
-        afresh at each start, grew by 4 MiB at each; and a card's copy of 64 MiB filled it as it was copied)."""
+        memory (/run), which the rest of the system needs too (sudo, logind, the installer). The copy is made when it
+        takes no more than half of what is free there (128 MiB at most), and may grow by a quarter of what is left
+        free then (16 MiB at most): set as it is made, the same at every start in that boot (security review, rounds S
+        and T: changes from the LAN, with no PIN set, filled /run; the bound, taken afresh at each start, grew by 4 MiB
+        at each; a card's copy of 64 MiB filled it as it was copied. The sceptic, round U: a quarter of what is free
+        refused a copy with two weeks of Diagnostics history on a Pi Zero 2 W, and no alarm rang)."""
         def stamp(f: Path) -> list[int] | None:
             try:
                 st = f.stat()
@@ -189,15 +193,19 @@ class Database:
                 return work, kept["bound"]
         except (OSError, ValueError, AttributeError):
             pass
-        made.unlink(missing_ok=True)
-        for f in work_dir.glob("dawn.db*"):
-            f.unlink()
+        # (a copy made afresh: nothing of the one before is left, the bookkeeping of what was changed on it included;
+        # security review, round U)
+        for f in work_dir.iterdir():
+            if f.is_file() or f.is_symlink():
+                f.unlink()
         st = os.statvfs(work_dir)
-        bound = min(AWAY_MAX, st.f_bavail * st.f_frsize // 4)
+        free = st.f_bavail * st.f_frsize
         size = sum(s[0] for s in stamps if s)
-        if size >= bound:
+        most = min(AWAY_COPY_MAX, free // 2)
+        if size > most:
             raise AwayTooLarge(f"the copy on the SD card under it is {size / MIB:.1f} MiB, more than may be copied into memory "
-                               f"({bound / MIB:.1f} MiB: a quarter of what is free there, 64 MiB at most)")
+                               f"({most / MIB:.1f} MiB: half of what is free there, 128 MiB at most)")
+        bound = size + min(AWAY_GROWTH, (free - size) // 4)
         try:
             if wal.is_file():
                 shutil.copyfile(wal, work_dir / "dawn.db-wal")
@@ -257,8 +265,8 @@ class Database:
             pragmas = ["PRAGMA journal_mode=WAL", "PRAGMA synchronous=NORMAL", "PRAGMA foreign_keys=ON"]
             if max_bytes is not None:
                 # (a bound on the file, set on every connection: SQLite keeps it per connection; a write past it fails
-                # as "database or disk is full", which Diagnostics shows; the log is checkpointed at 1 MiB, and cut back
-                # to that after each checkpoint)
+                # as "database or disk is full", which Diagnostics shows. Its log is checkpointed at 1 MiB and cut back
+                # to that at the next write; a change logs what it writes, so deletes are made in batches)
                 page = cur.execute("PRAGMA page_size").fetchone()[0] or 4096
                 pragmas += [f"PRAGMA max_page_count={max(1, max_bytes // page)}", f"PRAGMA wal_autocheckpoint={max(1, AWAY_LOG // page)}",
                             f"PRAGMA journal_size_limit={AWAY_LOG}"]
@@ -380,13 +388,24 @@ class Database:
         database simply keeps them."""
         cutoff = datetime.now(UTC) - timedelta(days=days)
         try:
-            with self.session() as s:
-                n = s.exec(delete(EventRow).where(EventRow.at < cutoff)).rowcount  # type: ignore[arg-type,attr-defined]
-                s.commit()
+            return self.prune_in_batches(EventRow, cutoff)
         except Exception as e:  # noqa: BLE001
             self.write_failed("prune events", e)
             return 0
-        return int(n or 0)
+
+    def prune_in_batches(self, model: Any, cutoff: datetime) -> int:
+        """Delete `model`'s rows from before `cutoff`, PRUNE_BATCH at a time, each its own transaction: the write-ahead
+        log holds what one change writes, and one delete of weeks of rows in the copy worked on while Dawn's data disk
+        is away (in memory) made it as large as the file (the sceptic, round U)."""
+        total = 0
+        while True:
+            with self.session() as s:
+                ids = select(model.id).where(model.at < cutoff).limit(PRUNE_BATCH)
+                n = int(s.exec(delete(model).where(model.id.in_(ids))).rowcount or 0)  # type: ignore[arg-type,attr-defined,union-attr]
+                s.commit()
+            total += n
+            if n < PRUNE_BATCH:
+                return total
 
     def recent_events(self, limit: int = 100) -> list[dict[str, Any]]:
         with self.session() as s:

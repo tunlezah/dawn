@@ -52,10 +52,12 @@ end it still restarts Dawn's services and the ones around them, as every run did
   switched off; one added since does not), alarms, presets and stations, the volume, the brightness and a leave changed
   meanwhile last until the partition is back or the Pi restarts (the copy is bounded, and goes once Dawn runs on the
   partition again), and Dawn's database on the SD card is not changed, which would be hidden once the partition is
-  back; the face also rings the next alarm it remembers, but not one switched off, skipped, moved or deleted meanwhile,
-  and the face, the web app and *Diagnostics → System → Database* say why and what to do. A PIN changed meanwhile ends the sessions made before, once the partition is back too. With no
-  copy there (a first install straight onto the partition), nothing is known, only the face rings its one remembered
-  alarm, and a clock without a panel rings nothing: said so too. Taking the line out of `/etc/fstab` puts Dawn on the
+  back; the face also rings the next alarm it remembers, but not one switched off, skipped, moved or deleted meanwhile
+  (a leave set meanwhile does not quiet it, as the leave setting says then), and the face, the web app and *Diagnostics
+  → System → Database* say why and what to do. A PIN changed meanwhile ends the sessions made before, once the
+  partition is back too. With no copy there (a first install straight onto the partition), or one larger than half of
+  what is free in memory (weeks of *Diagnostics* history on a Pi Zero), nothing is known, only the face rings its one
+  remembered alarm, and a clock without a panel rings nothing: said so too, with why. Taking the line out of `/etc/fstab` puts Dawn on the
   SD card's copy, written. A second line for `/var/lib/dawn` is never added: one written by hand as `/var/lib/dawn/`
   (or with doubled slashes) is the same line, as it is for systemd, and the installer and dawn-core read it alike. A
   partition whose UUID another disk carries as well (a copy made with `dd`) is refused, before its line in
