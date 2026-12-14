@@ -93,7 +93,7 @@ test('while away, a remembered alarm the person changed is not rung by the face;
   // the sceptic, round S: the face remembered Work 06:30 from the disk; with the disk away, the person switched Work
   // off (skipped, deleted, moved it) on the phone; the face rang it all the same, and its toast had said "it is off"
   const heard: Heard = { next, ring: null, at: T - 3_600_000 };
-  const changed = (...c: { id: number; at: string; created?: string | null }[]) => ({ ...EMPTY_STATE, alarms: { ...EMPTY_STATE.alarms, degraded: true, changed_away: c } });
+  const changed = (...c: { id: number; at: string | null; created?: string | null }[]) => ({ ...EMPTY_STATE, alarms: { ...EMPTY_STATE.alarms, degraded: true, changed_away: c } });
   const key = `alarm:1:${next.at}`;
   expect(changedWhileAway(heard, changed({ id: 1, at: next.at }))).toBe(key);
   expect(changedWhileAway(heard, changed({ id: 1, at: '2026-10-06T19:30:00+00:00' }))).toBe(key); // the same instant
@@ -118,6 +118,12 @@ test('while away, a remembered alarm the person changed is not rung by the face;
   expect(changedWhileAway(made, changed({ id: 1, at: next.at }))).toBe(key);
   expect(changedWhileAway(heard, changed({ id: 1, at: next.at, created: '2026-01-01T00:00:00+00:00' }))).toBe(key);
   expect(changedWhileAway(heard, changed({ id: 1, at: '2026-10-07T06:15:00+11:00', created: '2026-01-01T00:00:00+00:00' }))).toBeNull();
+  // the sceptic, round V: one due at no time when the copy was made (off on the card), changed here, is that alarm by
+  // when it was made; without that, there is no time to go by, and the face still rings it
+  expect(changedWhileAway(made, changed({ id: 1, at: null, created: '2026-12-01T09:00:00+00:00' }))).toBe(key);
+  expect(changedWhileAway(made, changed({ id: 1, at: null, created: '2026-01-01T00:00:00+00:00' }))).toBeNull();
+  expect(changedWhileAway(heard, changed({ id: 1, at: null, created: '2026-12-01T09:00:00+00:00' }))).toBeNull();
+  expect(changedWhileAway(made, changed({ id: 1, at: null }))).toBeNull();
   // and what the face keeps of core's next alarm says when it was made (the round-V mutation W2 passed without this)
   const live = { ...EMPTY_STATE, alarms: { ...EMPTY_STATE.alarms, next: { id: 1, label: 'Work', at: next.at, in_seconds: 60, light_wake_at: null, created: '2026-12-01T09:00:00+00:00' } } };
   expect(hear(live, T).next).toEqual({ id: 1, label: 'Work', at: next.at, created: '2026-12-01T09:00:00+00:00' });
@@ -158,6 +164,9 @@ test('what the face keeps across a reload: what it heard, and what it holds back
   expect(parseSaved(JSON.stringify(v))).toEqual(v);
   expect(parseSaved(null)).toEqual({ heard: null, silenced: [], away: [] });
   expect(parseSaved('{"heard":null,"silenced":["a",3],"away":"x"}')).toEqual({ heard: null, silenced: ['a'], away: [] });
+  // at most the last 20 of each are kept (the sceptic, round V: more passed every test)
+  const many = Array.from({ length: 25 }, (_, i) => `ring:${i}`);
+  expect(parseSaved(JSON.stringify({ heard: null, silenced: many, away: many }))).toEqual({ heard: null, silenced: many.slice(-20), away: many.slice(-20) });
   expect(persistKey(v)).not.toBe(persistKey({ ...v, away: [] }));
   expect(persistKey(v)).toBe(persistKey({ ...v, heard: { ...heard, at: T + 60_000 } })); // (not when core was last heard)
   const src = readFileSync(new URL('../src/face/backup.ts', import.meta.url), 'utf8');

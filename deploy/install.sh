@@ -631,16 +631,16 @@ stop_for_data() {
   echo "stopping ${now[*]} while Dawn's data is put in place"
   systemctl stop "${now[@]}"
 }
-# sd_copy_fix <device>: how to see the alarms, settings and stations in $DATA_MP on the SD card, hidden under the mount
+# sd_copy_fix <device>: how to see the alarms, presets and stations in $DATA_MP on the SD card, hidden under the mount
 # of <device>, and keep what is to be kept of them. While /etc/fstab names a disk for $DATA_MP that is not mounted,
 # dawn-core works on a copy of that copy, made in memory once in a boot (away_runs_on), so the line comes out for the
 # while, and Dawn runs on the SD card's copy itself; starting Dawn's units mounts nothing (see dawn-core.service)
 sd_copy_fix() {
-  echo "they are still there, under it. To see them, Dawn runs on them for a while: sudo systemctl stop dawn-face dawn-core dawn-timed dawn-dab && sudo umount $DATA_MP && sudo cp -p /etc/fstab /etc/fstab.dawn-keep; take the line for $DATA_MP out of /etc/fstab; sudo systemctl daemon-reload && sudo systemctl start dawn-core dawn-timed dawn-dab dawn-face. To keep all of them, save a backup in Settings now (it is downloaded). Then sudo cp -p /etc/fstab.dawn-keep /etc/fstab and reboot: Dawn runs on $1 again, and restoring that backup puts the SD card's alarms, stations and settings in place of all of those on $1. (Or set again by hand what is to be kept of them)"
+  echo "they are still there, under it. To see them, run Dawn on them for a while: sudo systemctl stop dawn-face dawn-core dawn-timed dawn-dab && sudo umount $DATA_MP && sudo cp -p /etc/fstab /etc/fstab.dawn-keep; take the line for $DATA_MP out of /etc/fstab; sudo systemctl daemon-reload && sudo systemctl start dawn-core dawn-timed dawn-dab dawn-face. To keep all of them, save a backup in Settings now (it is downloaded). Then sudo cp -p /etc/fstab.dawn-keep /etc/fstab and reboot: Dawn runs on $1 again, and restoring that backup puts the SD card's alarms, presets and stations, and its volume, brightness and leave, in place of those on $1 (the settings in /etc/dawn are the same either way). (Or set again by hand what is to be kept of them)"
 }
 # copy_data_onto <device or image> <mount options> <1 for a move: the data in use is on another device> [<1: /etc/fstab
 # names it already>]: what of Dawn's
-# is in $DATA_MP now (alarms, settings, stations: the copy on the SD card, or, for a move, the device in use) is copied
+# is in $DATA_MP now (alarms, presets, stations: the copy on the SD card, or, for a move, the device in use) is copied
 # onto the filesystem there when that is empty, or holds a copy that was never put to use (see $UNFINISHED) and nothing
 # else. One that holds Dawn's data already and nothing else (holds_dawns_data: kept from an earlier install of the
 # system, say) is used as it is, but not for a move, which needs it empty. One that holds anything that is not Dawn's
@@ -649,7 +649,7 @@ sd_copy_fix() {
 # card: a move cut off once /etc/fstab named its new device leaves one, and the data on it is newer than the card's
 # (bring_up_fstab_data mounts it; when that did not work, this run stops).
 copy_data_onto() {
-  local dev="$1" moving="$3" in_fstab="${4:-0}" full=1 from="the SD card" marked=0 room what aged when moved
+  local dev="$1" moving="$3" in_fstab="${4:-0}" full=1 from="the SD card" marked=0 room what aged when moved erase again
   if [ "$moving" = 1 ]; then from="$(src_name "$(findmnt -n -o SOURCE --mountpoint "$DATA_MP")")"; fi
   stage_mount "$dev" "$2"
   if data_is_empty "$STAGE"; then full=0; fi
@@ -682,7 +682,7 @@ copy_data_onto() {
     echo "$dev holds a copy of Dawn's data that was never put to use (a run that did not get to its end made it): it is made again"
   elif [ "$full" -eq 1 ]; then
     if dawn_db_ok "$DATA_MP"; then
-      warn "$dev holds Dawn's data already (from an earlier install) and is used as it is: the alarms, settings and stations in $DATA_MP on the SD card are hidden under it, not copied onto it" \
+      warn "$dev holds Dawn's data already (from an earlier install) and is used as it is: the alarms, presets and stations (and the volume, brightness and leave) in $DATA_MP on the SD card are hidden under it, not copied onto it" \
            "$(sd_copy_fix "$dev")"
     else
       echo "note: $dev holds Dawn's data already (from an earlier install) and is used as it is"
@@ -722,10 +722,17 @@ copy_data_onto() {
     # in the card's copy, whatever ran on the card since: the sceptic, round U)
     when="$(card_copy_date)"
     moved=""; if moved_off_note; then moved="$(date -r "$DATA_MP/$MOVED_OFF" '+%Y-%m-%d %H:%M' 2>/dev/null || true)"; fi
-    warn "what goes onto $dev is the copy of Dawn's data on the SD card under $DATA_MP, as Dawn last left it there (${when:-when the data moved off the card}): what was changed on a disk of its own since the data moved off the card${moved:+ ($moved)} is not in it, and an alarm deleted there since is back" \
-         "should a disk that Dawn's data was on since then still be readable, with its line in /etc/fstab (put back from /etc/fstab.dawn-keep, if it was taken out) and the disk connected, run this again with --data-device $dev, and the data moves from it instead. Otherwise a backup saved since then (Settings → Backup) can be restored once Dawn runs, and puts its data in place of this copy's"
+    # (the fix as it can be followed once this run has put this copy on $dev, and its line in /etc/fstab: the sceptic,
+    # round V, ran it as it was said before, and nothing moved, or $dev, holding this copy, was refused)
+    case "$dev" in
+      /var/dawn-data.img|/var/dawn-data.img.new) erase="remove the image (sudo rm /var/dawn-data.img: what is in it is this copy)"
+        again="--data-image-mb $(( $(stat -c %s -- "$dev" 2>/dev/null || echo 0) / 1048576 ))";;
+      *) erase="erase ${dev} (sudo wipefs -a $dev: what is on it is this copy)"; again="--data-device $dev";;
+    esac
+    warn "what goes onto ${dev%.new} is the copy of Dawn's data on the SD card under $DATA_MP, as Dawn last left it there (${when:-when the data moved off the card}): what was changed on a disk of its own since the data moved off the card${moved:+ ($moved)} is not in it, and an alarm deleted there since is back" \
+         "should a disk that Dawn's data was on since then still be readable, and its data be wanted instead of this copy's: put that disk's line back in /etc/fstab, in place of the one this run writes for ${dev%.new} (the file as it was is kept in /etc/fstab.dawn-bak; a line taken out before, in /etc/fstab.dawn-keep), connect that disk and reboot; then $erase, and run this again with $again: the data moves from that disk onto it. Otherwise a backup saved since then (Settings → Backup) can be restored once Dawn runs, and puts its data in place of this copy's"
   fi
-  echo "copying Dawn's data (alarms, settings, stations) from $from onto $dev"
+  echo "copying Dawn's data (alarms, presets, stations) from $from onto $dev"
   # (what of Dawn's is there: the lost+found at the top of a device in use is no part of it)
   if ! as_dawn find "$DATA_MP" -mindepth 1 -maxdepth 1 "${DAWNS_DATA_FIND[@]}" ! -name lost+found ! -name "$UNFINISHED" ! -name "$COPIED" ! -name "$MOVED_OFF" -exec cp -a -t "$STAGE" -- {} +; then
     case "$dev" in
@@ -759,7 +766,7 @@ adopt_copy() {
     src="$(src_name "$(findmnt -n -o SOURCE --mountpoint "$DATA_MP")")"
     again="--data-device $src"
     if [ "$src" = /var/dawn-data.img ]; then again="--data-image-mb $(( $(stat -c %s "$src") / 1048576 ))"; fi
-    fail_later "$DATA_MP is mounted from $src, which holds a copy of Dawn's data that did not finish: alarms, settings and stations may be missing (the whole of the data is still in $DATA_MP on the SD card, under the mount)" \
+    fail_later "$DATA_MP is mounted from $src, which holds a copy of Dawn's data that did not finish: alarms, presets and stations may be missing (the whole of the data is still in $DATA_MP on the SD card, under the mount)" \
       "sudo systemctl stop dawn-face dawn-core dawn-timed dawn-dab && sudo umount $DATA_MP, then run this again with $again: the copy is made again"
   elif [ -e "$DATA_MP/$COPIED" ]; then
     { as_dawn rm -f -- "$DATA_MP/$COPIED" && sync -f "$DATA_MP"; } \
@@ -943,8 +950,10 @@ bring_up_fstab_data() {
       # named by (opt=loop, below)
       if on_image "$dev"; then
         found="$(loop_image "$(loop_under "$dev")" | printable)"
-        DATA_NOT_UP="$spec, which /etc/fstab mounts there, is $dev, which is on an image attached with losetup (${found:-whose file cannot be read}), not a disk: boot does not attach it"
-        DATA_NOT_UP_FIX="connect the disk Dawn's data is on, name it in that line by its UUID (lsblk -f lists them), and run this again ($(loop_detach "$(loop_under "$dev")" | printable) detaches the image)"
+        # (one opened through /etc/crypttab, which boot does attach, is refused too: a desktop user can unlock an image
+        # of theirs as well, and it is named alike; the sceptic, round V)
+        DATA_NOT_UP="$spec, which /etc/fstab mounts there, is $dev, which is on an image attached with losetup (${found:-whose file cannot be read}), not a disk: boot does not attach it (an image opened through /etc/crypttab is not taken for Dawn's data disk either)"
+        DATA_NOT_UP_FIX="connect the disk Dawn's data is on, name it in that line by its UUID (lsblk -f lists them), and run this again ($(loop_detach "$(loop_under "$dev")" | printable) detaches the image); or, for Dawn's data in an image file, use Dawn's own image (--data-image-mb)"
         return 1
       fi;;
     image)
@@ -1227,7 +1236,7 @@ data_spec_alone() {
   src="$(findmnt -n -o SOURCE --mountpoint "$DATA_MP" 2>/dev/null || true)"
   if [ -n "$src" ] && on_image "$src"; then
     warn "$DATA_MP is mounted from $src, which is on an image attached with losetup ($(loop_image "$(loop_under "$src")" | printable)), not from a disk, though /etc/fstab names it by $spec: boot does not attach the image, so it mounts the disk that carries $spec, and what Dawn changes now is on the image" \
-         "sudo systemctl stop dawn-face dawn-core dawn-timed dawn-dab && sudo umount $DATA_MP && sudo losetup -d $(loop_under "$src"); connect the disk Dawn's data is on, and run this again: that mounts it and starts Dawn on it"
+         "sudo systemctl stop dawn-face dawn-core dawn-timed dawn-dab && $(loop_detach "$(loop_under "$src")"); connect the disk Dawn's data is on, and run this again: that mounts it and starts Dawn on it"
     return 0
   fi
   # (the disks: an image attached with losetup, to look at a backup, say, is none: spec_disks)
@@ -1300,7 +1309,7 @@ fi
 # Dawn's database is on it by the next run.
 if [ -n "$DATA_AT_START" ] && mountpoint -q "$DATA_MP" && [ "$(src_name "$(findmnt -n -o SOURCE --mountpoint "$DATA_MP")")" = "$DATA_AT_START" ] && data_is_empty "$DATA_MP"; then
   warn "$DATA_MP is mounted from $DATA_AT_START, which holds nothing: Dawn starts there afresh, with no alarms, stations or settings of its own (the copy on the SD card, under the mount, is not used)" \
-       "if that is not the disk Dawn's data is on: sudo systemctl stop dawn-face dawn-core dawn-timed dawn-dab && sudo umount $DATA_MP, name the right disk by its UUID in its line in /etc/fstab (lsblk -f lists them), and run this again. If it is, nothing needs doing. Alarms, settings and stations Dawn had in $DATA_MP on the SD card, if any: $(sd_copy_fix "$DATA_AT_START")"
+       "if that is not the disk Dawn's data is on: sudo systemctl stop dawn-face dawn-core dawn-timed dawn-dab && sudo umount $DATA_MP, name the right disk by its UUID in its line in /etc/fstab (lsblk -f lists them), and run this again. If it is, nothing needs doing. Alarms, presets and stations Dawn had in $DATA_MP on the SD card, if any: $(sd_copy_fix "$DATA_AT_START")"
 fi
 # (chown -R changes links themselves, never what they point to)
 chown -R "$DAWN_USER:$DAWN_USER" ${DATA_OWNED:+"$DATA_OWNED"} /etc/dawn

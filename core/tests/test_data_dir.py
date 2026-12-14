@@ -284,7 +284,7 @@ async def test_dawn_core_starts_without_a_data_directory(blocked_data: Path) -> 
     from dawn_core.dab.service import DabService
     health, state, ctx, _ = await started(blocked_data)
     assert health["ok"] and state["alarms"]["degraded"]  # the face rings what it remembers
-    assert ctx.db.mode == "memory" and ctx.data_away is None
+    assert ctx.db.mode == "memory" and ctx.data_away is None and state["system"]["data_away"] is False
     # every page of the web app says that nothing changed now is kept (presets and stations too, not only alarms)
     assert state["system"]["storage_error"] == ctx.db.open_error and state["system"]["storage_error"].startswith("the data directory ")
     # no station slides are kept: not in the runtime directory instead, which is in memory (security review, round O)
@@ -556,10 +556,10 @@ async def test_the_away_copy_goes_once_dawns_database_is_in_use_again(tmp_config
 
 def test_the_away_copy_is_bounded(tmp_path: Path, monkeypatch) -> None:
     """Security review, round S: with no PIN set, a client on the LAN filled /run, where the copy is, through the
-    API: sudo, logind and the installer failed with it. The copy may grow by a quarter of what is left free there as it
-    is made (16 MiB at most; here 64 KiB), and a write past that fails, as "database or disk is full", which
-    Diagnostics shows. Round T: the bound, taken afresh at each start, grew by 4 MiB at every restart; it is the one set
-    when the copy was made."""
+    API: sudo, logind and the installer failed with it. The copy may grow by what the rule leaves it as it is made
+    (16 MiB at most; here 64 KiB), and a write past that fails, as "database or disk is full", which Diagnostics shows.
+    Round T: the bound, taken afresh at each start, grew by 4 MiB at every restart; it is the one set when the copy was
+    made."""
     monkeypatch.setattr(engine, "AWAY_GROWTH", 64 * 1024)
     sd = tmp_path / "sd"
     sd.mkdir()
@@ -586,9 +586,9 @@ def test_the_away_copy_is_bounded(tmp_path: Path, monkeypatch) -> None:
 
 def test_a_copy_too_large_for_memory_is_not_made(tmp_path: Path, monkeypatch) -> None:
     """Security review, round T: a card's copy of 64 MiB filled /run as it was copied, its part was left there, and
-    dawn-core fell back to memory at every start. One larger than half of what is free there (128 MiB at most) is not
-    copied: memory, with why; and a copy cut short leaves nothing in memory. (The sceptic, round U: a quarter of what
-    is free refused two weeks of Diagnostics history on a Pi Zero 2 W: half is the limit, and the growth is bounded.)"""
+    dawn-core fell back to memory at every start. One larger than may be copied (128 MiB at most; with what it may grow
+    by, three eighths of what is free there) is not copied: memory, with why; and a copy cut short leaves nothing in
+    memory."""
     sd = tmp_path / "sd"
     sd.mkdir()
     seed_sd_copy(sd / "dawn.db")
@@ -676,13 +676,14 @@ async def test_every_change_the_person_makes_while_away_is_told_to_the_face(tmp_
     async with app.router.lifespan_context(app):
         assert app.state.ctx.db.mode == "away"
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test", headers={"X-Dawn-Client": "1"}) as c:
-            assert [(x["id"], x["at"]) for x in (await c.get("/api/state")).json()["alarms"]["changed_away"]] == [(x["id"], x["at"]) for x in changed]
+            # (when it was made too: the sceptic, round V, losing it at a restart passed every test)
+            assert (await c.get("/api/state")).json()["alarms"]["changed_away"] == changed
 
 
-def test_the_away_copy_may_take_half_of_what_is_free_and_its_log_is_kept_short(tmp_path: Path, monkeypatch) -> None:
+def test_the_away_copy_and_its_growth_take_three_eighths_of_what_is_free_and_its_log_is_kept_short(tmp_path: Path, monkeypatch) -> None:
     """The sceptic, round T (MC4, MC5): the limit set by what is free, and the bounds on the write-ahead log, could each
-    be taken out with no test noticing. Here 4 MiB free: the copy is made (it is well under half), and may grow by a
-    quarter of what is left; the log is checkpointed and cut back at 1 MiB."""
+    be taken out with no test noticing. Here 4 MiB free: the copy is made, and it and what it may grow by take three
+    eighths of that (security review, round V: a log as large again); the log is checkpointed and cut back at 1 MiB."""
     sd = tmp_path / "sd"
     sd.mkdir()
     seed_sd_copy(sd / "dawn.db")
@@ -696,15 +697,18 @@ def test_the_away_copy_may_take_half_of_what_is_free_and_its_log_is_kept_short(t
     monkeypatch.setattr(engine.os, "statvfs", lambda p: Little(real(p)))
     db = Database(sd / "dawn.db", away="away for the test", work_dir=tmp_path / "work")
     bound = json.loads((tmp_path / "work" / "copied-from.json").read_text())["bound"]
-    assert db.mode == "away" and bound == size + (4 * 1024 * 1024 - size) // 4, (bound, size)
+    assert db.mode == "away" and bound == 4 * 1024 * 1024 * 3 // 8 - engine.AWAY_LOG, (bound, size)
     with db.engine.connect() as conn:
         page = conn.exec_driver_sql("PRAGMA page_size").fetchone()[0]
         assert conn.exec_driver_sql("PRAGMA max_page_count").fetchone()[0] == bound // page
         assert conn.exec_driver_sql("PRAGMA journal_size_limit").fetchone()[0] == engine.AWAY_LOG
         assert conn.exec_driver_sql("PRAGMA wal_autocheckpoint").fetchone()[0] * page == engine.AWAY_LOG
-    # and with 4 MiB free, a copy of more than 2 MiB is not made
-    (sd / "dawn.db-wal").write_bytes(b"\0" * (2 * 1024 * 1024))
+    # and with 4 MiB free, a copy of more than 0.25 MiB is not made (1.5 MiB, less the log's 0.25 MiB, and the 1 MiB it
+    # may at least grow by)
+    (sd / "dawn.db-wal").write_bytes(b"\0" * (256 * 1024 - size + 1))
     assert Database(sd / "dawn.db", away="away for the test", work_dir=tmp_path / "work2").mode == "memory"
+    (sd / "dawn.db-wal").write_bytes(b"\0" * (256 * 1024 - size))
+    assert Database(sd / "dawn.db", away="away for the test", work_dir=tmp_path / "work3").mode == "away"
 
 
 def test_a_copy_made_afresh_leaves_nothing_of_the_one_before(tmp_path: Path) -> None:
@@ -733,21 +737,28 @@ async def test_a_copy_too_large_for_memory_is_said_with_why(tmp_config: Path, tm
             in away["detail"]) and "more than may be copied into memory" in away["detail"], away["detail"]
 
 
-def test_a_copy_up_to_half_of_what_is_free_is_made(tmp_path: Path, monkeypatch) -> None:
-    """The sceptic, round U: a quarter of what is free refused two weeks of Diagnostics history on a Pi Zero 2 W; half
-    is the limit. Here 4 MiB free: a copy of about 1.6 MiB is made (a quarter would have refused it)."""
+def test_a_copy_of_weeks_of_history_is_made_on_a_pi_zero(tmp_path: Path, monkeypatch) -> None:
+    """The sceptic, round U: a quarter of what is free refused two weeks of Diagnostics history (14 MiB) on a Pi Zero
+    2 W (41 MiB free in /run). With a log as large as the copy and its growth (security review, round V), it is still
+    made, and may grow by more than 1 MiB; one of 14.25 MiB is not."""
     sd = tmp_path / "sd"
     sd.mkdir()
     seed_sd_copy(sd / "dawn.db")
-    (sd / "dawn.db-wal").write_bytes(b"\0" * (1536 * 1024))  # (an empty log, as large as it may be)
+    size = (sd / "dawn.db").stat().st_size
+    (sd / "dawn.db-wal").write_bytes(b"\0" * (14 * 1024 * 1024 - size))  # (an empty log, to make the copy that large)
     real = engine.os.statvfs
 
-    class Little:  # 4 MiB free where the copy goes
+    class PiZero:  # 41 MiB free where the copy goes
         def __init__(self, st):
-            self.f_frsize, self.f_bavail, self.f_flag = 4096, 1024, st.f_flag
+            self.f_frsize, self.f_bavail, self.f_flag = 4096, 41 * 256, st.f_flag
 
-    monkeypatch.setattr(engine.os, "statvfs", lambda p: Little(real(p)))
-    assert Database(sd / "dawn.db", away="away for the test", work_dir=tmp_path / "work").mode == "away"
+    monkeypatch.setattr(engine.os, "statvfs", lambda p: PiZero(real(p)))
+    db = Database(sd / "dawn.db", away="away for the test", work_dir=tmp_path / "work")
+    bound = json.loads((tmp_path / "work" / "copied-from.json").read_text())["bound"]
+    assert db.mode == "away" and bound == 41 * 1024 * 1024 * 3 // 8 - engine.AWAY_LOG and bound - 14 * 1024 * 1024 > 1024 * 1024, bound
+    (sd / "dawn.db-wal").write_bytes(b"\0" * (14 * 1024 * 1024 + 256 * 1024 - size))
+    db = Database(sd / "dawn.db", away="away for the test", work_dir=tmp_path / "work2")
+    assert db.mode == "memory" and "is 14.2 MiB, more than may be copied into memory (14.1 MiB at most there" in (db.open_error or ""), db.open_error
 
 
 def test_history_and_events_are_pruned_in_batches(tmp_path: Path, monkeypatch) -> None:
@@ -775,3 +786,219 @@ def test_history_and_events_are_pruned_in_batches(tmp_path: Path, monkeypatch) -
     assert db.prune_events(30) == 10 and len(opened) == 4
     monkeypatch.setattr(db, "session", real)
     assert [e["kind"] for e in db.recent_events(20)] == ["new"]
+    # the Diagnostics history too (the sceptic, round V: History.prune back to one DELETE passed every test)
+    from dawn_core.db.models import MetricRow
+    from dawn_core.diagnostics.history import History
+    with db.session() as s:
+        for _ in range(7):
+            s.add(MetricRow(at=old, data="{}"))
+        s.add(MetricRow(data="{}"))
+        s.commit()
+    opened.clear()
+    monkeypatch.setattr(db, "session", counted)
+    assert History(db).prune(30) == 7 and len(opened) == 3
+    monkeypatch.setattr(db, "session", real)
+
+
+def test_a_batch_of_a_prune_is_2000_rows(tmp_path: Path, monkeypatch) -> None:
+    """The sceptic, round V: one batch of 2 million rows (one transaction, as before round U) passed every test."""
+    import sqlite3
+
+    db = Database(tmp_path / "dawn.db")
+    db.engine.dispose()
+    c = sqlite3.connect(tmp_path / "dawn.db")
+    c.executemany("insert into metric (at, data) values (?, '{}')", [("2000-01-01 00:00:00.000000",)] * 4001)
+    c.commit()
+    c.close()
+    opened = []
+    real = db.session
+
+    def counted():
+        opened.append(1)
+        return real()
+
+    monkeypatch.setattr(db, "session", counted)
+    from dawn_core.diagnostics.history import History
+    assert History(db).prune(30) == 4001 and len(opened) == 3
+
+
+def test_the_copy_and_its_log_leave_a_quarter_of_what_is_free(tmp_path: Path, monkeypatch) -> None:
+    """Security review, round V: the copy mostly history from before the data moved off the card, which the prune at
+    start frees, and then one change as large as what that freed and the growth: its write-ahead log took that much
+    again beside the file, and /run stayed full for the rest of the boot. One change makes file and log as large as
+    they get (SQLite puts a page in the log once in a transaction): the two together take three quarters of what is
+    free at most (a little more: the log's frame headers, and its index)."""
+    import sqlite3
+    from datetime import UTC, datetime, timedelta
+
+    from dawn_core.db.models import MetricRow
+    free = 12 * 1024 * 1024
+    sd = tmp_path / "sd"
+    sd.mkdir()
+    seed_sd_copy(sd / "dawn.db")
+    c = sqlite3.connect(sd / "dawn.db")
+    old = datetime.now(UTC) - timedelta(days=60)
+    payload = "{" + ",".join(f'"k{i}":[1.0,2.0,3.0]' for i in range(40)) + "}"
+    n = 0
+    while c.execute("PRAGMA page_count").fetchone()[0] * 4096 < free // 4:  # (history: a quarter of what is free)
+        c.executemany("insert into metric (at, data) values (?, ?)",
+                      [((old + timedelta(minutes=n + i)).strftime("%Y-%m-%d %H:%M:%S.000000"), payload) for i in range(200)])
+        n += 200
+        c.commit()
+    c.close()
+    for extra in ("-wal", "-shm"):
+        assert not Path(f"{sd / 'dawn.db'}{extra}").exists()
+    real = engine.os.statvfs
+
+    class Free:  # 12 MiB free where the copy goes
+        def __init__(self, st):
+            self.f_frsize, self.f_bavail, self.f_flag = 4096, free // 4096, st.f_flag
+
+    monkeypatch.setattr(engine.os, "statvfs", lambda p: Free(real(p)))
+    work = tmp_path / "work"
+    db = Database(sd / "dawn.db", away="away for the test", work_dir=work)
+    assert db.mode == "away", db.open_error
+    assert db.prune_in_batches(MetricRow, datetime.now(UTC) - timedelta(days=7)) == n
+    with db.engine.connect() as conn:
+        page, most, pages, unused = (conn.exec_driver_sql(f"PRAGMA {p}").fetchone()[0] for p in ("page_size", "max_page_count", "page_count", "freelist_count"))
+    db.set("filler", "x" * ((most - pages + unused) * page - 64 * 1024))  # one change: what the prune freed, and the growth
+    with db.engine.connect() as conn:
+        conn.exec_driver_sql("PRAGMA wal_checkpoint(PASSIVE)").fetchone()  # (what the change's commit does: into the file)
+    files = {f.name: f.stat().st_size for f in work.iterdir() if f.name.startswith("dawn.db")}
+    assert files["dawn.db"] >= (most - 24) * page and sum(files.values()) <= free * 3 // 4 + free // 100 + 64 * 1024, (files, free)
+    db.set("audio.volume", 50)  # and the next change is made, its log cut back
+    assert db.get("audio.volume") == 50 and (work / "dawn.db-wal").stat().st_size <= engine.AWAY_LOG + 64 * 1024
+
+
+async def test_what_an_older_dawn_core_kept_beside_the_copy_is_read(tmp_config: Path, tmp_path: Path, monkeypatch, caplog) -> None:
+    """Security review, round V: round U kept each alarm the copy had with its occurrence alone ({id: at}); such a
+    file, left in memory by an update in that boot, was taken for no alarm at all, and kept: no change made after was
+    told to the face. It is read (with no time of making); one of another shape is made again from the copy as it is
+    then; one that cannot be read is too, and said once."""
+    import sqlite3
+
+    data, _, _, _ = away_setup(tmp_path, monkeypatch)
+    c = sqlite3.connect(data / "dawn.db")
+    c.execute("insert into alarm (label, enabled, time, repeat, days, skip_public_holidays, source, volume, ramp_seconds, snooze_minutes,"
+              " fallback_after_s, max_ring_minutes, skip_next, light_wake, light_wake_minutes, created_at, updated_at)"
+              " values ('second', 1, '07:00', 'daily', '', 0, 'chime:gentle_bell', 30, 60, 9, 15, 60, 0, 0, 10, '2026-01-01 00:00:00', '2026-01-01 00:00:00')")
+    c.commit()
+    c.close()
+    kept = tmp_path / "run" / "away" / "away-alarms.json"
+
+    async def run(*steps: tuple[str, str]) -> list[dict]:
+        app = create_app(ConfigManager(tmp_config, poll_s=10))
+        async with app.router.lifespan_context(app):
+            assert app.state.ctx.db.mode == "away"
+            async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test", headers={"X-Dawn-Client": "1"}) as h:
+                items = {a["label"]: a for a in (await h.get("/api/state")).json()["alarms"]["items"]}
+                run.items = items  # type: ignore[attr-defined]
+                for label, _ in steps:
+                    assert (await h.post(f"/api/alarms/{items[label]['id']}/enabled", json={"enabled": False})).status_code == 200
+                for _ in range(3):  # (asked again at every change told)
+                    out = (await h.get("/api/state")).json()["alarms"]["changed_away"]
+                return out
+
+    assert await run() == []
+    first, second = run.items["old copy 1"], run.items["second"]  # type: ignore[attr-defined]
+    # round U's file: read, and a change told as that occurrence, with no time of making
+    kept.write_text(json.dumps({"base": {str(first["id"]): first["next_at"], str(second["id"]): second["next_at"]}, "changed": []}))
+    assert await run(("old copy 1", "")) == [{"id": first["id"], "at": first["next_at"], "created": None}]
+    # another shape: made again from the copy as it is now (the first switched off: no occurrence, nothing to tell)
+    kept.write_text(json.dumps({"base": {str(first["id"]): 5}, "changed": [first["id"]]}))
+    told = await run(("second", ""))
+    assert [(x["id"], x["at"]) for x in told] == [(second["id"], second["next_at"])] and told[0]["created"], told
+    # one that cannot be read: made again, and said once
+    kept.write_text("{not json")
+    caplog.clear()
+    assert await run() == []
+    assert json.loads(kept.read_text())["changed"] == []
+    assert len([r for r in caplog.records if "cannot read which alarms the SD card's copy had" in r.getMessage()]) == 1, caplog.records
+
+
+async def test_an_alarm_is_named_by_when_it_was_made_which_an_edit_and_a_restore_keep(tmp_config: Path) -> None:
+    """NextAlarm.created names the alarm to the face, with its id: when it was made, which an edit keeps (the sceptic,
+    round V: when it was last changed, in its place, passed every test), and a restore of a backup too (the sceptic,
+    round V: a restore made it new, and switched off on the SD card's copy while the disk was away, the alarm still
+    rang from the face)."""
+    import asyncio
+
+    app = create_app(ConfigManager(tmp_config, poll_s=10))
+    async with app.router.lifespan_context(app):
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test", headers={"X-Dawn-Client": "1"}) as c:
+            made = (await c.post("/api/alarms", json={"label": "Work", "time": "06:30"})).json()
+            first = (await c.get("/api/state")).json()["alarms"]["next"]
+            assert first["id"] == made["id"] and first["created"], first
+            await asyncio.sleep(0.01)
+            r = await c.put(f"/api/alarms/{made['id']}", json={"label": "Work, edited", "time": "06:40"})
+            assert r.status_code == 200, r.text
+            again = (await c.get("/api/state")).json()["alarms"]["next"]
+            assert again["label"] == "Work, edited" and again["created"] == first["created"], (first, again)
+            backup = (await c.get("/api/system/backup")).json()
+            await asyncio.sleep(0.01)
+            assert (await c.post("/api/system/restore", json=backup)).status_code == 200
+            restored = (await c.get("/api/state")).json()["alarms"]["next"]
+            assert restored["id"] == first["id"] and restored["created"] == first["created"], (first, restored)
+            # one in a backup with no time of making (hand-made, or older): made now, as before
+            for a in backup["db"]["alarms"]:
+                a.pop("created_at", None)
+            assert (await c.post("/api/system/restore", json=backup)).status_code == 200
+            assert (await c.get("/api/state")).json()["alarms"]["next"]["created"] != first["created"]
+
+
+@pytest.mark.parametrize("change", ["deleted", "switched on", "edited"])
+async def test_an_alarm_due_at_no_time_when_the_copy_was_made_is_told_too(tmp_config: Path, tmp_path: Path, monkeypatch, change: str) -> None:
+    """The sceptic, round V: Work was off on the card when the data moved, and switched on (and moved) on the disk.
+    The disk away, Work deleted, switched on or edited here: changed_away said nothing, Work being due at no time when
+    the copy was made, and the face rang it (twice, switched on here: core's ring and its own). Told, by when it was
+    made, by which the face takes the alarm itself."""
+    import sqlite3
+
+    data, _, _, _ = away_setup(tmp_path, monkeypatch)
+    c = sqlite3.connect(data / "dawn.db")
+    c.execute("insert into alarm (label, enabled, time, repeat, days, skip_public_holidays, source, volume, ramp_seconds, snooze_minutes,"
+              " fallback_after_s, max_ring_minutes, skip_next, light_wake, light_wake_minutes, created_at, updated_at)"
+              " values ('Work', 0, '06:30', 'daily', '', 0, 'chime:gentle_bell', 30, 60, 9, 15, 60, 0, 0, 10, '2026-02-02 00:00:00', '2026-02-02 00:00:00')")
+    c.commit()
+    c.close()
+    app = create_app(ConfigManager(tmp_config, poll_s=10))
+    async with app.router.lifespan_context(app):
+        assert app.state.ctx.db.mode == "away"
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test", headers={"X-Dawn-Client": "1"}) as h:
+            state = (await h.get("/api/state")).json()
+            assert state["system"]["data_away"] is True  # (what the leave setting's text goes by)
+            work = next(a for a in state["alarms"]["items"] if a["label"] == "Work")
+            if change == "deleted":
+                r = await h.delete(f"/api/alarms/{work['id']}")
+            elif change == "switched on":
+                r = await h.post(f"/api/alarms/{work['id']}/enabled", json={"enabled": True})
+            else:
+                r = await h.put(f"/api/alarms/{work['id']}", json={"label": "Work", "time": "06:40", "enabled": False})
+            assert r.status_code == 200, r.text
+            changed = (await h.get("/api/state")).json()["alarms"]["changed_away"]
+            assert changed == [{"id": work["id"], "at": None, "created": changed[0]["created"]}] and changed[0]["created"].startswith("2026-02-02T00:00:00"), changed
+
+
+def test_the_copy_grows_by_16_mib_and_is_128_mib_at_most_however_much_is_free(tmp_path: Path, monkeypatch) -> None:
+    """The sceptic, round V: the 16 MiB its growth may take, and the 128 MiB the copy may, could be changed with no test
+    noticing. Here 10 GiB free: the copy may grow by 16 MiB, and one of 129 MiB is not made (it is not copied to be
+    measured: what is on the card says its size)."""
+    sd = tmp_path / "sd"
+    sd.mkdir()
+    seed_sd_copy(sd / "dawn.db")
+    size = (sd / "dawn.db").stat().st_size
+    real = engine.os.statvfs
+
+    class Lots:  # 10 GiB free where the copy goes
+        def __init__(self, st):
+            self.f_frsize, self.f_bavail, self.f_flag = 4096, 10 * 1024 * 256, st.f_flag
+
+    monkeypatch.setattr(engine.os, "statvfs", lambda p: Lots(real(p)))
+    db = Database(sd / "dawn.db", away="away for the test", work_dir=tmp_path / "work")
+    assert db.mode == "away" and json.loads((tmp_path / "work" / "copied-from.json").read_text())["bound"] == size + 16 * 1024 * 1024
+    db.engine.dispose()
+    with (sd / "dawn.db-wal").open("wb") as f:  # (sparse: nothing written)
+        f.truncate(129 * 1024 * 1024 - size)
+    db = Database(sd / "dawn.db", away="away for the test", work_dir=tmp_path / "work2")
+    assert db.mode == "memory" and "is 129.0 MiB, more than may be copied into memory (128.0 MiB at most there" in (db.open_error or ""), db.open_error
+    assert not list((tmp_path / "work2").glob("dawn.db*"))

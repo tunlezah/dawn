@@ -175,9 +175,9 @@ class NextAlarm(BaseModel):
 
 class AwayChange(BaseModel):
     """An alarm of the SD card's copy the person changed while Dawn's data disk is away, and the occurrence it was due
-    at when the copy was made (AlarmsState.changed_away)."""
+    at when the copy was made, if any (AlarmsState.changed_away)."""
     id: int
-    at: str
+    at: str | None = None
     created: str | None = None  # (NextAlarm.created)
 
 
@@ -447,6 +447,8 @@ class SystemState(BaseModel):
     # how long what is changed lasts then ("until Dawn restarts", "until Dawn's data disk is back, or the Pi restarts"),
     # or None when nothing is kept at all (a database that can only be read)
     storage_lasts: str | None = None
+    # Dawn's data disk away: dawn-core runs on a copy of the SD card's copy under it (db/engine.py's "away")
+    data_away: bool = False
     services: dict[str, str] = Field(default_factory=dict)
     task_failures: list[dict] = Field(default_factory=list)  # background tasks that raised: last 20 (name, at, error)
     loops_dead: list[str] = Field(default_factory=list)  # loops inside dawn-core found dead or stale (liveness.py)

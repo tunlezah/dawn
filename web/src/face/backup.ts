@@ -99,7 +99,7 @@ export function changedWhileAway(heard: Heard | null, s: UIState): string | null
   const changed = (s.alarms.changed_away ?? []).some((c) => {
     if (!c || c.id !== n.id) return false;
     if (c.created && n.created) return c.created === n.created;
-    return Number.isFinite(at) && Date.parse(c.at) === at;
+    return Number.isFinite(at) && !!c.at && Date.parse(c.at) === at;
   });
   return changed ? `alarm:${n.id}:${n.at}` : null;
 }

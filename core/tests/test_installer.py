@@ -1255,15 +1255,23 @@ def test_what_a_device_is_built_on_is_walked_in_sysfs(tmp_path: Path) -> None:
     lsblk did not answer. What a device is built on is walked in sysfs: a partition's disk, a device-mapper device's
     slaves, down to a loop device; lsblk is asked last."""
     sysfs, dev = tmp_path / "sys", tmp_path / "dev"
-    for d in ("loop3/loop", "dm-0/slaves/loop3", "dm-1/slaves/loop7p1", "dm-2/slaves/sdb2", "sdb2", "dm-3/slaves/dm-0"):
+    for d in ("loop3/loop", "dm-0/slaves/loop3", "dm-1/slaves/loop7p1", "dm-2/slaves/sdb2", "sdb2", "dm-3/slaves/dm-0",
+              "loop5/loop", "md0/slaves/loop5", "md0/md0p1", "sdc/sdc1"):
         (sysfs / d).mkdir(parents=True, exist_ok=True)
+    # a partition, as the kernel has one: its own name a link to its place under its disk, with a "partition" file (the
+    # sceptic, round V: that step taken out passed every test): one of an md device on a loop device, one of a disk
+    for disk, part in (("md0", "md0p1"), ("sdc", "sdc1")):
+        (sysfs / disk / part / "partition").write_text("1\n")
+        (sysfs / part).symlink_to(sysfs / disk / part)
     dev.mkdir()
-    for n in ("dm-0", "dm-1", "dm-2", "dm-3", "sdb2"):
+    names = ("dm-0", "dm-1", "dm-2", "dm-3", "sdb2", "md0p1", "sdc1")
+    for n in names:
         (dev / n).write_text("")
     env = stand_ins(tmp_path, lsblk="exit 1")
     r = run_part(PART_HEAD.format(lib=LIB, mp="/var/lib/dawn") + f'SYSFS_BLOCK="{sysfs}"\n'
-                 + "".join(f'echo "{n} [$(loop_under {dev / n})]"\n' for n in ("dm-0", "dm-1", "dm-2", "dm-3", "sdb2")), env)
-    assert r.stdout.splitlines() == ["dm-0 [/dev/loop3]", "dm-1 [/dev/loop7]", "dm-2 []", "dm-3 [/dev/loop3]", "sdb2 []"], r.stdout
+                 + "".join(f'echo "{n} [$(loop_under {dev / n})]"\n' for n in names), env)
+    assert r.stdout.splitlines() == ["dm-0 [/dev/loop3]", "dm-1 [/dev/loop7]", "dm-2 []", "dm-3 [/dev/loop3]", "sdb2 []",
+                                     "md0p1 [/dev/loop5]", "sdc1 []"], r.stdout
 
 
 def test_a_loop_device_by_its_name_is_on_an_image_should_lsblk_not_answer(tmp_path: Path) -> None:
@@ -1408,7 +1416,7 @@ def test_a_uuid_on_two_disks_is_said_at_every_run_while_one_is_mounted(tmp_path:
     fstab.write_text(f"proc /proc proc defaults 0 0\n{spec} /var/lib/dawn ext4 {opts} 0 2\n")
     env = stand_ins(tmp_path, mountpoint="exit 32" if case == "not mounted" else "exit 0",
                     blkid=f'for d in {devices}; do echo "$d"; done', findmnt=f"echo {'/dev/loop7' if case == 'mounted from an image' else '/dev/sdb1'}",
-                    losetup="exit 1")
+                    losetup="exit 1", lsblk='[ "${@: -1}" = /dev/loop7 ] && echo /dev/loop7')
     funcs = install_fns("warn", "data_spec_alone").replace("/etc/fstab", str(fstab))
     looped = ('loop_under() { if [ "$1" = /dev/loop7 ]; then echo /dev/loop7; fi; }\nloop_image() { if [ "$1" = /dev/loop7 ]; then echo /srv/backup.img; fi; }\n'
               if "image" in case else "")
@@ -1419,8 +1427,10 @@ def test_a_uuid_on_two_disks_is_said_at_every_run_while_one_is_mounted(tmp_path:
         assert ("/var/lib/dawn is mounted from /dev/loop7, which is on an image attached with losetup (/srv/backup.img), not from a disk, though "
                 "/etc/fstab names it by UUID=abcd-1234: boot does not attach the image, so it mounts the disk that carries UUID=abcd-1234, and "
                 "what Dawn changes now is on the image") in r.stdout, r.stdout
-        assert ("sudo systemctl stop dawn-face dawn-core dawn-timed dawn-dab && sudo umount /var/lib/dawn && sudo losetup -d /dev/loop7; "
-                "connect the disk Dawn's data is on, and run this again") in r.stdout, r.stdout
+        # (what is mounted from the loop device is unmounted, and what is built on it closed, before it is detached:
+        # loop_detach; the sceptic, round V: a plain umount and losetup -d only marked it, with a mapping on it)
+        assert ("sudo systemctl stop dawn-face dawn-core dawn-timed dawn-dab && sudo umount --all-targets /dev/loop7 && sudo losetup -d "
+                "/dev/loop7; connect the disk Dawn's data is on, and run this again") in r.stdout, r.stdout
         assert not [a for c, a, _ in ran(tmp_path) if c == "blkid"], r.stdout  # said, and nothing more looked for
         return
     assert "loop7" not in r.stdout, r.stdout
@@ -1450,6 +1460,9 @@ def test_a_uuid_on_two_disks_is_said_at_every_run_while_one_is_mounted(tmp_path:
     ("away", "1", "alarm engine alive, but on a copy of its data in memory, not on its database (away)", None),
     # the sceptic, round U: the copy said to be run on (it is there, and fits), but dawn-core runs with none: said
     ("memory", "1, a copy there", "alarm engine alive, but with no database: no alarm is known (memory)", "COPY NOT USED"),
+    # ... and not when that copy was said to be too large for memory, before (the sceptic, round V: said all the same,
+    # no test noticed)
+    ("memory", "1, a copy too large", "alarm engine alive, but with no database: no alarm is known (memory)", None),
     # the dawn user's process saying anything else, terminal escapes say (security review, round O): not printed
     ("\x1b]52;c;ZXZpbA==\x07\x1b[1A\x1b[2Kmemory", "", "alarm engine alive, but not on its database (unknown)", "it could not be read: no alarms are known"),
 ])
@@ -1457,11 +1470,12 @@ def test_the_end_of_the_run_says_when_dawn_core_runs_without_its_database(tmp_pa
     """dawn-core answering, with its alarm engine alive, is healthy; but one without its database (unreadable, or its
     directory not the dawn user's: it runs on an empty one in memory, or read-only) said so nowhere in the run."""
     health = {"ok": True, "version": "0.9.0", "alarms_alive": True, **({"database": database} if database else {})}
-    env = stand_ins(tmp_path, curl=f"echo '{json.dumps(health)}'", hostname="echo dawn")
+    free = 1048576 if said_already.endswith("too large") else 1024 * 1048576  # (what is free in /run)
+    env = stand_ins(tmp_path, curl=f"echo '{json.dumps(health)}'", hostname="echo dawn", df=f'printf "Avail\\n%s\\n" {free}')
     funcs = install_fns("warn", "fail_later", "health", "verify")
     data = tmp_path / "data"
     data.mkdir()
-    if said_already.endswith("a copy there"):
+    if said_already.endswith(("a copy there", "a copy too large")):
         (data / "dawn.db").write_bytes(b"SQLite format 3\0" + b"\0" * 4080)
     script = (PART_HEAD.format(lib=LIB, mp=data) + f'CFG_PORT=8080 HEALTH_WAIT_S=2 INSTALLED_VERSION=0.9.0 PANEL=none DATA_AWAY_SAID="{said_already[:1]}"\n'
               + "step() { :; }\ncheck_unit() { :; }\nshow_unit() { :; }\n" + funcs + 'verify\necho "warnings: ${#WARNINGS[@]} failures: ${#FAILURES[@]}"\n')
@@ -1750,7 +1764,8 @@ def test_the_way_to_the_sd_cards_copy_says_what_a_restore_does() -> None:
     assert ("sudo systemctl stop dawn-face dawn-core dawn-timed dawn-dab && sudo umount /var/lib/dawn && sudo cp -p /etc/fstab /etc/fstab.dawn-keep; "
             "take the line for /var/lib/dawn out of /etc/fstab; sudo systemctl daemon-reload && sudo systemctl start dawn-core dawn-timed dawn-dab dawn-face") in r.stdout
     assert "save a backup in Settings now (it is downloaded). Then sudo cp -p /etc/fstab.dawn-keep /etc/fstab and reboot: Dawn runs on /dev/sdb1 again" in r.stdout
-    assert "restoring that backup puts the SD card's alarms, stations and settings in place of all of those on /dev/sdb1" in r.stdout
+    assert ("restoring that backup puts the SD card's alarms, presets and stations, and its volume, brightness and leave, in place of those on "
+            "/dev/sdb1 (the settings in /etc/dawn are the same either way)") in r.stdout, r.stdout
     backup = (ROOT / "core/dawn_core/system/backup.py").read_text()
     assert "s.exec(delete(model))" in backup and 'TABLES = {"alarms": AlarmRow, "presets": PresetRow' in backup  # what that is
     router = (ROOT / "core/dawn_core/api/router_system.py").read_text()
@@ -1977,19 +1992,49 @@ def test_a_disk_named_by_uuid_or_label_is_only_ever_a_block_device(tmp_path: Pat
 
 
 def test_the_away_text_says_when_the_cards_copy_is_too_large_for_memory(tmp_path: Path) -> None:
-    """The sceptic, round U: a copy larger than dawn-core copies into memory (half of what is free in /run) was said to
-    ring its alarms, and dawn-core ran with none. Said before: Dawn runs without its data then, and why."""
+    """The sceptic, round U: a copy larger than dawn-core copies into memory was said to ring its alarms, and dawn-core
+    ran with none. Said before: Dawn runs without its data then, and why. The rule is db/engine.py's (security review,
+    round V: the copy, what it may grow by and its log in three quarters of what is free in /run): dawn.db and its -wal
+    counted, what is free in /run (not /), 128 MiB at most; and what dawn-core's own copy takes in /run now counts as
+    free (the sceptic, round V: every run while dawn-core ran on its copy called that copy too large)."""
     data = tmp_path / "data"
     data.mkdir()
     (data / "dawn.db").write_bytes(b"SQLite format 3\0" + b"\0" * (3 * 1048576))
-    for free, copied in ((100 * 1048576, True), (4 * 1048576, False)):
-        env = stand_ins(tmp_path, df=f'printf "Avail\\n%s\\n" {free}')
-        r = run_part(PART_HEAD.format(lib=LIB, mp=data) + install_fns("away_runs_on") + "away_runs_on\n", env)
-        if copied:
-            assert "it runs on a copy of its data on the SD card" in r.stdout, r.stdout
-        else:
-            assert (f"it runs without its data (the copy on the SD card under {data} is 3 MiB, more than is copied into memory: half of what is "
-                    "free in /run, 2 MiB): only the face rings") in r.stdout, r.stdout
+    away = tmp_path / "away"
+
+    def said(free: int, root: int | None = None, held: int = 0, wal: int = 0, db: int | None = None) -> str:
+        away.mkdir(exist_ok=True)
+        for f in away.iterdir():
+            f.unlink()
+        if held:
+            (away / "dawn.db").write_bytes(b"\1" * held)  # (written, so that it takes its blocks)
+        (data / "dawn.db-wal").unlink(missing_ok=True)
+        if wal:
+            (data / "dawn.db-wal").write_bytes(b"\0" * wal)
+        if db is not None:
+            with (data / "dawn.db").open("r+b") as f:
+                f.truncate(db)
+        df = f'case "$*" in *" /run") printf "Avail\\n%s\\n" {free};; *) printf "Avail\\n%s\\n" {root if root is not None else free};; esac'
+        env = stand_ins(tmp_path, df=df)
+        r = run_part(PART_HEAD.format(lib=LIB, mp=data) + f"AWAY_DIR={away}\n" + install_fns("away_runs_on") + "away_runs_on\n", env)
+        return r.stdout
+
+    assert "it runs on a copy of its data on the SD card" in said(100 * 1048576)
+    out = said(4 * 1048576)
+    assert (f"it runs without its data (the copy on the SD card under {data} is 3.0 MiB, more than is copied into memory: 0.3 MiB at most "
+            "here, as the copy, what it may grow by and its log take no more than three quarters of what is free in /run): only the face "
+            "rings") in out, out
+    # what is free in /run, not on /
+    assert "it runs without its data" in said(4 * 1048576, root=1000 * 1048576)
+    # the -wal is part of the copy: 3 MiB and 9 MiB, with 32 MiB free (10.75 MiB at most)
+    assert "is 12.0 MiB, more than is copied into memory: 10.8 MiB at most" in said(32 * 1048576, wal=9 * 1048576)
+    # a copy of 12 MiB with 30 MiB free in /run is too large (10 MiB at most); dawn-core's own copy of it there now, 9 MiB,
+    # is free as the copy is made (at a boot): 39 MiB, 13.4 MiB at most
+    assert "is 12.0 MiB, more than is copied into memory: 10.0 MiB at most" in said(30 * 1048576, wal=9 * 1048576)
+    assert "it runs on a copy of its data on the SD card" in said(30 * 1048576, held=9 * 1048576, wal=9 * 1048576)
+    # 128 MiB at most, however much is free
+    assert "is 129.0 MiB, more than is copied into memory: 128.0 MiB at most" in said(4096 * 1048576, db=129 * 1048576)
+    assert "it runs on a copy of its data on the SD card" in said(4096 * 1048576, db=127 * 1048576)
 
 
 @pytest.mark.skipif(os.geteuid() != 0 or not all(shutil.which(c) for c in ("losetup", "partx", "mkfs.ext4", "blkid", "lsblk")),
@@ -2087,10 +2132,33 @@ def test_copying_the_sd_cards_copy_after_a_move_says_how_old_it_is(tmp_path: Pat
         moved = f" ({time.strftime('%Y-%m-%d %H:%M', time.localtime(note.stat().st_mtime))})" if note.is_file() and not note.is_symlink() else ""
         assert (f"what goes onto /dev/sdc1 is the copy of Dawn's data on the SD card under {sd}, as Dawn last left it there ({when}): what was "
                 f"changed on a disk of its own since the data moved off the card{moved} is not in it, and an alarm deleted there since is back") in r.stdout, r.stdout
-        assert ("should a disk that Dawn's data was on since then still be readable, with its line in "
-                f"{etc / 'fstab'} (put back from") in r.stdout and ("a backup saved since then (Settings → Backup) can be restored once Dawn runs, and "
-                                                                   "puts its data in place of this copy's") in r.stdout
+        # the fix as it can be followed once this run has put the copy on the disk, and its line in /etc/fstab (the
+        # sceptic, round V: followed as it was said before, nothing moved, or the disk, holding the copy, was refused)
+        assert ("should a disk that Dawn's data was on since then still be readable, and its data be wanted instead of this copy's: put that "
+                f"disk's line back in {etc / 'fstab'}, in place of the one this run writes for /dev/sdc1 (the file as it was is kept in "
+                f"{etc / 'fstab.dawn-bak'}; a line taken out before, in {etc / 'fstab.dawn-keep'}), connect that disk and reboot; then erase "
+                "/dev/sdc1 (sudo wipefs -a /dev/sdc1: what is on it is this copy), and run this again with --data-device /dev/sdc1: the data "
+                "moves from that disk onto it. Otherwise a backup saved since then (Settings → Backup) can be restored once Dawn runs, and "
+                "puts its data in place of this copy's") in r.stdout, r.stdout
     assert "note: what goes onto" not in r.stdout, r.stdout
+
+
+def test_the_copy_age_fix_for_an_image_removes_the_image_and_asks_for_one_again(tmp_path: Path) -> None:
+    """The sceptic, round V: the fix said to run again with --data-device; for Dawn's image (--data-image-mb) that is
+    the image removed, and asked for again at its size."""
+    text = INSTALL.read_text()
+    start = text.index("  # The copy on the SD card is Dawn's data only until the data first moves off the card.")
+    block = text[start:text.index("\n  fi\n", start) + 6]
+    sd = tmp_path / "sd"
+    sd.mkdir()
+    (sd / ".dawn-moved-off").write_text("")
+    script = (PART_HEAD.format(lib=LIB, mp=sd) + install_fns("warn") + 'dev=/var/dawn-data.img.new moving=0 in_fstab=0 MOVED_OFF=.dawn-moved-off\n'
+              + 'stat() { [ "$*" = "-c %s -- /var/dawn-data.img.new" ] && echo 67108864; }\n' + block + 'echo "warnings: ${#WARNINGS[@]}"\n')
+    r = run_part(script, stand_ins(tmp_path))
+    assert r.returncode == 0 and "warnings: 1" in r.stdout, r.stdout
+    assert "what goes onto /var/dawn-data.img is the copy" in r.stdout and ("then remove the image (sudo rm /var/dawn-data.img: what is in it is "
+                                                                         "this copy), and run this again with --data-image-mb 64: the data moves "
+                                                                         "from that disk onto it") in r.stdout, r.stdout
 
 
 def test_a_line_for_a_disk_that_is_not_mounted_says_what_taking_it_out_means(tmp_path: Path) -> None:
@@ -2125,6 +2193,11 @@ def test_a_data_device_with_the_uuid_of_dawns_own_image_is_given_a_uuid_of_its_o
     assert ("FATAL=the filesystem on /dev/sdb1 has the same UUID (abcd-1234) as Dawn's data in use, on /var/dawn-data.img (a copy of it, made "
             "with dd, say)") in r.stdout, r.stdout
     assert "FIX=give /dev/sdb1 a UUID of its own (it is not mounted): sudo e2fsck -f -p /dev/sdb1;" in r.stdout and "losetup -d" not in r.stdout, r.stdout
+    # and a disk with a UUID of its own goes on, Dawn's data on its image or not (the sceptic, round V: refusing every
+    # --data-device then passed every test)
+    env = stand_ins(tmp_path, blkid='echo /dev/sdb1', findmnt="echo /dev/loop0", losetup='echo /var/dawn-data.img')
+    r = run_part(script, env)
+    assert r.returncode == 0 and "went on\nFATAL=\n" in r.stdout, r.stdout
 
 
 def test_the_detach_command_quotes_a_name_that_is_not_a_loop_devices_own(tmp_path: Path) -> None:
@@ -2246,8 +2319,8 @@ def test_a_disk_that_may_not_be_dawns_is_not_handed_to_dawn(tmp_path: Path, moun
         assert "/var/lib/dawn is mounted from /dev/sda1, which holds nothing" in out, r.stdout
         # the sceptic's third review: "a backup saved in Settings and restored brings alarms, stations and settings over"
         # was a backup of the empty disk; what Dawn had on the SD card, under it, comes over so
-        assert ("If it is, nothing needs doing. Alarms, settings and stations Dawn had in /var/lib/dawn on the SD card, if any: they are still "
-                "there, under it. To see them, Dawn runs on them for a while") in out, r.stdout
+        assert ("If it is, nothing needs doing. Alarms, presets and stations Dawn had in /var/lib/dawn on the SD card, if any: they are still "
+                "there, under it. To see them, run Dawn on them for a while") in out, r.stdout
         assert "Dawn runs on /dev/sda1 again, and restoring that backup puts the SD card's alarms" in out
 
 

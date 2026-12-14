@@ -54,6 +54,7 @@ class DawnContext:
         self.store.state.system.config_error = cfg_mgr.last_error  # a file that only partly validated at start
         self.store.state.system.storage_error = None if self.db.mode == "rw" else (self.db.open_error or "its database cannot be written")
         self.store.state.system.storage_lasts = None if self.db.mode == "rw" else self.db.keeps
+        self.store.state.system.data_away = self.db.mode == "away"
         self.cfg_mgr.on_change(self._on_config)
         self.cfg_mgr.on_error(self._on_config_error)
 

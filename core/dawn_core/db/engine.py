@@ -56,9 +56,10 @@ def _why(e: BaseException) -> str:
 
 # the copy worked on while Dawn's data disk is away, in memory (Database._working_copy)
 MIB = 1024 * 1024
-AWAY_COPY_MAX = 128 * MIB  # the largest copy made (and never more than half of what is free there)
-AWAY_GROWTH = 16 * MIB  # how much it may grow, at most (and never more than a quarter of what is left free)
-AWAY_LOG = 1 * MIB  # its write-ahead log, between checkpoints (deletes are made in batches: prune_in_batches)
+AWAY_COPY_MAX = 128 * MIB  # the largest copy made
+AWAY_GROWTH = 16 * MIB  # how much it may grow, at most
+AWAY_MIN_GROWTH = 1 * MIB  # and at least: a copy with no room for that is not made
+AWAY_LOG = MIB // 4  # its write-ahead log, between checkpoints (deletes are made in batches: prune_in_batches)
 PRUNE_BATCH = 2000  # rows deleted in one transaction
 
 
@@ -170,12 +171,18 @@ class Database:
     def _working_copy(self, work_dir: Path) -> tuple[Path, int]:
         """dawn.db and its -wal, copied into `work_dir` (made the first time in this boot, or when the SD card's files
         have changed since: their sizes and times are kept beside the copy), and how large it may grow. That is in
-        memory (/run), which the rest of the system needs too (sudo, logind, the installer). The copy is made when it
-        takes no more than half of what is free there (128 MiB at most), and may grow by a quarter of what is left
-        free then (16 MiB at most): set as it is made, the same at every start in that boot (security review, rounds S
-        and T: changes from the LAN, with no PIN set, filled /run; the bound, taken afresh at each start, grew by 4 MiB
-        at each; a card's copy of 64 MiB filled it as it was copied. The sceptic, round U: a quarter of what is free
-        refused a copy with two weeks of Diagnostics history on a Pi Zero 2 W, and no alarm rang)."""
+        memory (/run), which the rest of the system needs too (sudo, logind, the installer). The copy and what it may
+        grow by (16 MiB at most, 1 MiB at least) take no more than three eighths of what is free there as it is made,
+        less AWAY_LOG (the copy 128 MiB at most): one change can put every page of the file in its write-ahead log
+        (once: SQLite puts a page there once in a transaction), after what is left there of the changes before it
+        (AWAY_LOG at most: it goes back into the file then), and the log goes back into the file only when the file has
+        room to grow; so file and log together take three quarters of what is free at most, and a quarter is left. Set as it is made, the same at every start in that boot (security review, rounds S and T:
+        changes from the LAN, with no PIN set, filled /run; the bound, taken afresh at each start, grew by 4 MiB at
+        each; a card's copy of 64 MiB filled it as it was copied. The sceptic, round U: a quarter of what is free
+        refused a copy with two weeks of Diagnostics history on a Pi Zero 2 W, and no alarm rang. Security review,
+        round V: with half of what is free for the copy, one alarm with a label as large as what the start's prune
+        had freed, and the growth, was one change; its log could not go back into the file, and /run stayed full for
+        the rest of the boot)."""
         def stamp(f: Path) -> list[int] | None:
             try:
                 st = f.stat()
@@ -201,11 +208,13 @@ class Database:
         st = os.statvfs(work_dir)
         free = st.f_bavail * st.f_frsize
         size = sum(s[0] for s in stamps if s)
-        most = min(AWAY_COPY_MAX, free // 2)
+        room = free * 3 // 8 - AWAY_LOG  # (the copy and what it may grow by; a log as large again, and what was in it before)
+        most = min(AWAY_COPY_MAX, room - AWAY_MIN_GROWTH)
         if size > most:
             raise AwayTooLarge(f"the copy on the SD card under it is {size / MIB:.1f} MiB, more than may be copied into memory "
-                               f"({most / MIB:.1f} MiB: half of what is free there, 128 MiB at most)")
-        bound = size + min(AWAY_GROWTH, (free - size) // 4)
+                               f"({max(0, most) / MIB:.1f} MiB at most there: the copy, what it may grow by and its log take no "
+                               "more than three quarters of what is free)")
+        bound = size + min(AWAY_GROWTH, room - size)
         try:
             if wal.is_file():
                 shutil.copyfile(wal, work_dir / "dawn.db-wal")

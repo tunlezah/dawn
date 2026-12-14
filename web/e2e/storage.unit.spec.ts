@@ -46,10 +46,20 @@ test("the face's alarm screen: its banner and the toast once an alarm is saved",
 });
 
 test("the leave setting says, while Dawn's data disk is away, that the face still rings what it remembers", () => {
-  // the sceptic, round U: a leave set while away quieted core, and the face rang the alarm it remembers, unsaid
-  const s = with_({ storage_error: away, storage_lasts: lasts });
+  // the sceptic, round U: a leave set while away quieted core, and the face rang the alarm it remembers, unsaid.
+  // Round V: "skip it" skipped the first ring after the leave; and with no disk away (no database at all) it was said
+  // to be away, and to switch off an alarm core does not have
+  const s = with_({ storage_error: away, storage_lasts: lasts, data_away: true });
   expect(leaveHint(s)).toBe("Inclusive. One-off alarms still ring. While Dawn's data disk is away, the face still rings the next alarm it "
-    + 'remembers: switch that alarm off or skip it, or stop it on the face.');
+    + 'remembers, leave or not: stop it on the face when it rings, or switch that alarm off until the leave is over.');
+  expect(leaveHint(s)).not.toContain('skip');
+  const memory = with_({ storage_error: 'DatabaseError: file is not a database', storage_lasts: 'until Dawn restarts', data_away: false });
+  expect(leaveHint(memory)).toBe("Inclusive. One-off alarms still ring. While Dawn's alarms are not known, the face still rings the next "
+    + 'alarm it remembers, once, leave or not: stop it on the face when it rings.');
   expect(leaveHint(with_({}, false))).toBe('Inclusive. One-off alarms still ring.');
   expect(leaveHint({ ...s, system: { ...s.system, panel: 'none' } })).toBe('Inclusive. One-off alarms still ring.');
+  // core's alarms known (not degraded): the face rings none of its own (the sceptic, round V: this case was not tried)
+  expect(leaveHint({ ...s, alarms: { ...s.alarms, degraded: false } })).toBe('Inclusive. One-off alarms still ring.');
+  // the database read only: nothing is the face's to ring for core, and nothing changed is kept (no storage_lasts)
+  expect(leaveHint(with_({ storage_error: 'read-only', storage_lasts: null }))).toBe('Inclusive. One-off alarms still ring.');
 });

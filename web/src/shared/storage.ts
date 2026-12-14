@@ -31,11 +31,16 @@ export function savedToast(s: UIState, when: string): string | null {
   return s.system.storage_lasts ? `Kept ${s.system.storage_lasts}${when}` : `Not kept: Dawn cannot save it${when}`;
 }
 
-/** What the leave setting says: and while Dawn's data disk is away, that the face's own ring of the alarm it remembers
- *  is not quieted by it (the sceptic, round U: it rang, and nothing said so). */
+/** What the leave setting says: and while the face rings the alarm it remembers, that its ring is not quieted by it
+ *  (the sceptic, round U: it rang, and nothing said so). Said as it is: with Dawn's data disk away, or with no alarms
+ *  known at all (the sceptic, round V: "while the data disk is away" was said with no disk away, and "skip it" skipped
+ *  the first ring after the leave). */
 export function leaveHint(s: UIState): string {
-  const away = s.system.storage_lasts && s.alarms.degraded && s.system.panel !== 'none'
-    ? ' While Dawn\'s data disk is away, the face still rings the next alarm it remembers: switch that alarm off or skip it, or stop it on the face.'
-    : '';
-  return `Inclusive. One-off alarms still ring.${away}`;
+  let face = '';
+  if (s.alarms.degraded && s.system.storage_lasts && s.system.panel !== 'none') {
+    face = s.system.data_away
+      ? ' While Dawn\'s data disk is away, the face still rings the next alarm it remembers, leave or not: stop it on the face when it rings, or switch that alarm off until the leave is over.'
+      : ' While Dawn\'s alarms are not known, the face still rings the next alarm it remembers, once, leave or not: stop it on the face when it rings.';
+  }
+  return `Inclusive. One-off alarms still ring.${face}`;
 }

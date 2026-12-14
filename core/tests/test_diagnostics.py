@@ -429,6 +429,9 @@ def test_system_checks_report_self_repair_and_the_database() -> None:
             want = "/dev/disk/by-uuid/c0ffee00" if "uuid" in here else "'/dev/disk/by-label/dawn\\x20data'"
             assert f"journalctl -b -u 'systemd-fsck@*' says): sudo e2fsck -f {want} mends what it can" in (d.hint or ""), d.hint
         assert "take the line for /var/lib/dawn out of /etc/fstab" in (d.hint or "")
+        # what that copy holds, and what it does not (the sceptic, round V: this branch named nothing)
+        assert ("To run Dawn on the copy on the SD card and change it (its alarms, presets, stations, volume, brightness and leave as they "
+                "were the day the data moved off the card; the settings in /etc/dawn are as they are now)") in (d.hint or ""), d.hint
     # not a directory: the installer stops at it (only root can have put it there), so it is moved aside first (the
     # sceptic, round O: the hint was to run the installer, which then failed with a text that blamed the SD card)
     why = "the data directory /var/lib/dawn is not a directory"

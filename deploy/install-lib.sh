@@ -231,19 +231,29 @@ MOUNTED_FROM_SH="$(declare -f src_name mounted_from)"
 # file of the dawn user's, not a link
 moved_off_note() { [ -f "$DATA_MP/$MOVED_OFF" ] && [ ! -L "$DATA_MP/$MOVED_OFF" ]; }
 # away_copy_too_large: status 0, and why, when the SD card's copy under $DATA_MP is more than dawn-core copies into
-# memory while Dawn's data disk is away (half of what is free in /run, 128 MiB at most: db/engine.py), so it runs
-# with no alarm known then (the sceptic, round U: said to ring the copy's alarms, it rang none)
+# memory while Dawn's data disk is away, so it runs with no alarm known then (the sceptic, round U: said to ring the
+# copy's alarms, it rang none). The rule is db/engine.py's: the copy and what it may grow by (1 MiB at least) take no
+# more than three eighths of what is free in /run, less its log's 256 KiB (a log as large again: security review,
+# round V); the copy 128 MiB at most. What dawn-core's own copy takes there now ($AWAY_DIR) counts as free: it is made
+# afresh at a boot, into what is free then, and kept until then (the sceptic, round V: every run while dawn-core ran
+# on its copy called that copy too large, as it took a third of /run).
+AWAY_DIR=/run/dawn/away
 away_copy_too_large() {
-  local size=0 f free most
+  local size=0 f free held most
   for f in "$DATA_MP/dawn.db" "$DATA_MP/dawn.db-wal"; do
     if [ -f "$f" ] && [ ! -L "$f" ]; then size=$((size + $(stat -c %s -- "$f" 2>/dev/null || echo 0))); fi
   done
   free="$(df -B1 --output=avail /run 2>/dev/null | tail -n 1 | tr -dc 0-9)"
   [ -n "$free" ] || return 1
-  most=$((free / 2)); if [ "$most" -gt $((128 * 1048576)) ]; then most=$((128 * 1048576)); fi
+  held="$(find "$AWAY_DIR" -maxdepth 1 -type f -printf '%b\n' 2>/dev/null | awk '{ n += $1 } END { printf "%d", n * 512 }')" || held=0
+  free=$((free + ${held:-0}))
+  most=$((free * 3 / 8 - 262144 - 1048576)); if [ "$most" -gt $((128 * 1048576)) ]; then most=$((128 * 1048576)); fi
+  if [ "$most" -lt 0 ]; then most=0; fi
   [ "$size" -gt "$most" ] || return 1
-  echo "the copy on the SD card under $DATA_MP is $((size / 1048576)) MiB, more than is copied into memory: half of what is free in /run, $((most / 1048576)) MiB"
+  echo "the copy on the SD card under $DATA_MP is $(mib "$size") MiB, more than is copied into memory: $(mib "$most") MiB at most here, as the copy, what it may grow by and its log take no more than three quarters of what is free in /run"
 }
+# mib: a size in bytes as MiB, to the nearest tenth
+mib() { local t=$((($1 * 10 + 524288) / 1048576)); echo "$((t / 10)).$((t % 10))"; }
 # card_copy_date: when Dawn last wrote its database on the SD card under $DATA_MP (dawn.db or its -wal, whichever is
 # the newer: a run on the card writes the log), as YYYY-MM-DD HH:MM, or nothing. The copy there is as Dawn left it
 # then: a move off the card (Dawn stopped for it), or a run on the card since, with the line taken out (the sceptic,

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from datetime import datetime
 from typing import Any
 
 from sqlmodel import delete, select
@@ -67,8 +68,17 @@ async def restore_backup(ctx: DawnContext, doc: dict[str, Any], *, kept: list[st
             s.exec(delete(model))  # type: ignore[arg-type]
             for r in rows:
                 r = dict(r)
-                for k in ("created_at", "updated_at", "scanned_at"):
+                for k in ("updated_at", "scanned_at"):
                     r.pop(k, None)
+                # when a row was made is kept: with its id, it is what names an alarm to the face (NextAlarm.created,
+                # changed_away), which a restore that made it new told apart from the same alarm on the SD card's copy
+                # (the sceptic, round V: switched off there while the disk was away, it still rang from the face)
+                made = r.pop("created_at", None)
+                if isinstance(made, str):
+                    try:
+                        r["created_at"] = datetime.fromisoformat(made)
+                    except ValueError:
+                        pass
                 s.add(model(**r))
             counts[name] = len(rows)
         kv = doc.get("db", {}).get("kv")

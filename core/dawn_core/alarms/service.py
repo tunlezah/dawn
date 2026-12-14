@@ -122,6 +122,37 @@ def _created(row: AlarmRow) -> str | None:
     return c.isoformat() if hasattr(c, "isoformat") else str(c)
 
 
+def _away_read(f: Path) -> tuple[dict[int, tuple[str | None, str | None]], set[int]] | None:
+    """What away-alarms.json keeps (the alarms the SD card's copy had, and which of them the person changed), or None
+    when there is none, or none this dawn-core can read: it is then made again from the copy as it is now, and a change
+    made before is not known (the face still rings that alarm, as it would with none). Round U kept the occurrence
+    alone ({id: at}): read as that, with no time of making (security review, round V: such a file was taken for no
+    alarm at all, and kept, so after an update in that boot no change was told to the face)."""
+    try:
+        kept = json.loads(f.read_text())
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as e:
+        log.warning("cannot read which alarms the SD card's copy had (%s): made again from the copy as it is now", e)
+        return None
+
+    def entry(v: object) -> tuple[str | None, str | None]:
+        if v is None or isinstance(v, str):  # (round U's)
+            return v or None, None
+        if isinstance(v, list) and len(v) == 2 and all(x is None or isinstance(x, str) for x in v):
+            return v[0] or None, v[1] or None
+        raise ValueError(f"an alarm kept as {v!r:.40}")
+
+    try:
+        base = {int(k): entry(v) for k, v in kept["base"].items()}
+        changed = {int(i) for i in kept.get("changed") or []}
+    except (KeyError, TypeError, ValueError, AttributeError) as e:
+        log.warning("which alarms the SD card's copy had is not kept as this dawn-core keeps it (%s): made again from the copy "
+                    "as it is now", e)
+        return None
+    return base, changed & base.keys()
+
+
 class AlarmService(Service):
     name = "alarms"
 
@@ -140,6 +171,7 @@ class AlarmService(Service):
         self._handled: dict[int, str] = {}  # alarm id -> latest occurrence handled
         self._away_ids: dict[int, tuple[str | None, str | None]] | None = None  # Dawn's data disk away: the copy's alarms (_away_base)
         self._away_changed: set[int] = set()  # ... and those of them the person has changed since
+        self._away_said = False  # (that they could not be told, logged once)
         self._pulled: dict[int, str] = {}  # alarm id -> a stored stamp from a fast clock, to be ignored
         self._disabled: set[int] = set()  # once-alarms that switched themselves off
         self._skip_spent: set[int] = set()  # alarms whose skip-next has been used
@@ -419,27 +451,28 @@ class AlarmService(Service):
         if f is None:
             return None
         if self._away_ids is None:
+            kept = _away_read(f)
+            if kept is not None:
+                self._away_ids, self._away_changed = kept
+                return self._away_ids
             try:
-                kept = json.loads(f.read_text()) if f.exists() else None
-                if isinstance(kept, dict) and isinstance(kept.get("base"), dict):
-                    self._away_ids = {int(k): (str(v[0]) if v[0] else None, str(v[1]) if v[1] else None)
-                                      for k, v in kept["base"].items() if isinstance(v, list) and len(v) == 2}
-                    self._away_changed = {int(i) for i in kept.get("changed") or [] if int(i) in self._away_ids}
-                else:
-                    now = self.ctx.store.now()
-                    base: dict[int, tuple[str | None, str | None]] = {}
-                    for row in self.rows_safe():
-                        if row.id is None:
-                            continue
-                        try:
-                            n = self.next_for(row, now)
-                        except Exception:  # noqa: BLE001
-                            n = None
-                        base[row.id] = (n.isoformat(timespec="seconds") if n else None, _created(row))
-                    self._away_ids, self._away_changed = base, set()
-                    self._away_save()
+                now = self.ctx.store.now()
+                base: dict[int, tuple[str | None, str | None]] = {}
+                for row in self.rows_safe():
+                    if row.id is None:
+                        continue
+                    try:
+                        n = self.next_for(row, now)
+                    except Exception:  # noqa: BLE001
+                        n = None
+                    base[row.id] = (n.isoformat(timespec="seconds") if n else None, _created(row))
+                self._away_ids, self._away_changed = base, set()
+                self._away_save()
             except Exception:  # noqa: BLE001
-                log.exception("cannot read which alarms the SD card's copy had")
+                if not self._away_said:  # (once: this is asked at every change the face is told of)
+                    self._away_said = True
+                    log.exception("cannot tell which alarms the SD card's copy has: a change made to one while Dawn's data "
+                                  "disk is away is not told to the face, which still rings it")
                 return None
         return self._away_ids
 
@@ -467,7 +500,10 @@ class AlarmService(Service):
         base = self._away_base()
         if base is None:
             return []
-        return [AwayChange(id=i, at=base[i][0], created=base[i][1]) for i in sorted(self._away_changed) if base.get(i) and base[i][0]]
+        # (one that was due at no time then, switched off on the card, is told as well, by when it was made, by which the
+        # face takes the alarm itself: the sceptic, round V, it rang from the face, deleted or switched on here)
+        return [AwayChange(id=i, at=base[i][0], created=base[i][1]) for i in sorted(self._away_changed)
+                if base.get(i) and (base[i][0] or base[i][1])]
 
     def patch(self, alarm_id: int, **fields: Any) -> AlarmRow | None:
         self._invalidate()

@@ -15,6 +15,7 @@ from fastapi.staticfiles import StaticFiles
 
 from . import __version__
 from .api import router_config, router_state, ws
+from .api.limits import BodyLimit
 from .config import ConfigManager
 from .context import DawnContext
 from .wiring import build_services
@@ -125,6 +126,8 @@ def create_app(cfg_mgr: ConfigManager | None = None) -> FastAPI:
 
     # added last, so it runs first: a refused request reaches neither the activity note, auth, nor the routes
     app.state.host_check = install_guard(app, ctx)
+    # ... and before it, the size of a request's body: nothing reads one larger than a route takes (api/limits.py)
+    app.add_middleware(BodyLimit)
 
     @app.middleware("http")
     async def headers_mw(request, call_next):

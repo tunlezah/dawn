@@ -55,9 +55,11 @@ end it still restarts Dawn's services and the ones around them, as every run did
   back; the face also rings the next alarm it remembers, but not one switched off, skipped, moved or deleted meanwhile
   (a leave set meanwhile does not quiet it, as the leave setting says then), and the face, the web app and *Diagnostics
   → System → Database* say why and what to do. A PIN changed meanwhile ends the sessions made before, once the
-  partition is back too. With no copy there (a first install straight onto the partition), or one larger than half of
-  what is free in memory (weeks of *Diagnostics* history on a Pi Zero), nothing is known, only the face rings its one
-  remembered alarm, and a clock without a panel rings nothing: said so too, with why. Taking the line out of `/etc/fstab` puts Dawn on the
+  partition is back too. The copy, what it may grow by and its write-ahead log take three quarters of what is free in
+  memory at most (one change can put the whole file in its log). With no copy there (a first install straight onto
+  the partition), or one too large for that (more than a week of *Diagnostics* history on a Pi Zero 2 W), nothing is
+  known, only the face rings its one remembered alarm, and a clock without a panel rings nothing: said so too, with
+  why. A restore of a backup keeps when each alarm was made, by which the face knows it. Taking the line out of `/etc/fstab` puts Dawn on the
   SD card's copy, written. A second line for `/var/lib/dawn` is never added: one written by hand as `/var/lib/dawn/`
   (or with doubled slashes) is the same line, as it is for systemd, and the installer and dawn-core read it alike. A
   partition whose UUID another disk carries as well (a copy made with `dd`) is refused, before its line in
@@ -124,8 +126,8 @@ end it still restarts Dawn's services and the ones around them, as every run did
   If Dawn ran on the copy on the SD card while the disk was away (its line taken out of `/etc/fstab`, or, before
   this release, whenever the disk was missing at boot: its database there was written later), the run warns that
   anything changed then is hidden under the mount now, and how to see it and keep it (with the line out of
-  `/etc/fstab` for a while; a restore of a backup made of it puts its alarms, stations and settings in place of all
-  of the disk's). A UUID or a label that more than one disk carries is said at every run while one of them is
+  `/etc/fstab` for a while; a restore of a backup made of it puts its alarms, presets and stations, and its volume,
+  brightness and leave, in place of the disk's). A UUID or a label that more than one disk carries is said at every run while one of them is
   mounted there too (boot chose it by chance, and it may be the older copy), with which one is mounted. Anything else is left
   unmounted, with a warning that says what is on it and what to do. A disk mounted there as the run begins that
   holds nothing at all is used (there is nothing on it to lose), with a warning that Dawn starts afresh on it: the
@@ -243,6 +245,10 @@ end it still restarts Dawn's services and the ones around them, as every run did
 ### Security
 A review of this release looked at what the `dawn` user (the web server's account), a device on the network, or a
 value in `config.yaml` could make the root-run installer and updater do. What it found is fixed here:
+- **A request to dawn-core may send 1 MiB at most** (a backup to restore, 16 MiB), and must say its length: a larger
+  one is refused (413) before anything reads it, one sent in chunks too (411). One alarm with a label of 20 MiB was
+  one change to the database: with Dawn's data disk away, its log took what was left of `/run`, which `sudo`, logind
+  and the installer need, for the rest of the boot; and a body is held in memory whole as it is read.
 - **Root no longer opens a path in the `dawn` user's directories** (`/etc/dawn`, `/var/lib/dawn`, `/opt/dawn`):
   a link the `dawn` user put at such a name would have been followed. `config.yaml` is made and edited as the `dawn`
   user (one that is a link, or not a file, stops the install with what to do), and so are the remembered output and

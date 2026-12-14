@@ -182,8 +182,10 @@ def _data_away(s: dict[str, Any], add: Any) -> None:
                 if here else
                 "Connect the disk and reboot, or run the installer (sudo /opt/dawn/deploy/install.sh --update): it mounts the disk once it is sure "
                 "it holds Dawn's data, and starts Dawn on it. ") +
-            f"To run Dawn on the copy on the SD card and change it, take the line for {d} out of /etc/fstab (keep it, to put it back) and reboot: "
-            "what is changed then stays on the SD card, under the disk, once the line is back.")
+            # (what that copy holds, as the other branch says: the sceptic, round V)
+            "To run Dawn on the copy on the SD card and change it (its alarms, presets, stations, volume, brightness and leave as they were the day "
+            f"the data moved off the card; the settings in /etc/dawn are as they are now), take the line for {d} out of /etc/fstab (keep it, to put "
+            "it back) and reboot: what is changed then stays on the SD card, under the disk, once the line is back.")
 
 
 def _away_why(err: object) -> str:
