@@ -49,12 +49,11 @@ end it still restarts Dawn's services and the ones around them, as every run did
   Dawn starts (dawn-core and the DAB decoder wait for the partition at boot, up to 30 s, but do not need it) on a
   copy of the old copy on the SD card under the mount point, made in memory, while `/etc/fstab` names a partition
   there: its alarms ring as they were the day the data moved off the card (one deleted since can ring, and can be
-  switched off; one added since does not), alarms, presets and stations changed meanwhile last until the partition is
-  back or the Pi restarts (the copy is bounded, and goes once Dawn runs on the partition again), and Dawn's database on
-  the SD card is not changed, which would be hidden once the partition is back (settings are saved as ever, in
-  `/etc/dawn`); the face also rings the next alarm it remembers, but not one switched off, skipped, moved or deleted
-  meanwhile, nor on a day put on leave, and the face, the web app and *Diagnostics → System → Database* say why and
-  what to do. A PIN changed meanwhile ends the sessions made before, once the partition is back too. With no
+  switched off; one added since does not), alarms, presets and stations, the volume, the brightness and a leave changed
+  meanwhile last until the partition is back or the Pi restarts (the copy is bounded, and goes once Dawn runs on the
+  partition again), and Dawn's database on the SD card is not changed, which would be hidden once the partition is
+  back; the face also rings the next alarm it remembers, but not one switched off, skipped, moved or deleted meanwhile,
+  and the face, the web app and *Diagnostics → System → Database* say why and what to do. A PIN changed meanwhile ends the sessions made before, once the partition is back too. With no
   copy there (a first install straight onto the partition), nothing is known, only the face rings its one remembered
   alarm, and a clock without a panel rings nothing: said so too. Taking the line out of `/etc/fstab` puts Dawn on the
   SD card's copy, written. A second line for `/var/lib/dawn` is never added: one written by hand as `/var/lib/dawn/`

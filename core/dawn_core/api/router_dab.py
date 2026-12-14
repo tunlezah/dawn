@@ -9,6 +9,7 @@ from sqlmodel import select
 from ..audio.service import AudioService
 from ..audio.sources import source_problem
 from ..context import DawnContext
+from ..dab.logos import MAX_SLIDE_BYTES
 from ..dab.service import DabService, TunerBusy
 from ..dab.welle import norm_sid
 from ..db.models import PresetRow
@@ -99,8 +100,9 @@ async def logo(sid: str, d: DabService = Depends(dab)) -> Response:
 
 @router.get("/dab/slide/{sid}")
 async def slide(sid: str, d: DabService = Depends(dab)) -> Response:
-    got = await d.client.slide(norm_sid(sid))
-    if not got:
+    # (read to the bound only: a larger one, from a transmitter in range, is the logo; security review, round T)
+    got = await d.client.slide(norm_sid(sid), limit=MAX_SLIDE_BYTES)
+    if not got or not got[0]:
         data, ctype = d.logo(sid)
         return Response(data, media_type=ctype)
     data, ctype = got

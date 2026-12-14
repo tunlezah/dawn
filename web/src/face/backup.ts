@@ -80,35 +80,42 @@ export function rungByCore(heard: Heard | null, s: UIState): string | null {
 }
 
 /** The remembered occurrence whose alarm the person has changed while core runs on the SD card's copy (switched off
- *  or on, skipped, edited, deleted: `changed_away`), or whose day they have since put in a leave, or null: the change
- *  is theirs, from the phone or the face, and the face's own ring of it goes with it (the sceptic, round S: the face
- *  rang an alarm that had been switched off, and its toast said "it is off"). */
+ *  or on, skipped, edited, deleted: `changed_away`), or null: the change is theirs, from the phone or the face, and the
+ *  face's own ring of it goes with it (the sceptic, round S: the face rang an alarm that had been switched off, and its
+ *  toast said "it is off"). The very occurrence, the alarm's id and the time it was due at when the copy was made: an
+ *  id alone can be another alarm on the disk, which the face remembers (security review, round T: that one then rang
+ *  nowhere). Leave is not looked at: what it quiets, and since when, the face cannot tell (round T: it quieted alarms
+ *  core rings through it, and in states where the face is the only ring). */
 export function changedWhileAway(heard: Heard | null, s: UIState): string | null {
   const n = heard?.next;
   if (!n || !s.alarms.degraded) return null;
-  const leave = s.alarms.on_leave_until;
-  // (leave keeps repeating alarms quiet up to and including its day: the remembered one's day, in Dawn's own zone)
-  if ((s.alarms.changed_away ?? []).includes(n.id) || (leave && n.at.slice(0, 10) <= leave)) return `alarm:${n.id}:${n.at}`;
-  return null;
+  const at = Date.parse(n.at);
+  const changed = (s.alarms.changed_away ?? []).some((c) => c && c.id === n.id && Number.isFinite(at) && Date.parse(c.at) === at);
+  return changed ? `alarm:${n.id}:${n.at}` : null;
 }
 
-/** The rings stopped on the face once core's state `s` is heard (`heard`, what the face remembers now): with the
- *  remembered occurrence core is ringing (rungByCore), and one the person has changed while away (changedWhileAway).
- *  What useBackup does with each state, kept here so that it can be tried (the sceptic, round S: leaving it out of the
+/** What the face holds back once core's state `s` is heard (`heard`, what it remembers now): the remembered occurrence
+ *  core is ringing (rungByCore), for good, with the rings stopped on the face (`silenced`); and one the person has
+ *  changed while away (changedWhileAway), only while away (`away`): once the disk is back, so is what was changed on it,
+ *  and the face rings that alarm again should core not (the sceptic, round T: the face rang nothing, the disk back and
+ *  core down). What useBackup does with each state, kept here so that it can be tried (round S: leaving it out of the
  *  hook passed every test). */
-export function silencedAfter(heard: Heard, s: UIState, silenced: readonly string[]): string[] {
-  const add = [rungByCore(heard, s), changedWhileAway(heard, s)].filter((k): k is string => !!k && !silenced.includes(k));
-  return add.length ? [...silenced, ...add.filter((k, i) => add.indexOf(k) === i)].slice(-20) : [...silenced];
+export function silencedAfter(heard: Heard, s: UIState, was: Pick<Saved, 'silenced' | 'away'>): Pick<Saved, 'silenced' | 'away'> {
+  const add = (list: readonly string[], k: string | null) => (k && !list.includes(k) ? [...list, k].slice(-20) : [...list]);
+  const silenced = add(was.silenced, rungByCore(heard, s));
+  return { silenced, away: s.alarms.degraded ? add(was.away, changedWhileAway(heard, s)) : [] };
 }
 
-interface Saved { heard: Heard | null; silenced: string[] }
+export interface Saved { heard: Heard | null; silenced: string[]; away: string[] }
 
 function load(): Saved {
   try {
     const v = JSON.parse(localStorage.getItem(KEY) || 'null');
-    if (v && typeof v === 'object') return { heard: v.heard ?? null, silenced: Array.isArray(v.silenced) ? v.silenced.slice(-20) : [] };
+    if (v && typeof v === 'object') {
+      return { heard: v.heard ?? null, silenced: Array.isArray(v.silenced) ? v.silenced.slice(-20) : [], away: Array.isArray(v.away) ? v.away.slice(-20) : [] };
+    }
   } catch { /* private mode, or nothing saved */ }
-  return { heard: null, silenced: [] };
+  return { heard: null, silenced: [], away: [] };
 }
 
 function save(v: Saved) {
@@ -230,9 +237,9 @@ export function useBackup(s: UIState, connected: boolean): Backup {
   useEffect(() => {
     if (!connected || s.version === 0) return;
     const heard = hear(s, Date.now(), saved.current.heard);
-    const silenced = silencedAfter(heard, s, saved.current.silenced);
-    saved.current = { ...saved.current, heard, silenced };
-    const what = JSON.stringify([heard.next, heard.ring, silenced]);
+    const held = silencedAfter(heard, s, saved.current);
+    saved.current = { ...saved.current, heard, ...held };
+    const what = JSON.stringify([heard.next, heard.ring, held.silenced, held.away]);
     if (what !== persisted.current) {
       persisted.current = what;
       save(saved.current);
@@ -259,7 +266,7 @@ export function useBackup(s: UIState, connected: boolean): Backup {
       return;
     }
     if (coreUp && !degraded) return;
-    const owed = owedRing(saved.current.heard, now, saved.current.silenced);
+    const owed = owedRing(saved.current.heard, now, [...saved.current.silenced, ...saved.current.away]);
     if (owed) setLocal({ key: owed.key, label: owed.label, since: now, until: owed.until, snoozedUntil: null, why: degraded ? DEGRADED_WHY : stuck ? STUCK_WHY : DOWN_WHY });
   }, [tick, coreUp, degraded, stuck, connected, s.alarms.ringing, local]);
 

@@ -230,11 +230,17 @@ MOUNTED_FROM_SH="$(declare -f src_name mounted_from)"
 # moved_off_note: the note the first move of Dawn's data off the SD card leaves in $DATA_MP there ($MOVED_OFF): a plain
 # file of the dawn user's, not a link
 moved_off_note() { [ -f "$DATA_MP/$MOVED_OFF" ] && [ ! -L "$DATA_MP/$MOVED_OFF" ]; }
-# card_ran_since_move: Dawn's database on the SD card was written after that note: Dawn has run on the card since the
-# data moved off it (with the line for $DATA_MP taken out, as the texts say for a lost disk), so the copy there holds
-# what was changed on the card since, and is not as old as the move (the sceptic, round S)
-card_ran_since_move() {
-  moved_off_note && { [ "$DATA_MP/dawn.db" -nt "$DATA_MP/$MOVED_OFF" ] || [ "$DATA_MP/dawn.db-wal" -nt "$DATA_MP/$MOVED_OFF" ]; }
+# card_copy_date: when Dawn last wrote its database on the SD card under $DATA_MP (dawn.db or its -wal, whichever is
+# the newer: a run on the card writes the log), as YYYY-MM-DD HH:MM, or nothing. The copy there is as Dawn left it
+# then: a move off the card (Dawn stopped for it), or a run on the card since, with the line taken out (the sceptic,
+# rounds S and T: dated by the move, the copy was said older than it was; dated by the run, newer than a disk used
+# after it)
+card_copy_date() {
+  local f newest=""
+  for f in "$DATA_MP/dawn.db" "$DATA_MP/dawn.db-wal"; do
+    if [ -f "$f" ] && [ ! -L "$f" ] && { [ -z "$newest" ] || [ "$f" -nt "$newest" ]; }; then newest="$f"; fi
+  done
+  if [ -n "$newest" ]; then date -r "$newest" '+%Y-%m-%d %H:%M' 2>/dev/null || true; fi
 }
 # spec_disks <UUID=, LABEL=, PARTUUID= or PARTLABEL=...>: the disks that carry it, as boot finds them: probed afresh
 # (blkid -c /dev/null), never from blkid's cache, which names any file that root once looked at with blkid (an image
@@ -277,6 +283,9 @@ loop_under() {
   local n
   n="$(readlink -f -- "$1")"; n="${n##*/}"
   if [ -n "$n" ] && [ -d "/sys/class/block/$n/loop" ]; then echo "/dev/$n"; return 0; fi
+  # (a loop device, or a partition of one, by its kernel name too, should lsblk not answer: never a disk then; security
+  # review, round T)
+  if [[ "$n" =~ ^(loop[0-9]+)(p[0-9]+)?$ ]]; then echo "/dev/${BASH_REMATCH[1]}"; return 0; fi
   n="$(lsblk -nrso NAME,TYPE -- "$1" 2>/dev/null | awk '$2 == "loop" { print $1; exit }' || true)"
   if [ -n "$n" ]; then echo "/dev/$n"; fi
 }
@@ -290,6 +299,22 @@ spec_images() {
     if [ -n "$l" ]; then f="$(loop_image "$l")"; echo "$d (${f:-on $l})"; fi
   done || true
 }
+# loop_detach <loop device>: the commands that detach it. What of it is mounted is unmounted first, and what is built on
+# it (an image unlocked, kpartx) is named: losetup -d only marks a loop device that is in use, to go once it is no
+# longer (the sceptic, round T: followed with the backup's partition mounted, it changed nothing, and said nothing)
+loop_detach() {
+  local d t cmd="" built=""
+  while read -r d t; do
+    case "$t" in
+      loop|part) if [ -n "$(findmnt -rn -o TARGET --source "$d" 2>/dev/null | head -n 1)" ]; then cmd="${cmd}sudo umount --all-targets $d && "; fi;;
+      "") ;;
+      *) built="$built $d";;
+    esac
+  done < <(lsblk -nrpo NAME,TYPE -- "$1" 2>/dev/null || true)
+  printf '%s\n' "${cmd}sudo losetup -d $1${built:+ (once what is built on it is closed:$built; lsblk $1 shows it)}"
+}
+# loops_detach <UUID=...|LABEL=...|...>: loop_detach for each loop device under what spec_images names, one after another
+loops_detach() { spec_loops "$1" | while read -r l; do loop_detach "$l"; done | paste -sd ';' - | sed 's/;/; /g' || true; }
 # spec_loops <UUID=...|LABEL=...|...>: the loop devices under what spec_images names (what sudo losetup -d detaches)
 spec_loops() {
   local d

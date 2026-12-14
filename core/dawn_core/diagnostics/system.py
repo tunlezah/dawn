@@ -152,7 +152,7 @@ def _data_away(s: dict[str, Any], add: Any) -> None:
     d, copy = s.get("data_dir"), s.get("db_mode") == "away"
     runs_on = ("a copy of the copy of its database on the SD card under it, as old as the day the data moved off the card, made in memory: its "
                "alarms ring as they were that day (one deleted since can ring: switch it off, skip it or delete it, here or on the face; one added "
-               "since does not), and alarms, presets and stations changed now last until the disk is back or the Pi restarts (its database on the SD card is not written; settings are saved as ever, in /etc/dawn)"
+               "since does not), and alarms, presets and stations, the volume, the brightness and a leave changed now last until the disk is back or the Pi restarts (its database on the SD card is not written)"
                if copy else
                "an empty in-memory database, with no copy on the SD card under it that it can use: no alarms, presets or stations are known")
     face = ("The face also rings the next alarm it remembers, where there is a panel. " if copy else

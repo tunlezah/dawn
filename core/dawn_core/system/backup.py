@@ -20,7 +20,7 @@ TABLES = {"alarms": AlarmRow, "presets": PresetRow, "dab_services": DabServiceRo
 
 # What stays this clock's own, neither written to a backup nor taken from one: its secrets, and what its microphone
 # heard of its speaker in its room (alarms/listener.py: on another clock that would be believed without a check).
-OWN_KV = ("auth.", "alarms.listen")
+OWN_KV = ("auth.", "alarms.listen", "away.")  # (away.: round T kept the away bookkeeping there; never carried)
 
 
 def make_backup(ctx: DawnContext) -> dict[str, Any]:

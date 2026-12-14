@@ -291,7 +291,7 @@ sd_instead() {
 # made of it.)
 away_runs_on() {
   if dawn_db_ok "$DATA_MP"; then
-    echo "Until Dawn starts with $DATA_MP mounted, it runs on a copy of its data on the SD card under $DATA_MP, made in memory: its alarms ring as they were the day the data moved off the card (one deleted since can ring: switch it off from the phone or the face; one added since does not), alarms, presets and stations changed meanwhile last until the disk is back or the Pi restarts (Dawn's database on the SD card is not written; settings are saved as ever, in /etc/dawn), and the face also rings the next alarm it remembers"
+    echo "Until Dawn starts with $DATA_MP mounted, it runs on a copy of its data on the SD card under $DATA_MP, made in memory: its alarms ring as they were the day the data moved off the card (one deleted since can ring: switch it off from the phone or the face; one added since does not), alarms, presets and stations, the volume, the brightness and a leave changed meanwhile last until the disk is back or the Pi restarts (Dawn's database on the SD card is not written), and the face also rings the next alarm it remembers"
   else
     echo "Until Dawn starts with $DATA_MP mounted, it runs without its data (there is no copy of it on the SD card under $DATA_MP to use): only the face rings, the next alarm it remembers, once, and only where there is a panel; a clock without one rings nothing"
   fi
@@ -648,7 +648,7 @@ sd_copy_fix() {
 # card: a move cut off once /etc/fstab named its new device leaves one, and the data on it is newer than the card's
 # (bring_up_fstab_data mounts it; when that did not work, this run stops).
 copy_data_onto() {
-  local dev="$1" moving="$3" in_fstab="${4:-0}" full=1 from="the SD card" marked=0 room what aged
+  local dev="$1" moving="$3" in_fstab="${4:-0}" full=1 from="the SD card" marked=0 room what aged when
   if [ "$moving" = 1 ]; then from="$(src_name "$(findmnt -n -o SOURCE --mountpoint "$DATA_MP")")"; fi
   stage_mount "$dev" "$2"
   if data_is_empty "$STAGE"; then full=0; fi
@@ -710,17 +710,16 @@ copy_data_onto() {
   if [ -n "$what" ]; then echo "note: $what, in $DATA_MP on the SD card, is not Dawn's and is not copied: it stays there, under the mount"; fi
   # The copy on the SD card is Dawn's data only until the data first moves off the card. Once it has (a line in
   # /etc/fstab names a disk for it, or did: taken out, and kept in /etc/fstab.dawn-keep, as the texts say, or in
-  # .dawn-bak, which a run writes before it changes the file), it is as old as that day, and nothing in it says so (the
-  # sceptic, round O: a lost disk's data was replaced by it without a word); unless Dawn has run on it since (the
-  # sceptic, round S: the warning, and its advice to restore an older backup in its place, were not so then)
+  # .dawn-bak, which a run writes before it changes the file), it is as old as Dawn last left it there, and nothing in
+  # it says so (the sceptic, round O: a lost disk's data was replaced by it without a word): dated by Dawn's last write
+  # on the card (card_copy_date), what is said is so in any order of runs on the card and on a disk (rounds S and T)
   aged=0
   if [ "$moving" != 1 ] && { [ "$in_fstab" = 1 ] || moved_off_note || { [ -z "$(fstab_line_for /etc/fstab "$DATA_MP")" ] \
        && { [ -n "$(fstab_line_for /etc/fstab.dawn-keep "$DATA_MP")" ] || [ -n "$(fstab_line_for /etc/fstab.dawn-bak "$DATA_MP")" ]; }; }; }; then aged=1; fi
-  if [ "$aged" = 1 ] && card_ran_since_move; then
-    echo "note: what goes onto $dev is the copy of Dawn's data on the SD card under $DATA_MP, which Dawn has run on since the data moved off the card ($(date -r "$DATA_MP/$MOVED_OFF" '+%Y-%m-%d %H:%M' 2>/dev/null || echo 'that day')): what was changed on the card since is in it, and what was changed before that on the disk it had moved onto is not (should that disk still be readable: with its line back in /etc/fstab and the disk connected, a run with --data-device $dev moves its data instead)"
-  elif [ "$aged" = 1 ]; then
-    warn "what goes onto $dev is the copy of Dawn's data on the SD card under $DATA_MP, left there when the data moved off the card onto a disk of its own: what was changed on that disk since is not in it, and an alarm deleted there since is back" \
-         "should Dawn's data still be on a disk that can be read (the one it moved onto), that is the newer: with its line in /etc/fstab (put back from /etc/fstab.dawn-keep, if it was taken out) and the disk connected, run this again with --data-device $dev, and the data moves from it. Otherwise a backup saved since (Settings → Backup) can be restored once Dawn runs, and puts the newer data in place"
+  if [ "$aged" = 1 ]; then
+    when="$(card_copy_date)"
+    warn "what goes onto $dev is the copy of Dawn's data on the SD card under $DATA_MP, as Dawn last left it there (${when:-when the data moved off the card}): what was changed since then on a disk of its own is not in it, and an alarm deleted there since then is back" \
+         "should a disk that Dawn's data was on since then still be readable, its data is the newer: with its line in /etc/fstab (put back from /etc/fstab.dawn-keep, if it was taken out) and the disk connected, run this again with --data-device $dev, and the data moves from it. Otherwise a backup saved since then (Settings → Backup) can be restored once Dawn runs, and puts the newer data in place"
   fi
   echo "copying Dawn's data (alarms, settings, stations) from $from onto $dev"
   # (what of Dawn's is there: the lost+found at the top of a device in use is no part of it)
@@ -743,7 +742,7 @@ copy_data_onto() {
     MOVED_OFF_TOUCHED=1
     as_dawn touch -- "$DATA_MP/$MOVED_OFF" || true
   fi
-  if [ "$moving" != 1 ]; then echo "the copy on the SD card stays where it was, under the mount: should ${dev%.new} ever be missing at boot, Dawn runs on a copy of it made in memory until ${dev%.new} is back: its alarms ring as they are now, alarms, presets and stations changed meanwhile last until then (or a restart of the Pi; settings are saved as ever), and the face also rings the next alarm it remembers"; fi
+  if [ "$moving" != 1 ]; then echo "the copy on the SD card stays where it was, under the mount: should ${dev%.new} ever be missing at boot, Dawn runs on a copy of it made in memory until ${dev%.new} is back: its alarms ring as they are now, alarms, presets and stations, the volume, the brightness and a leave changed meanwhile last until then (or a restart of the Pi), and the face also rings the next alarm it remembers"; fi
 }
 # adopt_copy: once $DATA_MP is mounted, for good, from a filesystem the data was copied onto, that copy is Dawn's data
 # and its marker goes (as the dawn user: the top of that filesystem is its directory). It must: a run that found it
@@ -882,7 +881,7 @@ move_data_mount() {
 # start_after_data).
 DATA_NOT_UP="" DATA_NOT_UP_FIX=""
 bring_up_fstab_data() {
-  local line spec dev lopts bad others opt="" why="" again ref src sd_newer=0 passno rc images found loops elsewhere mm
+  local line spec dev lopts bad others opt="" why="" again ref src sd_newer=0 passno rc images found loops elsewhere mm found_by_spec
   line="$(fstab_line_for /etc/fstab "$DATA_MP")"
   spec="${line%%[[:space:]]*}"
   DATA_NOT_UP="" DATA_NOT_UP_FIX="run this again"
@@ -914,9 +913,9 @@ bring_up_fstab_data() {
         found="$(spec_images "$spec")"
         if [ -n "$found" ]; then
           images="$(printf '%s\n' "$found" | paste -sd ' ' - | printable)"
-          loops="$(spec_loops "$spec" | paste -sd ' ' - | printable)"
+          loops="$(loops_detach "$spec" | printable)"
           DATA_NOT_UP="$spec, which /etc/fstab mounts there, is on no disk, only on an image attached with losetup: $images (a copy of the disk, say), which boot does not mount for such a line"
-          DATA_NOT_UP_FIX="connect the disk Dawn's data is on (an image attached with losetup is mounted for no such line, by a run or by boot: sudo losetup -d $loops detaches it; to run Dawn on an image, the line names its path), then run this again"
+          DATA_NOT_UP_FIX="connect the disk Dawn's data is on (an image attached with losetup is mounted for no such line, by a run or by boot: $loops detaches it; to run Dawn on an image, the line names its path), then run this again"
         fi;;
     esac
     return 1
@@ -958,7 +957,9 @@ bring_up_fstab_data() {
     mm="$(stat -Lc '%t %T' -- "$dev" 2>/dev/null | { read -r a b && printf '%d:%d' "0x$a" "0x$b"; } || true)"
     elsewhere="$(findmnt -rn -o MAJ:MIN,TARGET --source "$dev" 2>/dev/null | awk -v mm="$mm" '$1 == mm { print $2; exit }' || true)"
     if [ -n "$mm" ] && [ -n "$elsewhere" ]; then
-      elsewhere="$(printf '%b' "$elsewhere" | printable)"  # (findmnt -r writes a space as \x20)
+      # (findmnt -r writes a space as \x20, and other bytes so too: only the space is read back, so that no newline
+      # from a label's mount point makes a line of its own in what this run says; security review, round T)
+      elsewhere="$(printf '%s\n' "${elsewhere//\\x20/ }" | printable)"
       DATA_NOT_UP="$dev, which /etc/fstab mounts there, is mounted at $elsewhere already"
       DATA_NOT_UP_FIX="unmount it there (sudo umount --all-targets $dev), then run this again"
       return 1
@@ -1021,6 +1022,16 @@ bring_up_fstab_data() {
     DATA_NOT_UP="what mounted there ($src) is not $dev, which was looked at, so it was taken off again"
     return 1
   fi
+  # A UUID or label found on a disk: on no image attached with losetup, now that the mount holds it (one detached and
+  # attached again as an image between the look and the mount: security review, round T). A line that names a device
+  # by its path names what the person chose.
+  case "$spec" in UUID=*|LABEL=*|PARTUUID=*|PARTLABEL=*) found_by_spec=1;; *) found_by_spec=0;; esac
+  if [ "$found_by_spec" = 1 ] && on_image "$src"; then
+    umount "$DATA_MP" 2>/dev/null || umount -l "$DATA_MP" 2>/dev/null || true
+    DATA_NOT_UP="what mounted there ($src) is on an image attached with losetup, not a disk, so it was taken off again"
+    DATA_NOT_UP_FIX="connect the disk Dawn's data is on, then run this again"
+    return 1
+  fi
   DATA_WAS_ON="$(src_name "$src")"
   echo "$DATA_MP was not mounted, although /etc/fstab mounts Dawn's data there: mounted now, from $dev"
   if [ "$sd_newer" -eq 1 ]; then
@@ -1044,18 +1055,20 @@ uuid_alone() {
   # $DATA_DEVICE by its line, whose UUID could find the image in its place (security review, round S)
   images="$(spec_images "UUID=$1" | paste -sd ' ' - | printable)"
   [ -z "$images" ] || die "the filesystem on $DATA_DEVICE has the same UUID ($1) as what is on an image attached with losetup: $images (a copy of it, say), which the mount by the line in /etc/fstab could find in its place" \
-                          "detach it (sudo losetup -d $(spec_loops "UUID=$1" | paste -sd ' ' - | printable)): boot does not attach it either; then run this again"
+                          "detach it ($(loops_detach "UUID=$1" | printable)): boot does not attach it either; then run this again"
 }
 data_device() {
   local real cur fstype pttype mounted children plan uuid line spec named from=""
-  [ -b "$DATA_DEVICE" ] || die "--data-device $DATA_DEVICE is not a block device" "lsblk -f lists the disks and partitions on this machine"
+  # (the name resolved first, and what it names checked: a link could be pointed elsewhere in between; security
+  # review, round T)
+  real="$(readlink -f "$DATA_DEVICE")"
+  [ -b "$real" ] || die "--data-device $DATA_DEVICE is not a block device" "lsblk -f lists the disks and partitions on this machine"
   # (boot does not attach an image with losetup, so Dawn's data on one would be missing at every boot: an image of
   # Dawn's own is made with --data-image-mb, and /etc/fstab mounts it by its path)
-  if on_image "$DATA_DEVICE"; then
-    die "--data-device $DATA_DEVICE is on an image attached with losetup ($(loop_image "$(loop_under "$DATA_DEVICE")" | printable)), which boot does not attach: Dawn's data would be missing at every boot" \
+  if on_image "$real"; then
+    die "--data-device $DATA_DEVICE is on an image attached with losetup ($(loop_image "$(loop_under "$real")" | printable)), which boot does not attach: Dawn's data would be missing at every boot" \
         "name a disk, or a partition on one (lsblk -f lists them); for Dawn's data on an image, --data-image-mb makes one, which /etc/fstab mounts by its path"
   fi
-  real="$(readlink -f "$DATA_DEVICE")"
   cur="$(findmnt -n -o SOURCE --mountpoint "$DATA_MP" 2>/dev/null || true)"
   if [ -n "$cur" ]; then
     if [ "$(readlink -f "$cur")" = "$real" ]; then echo "$DATA_MP is already mounted from $DATA_DEVICE"; return 0; fi

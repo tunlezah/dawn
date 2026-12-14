@@ -89,40 +89,49 @@ test('an occurrence core rang is not rung again by the face, while core is degra
   expect(rungByCore(heard, { ...s, alarms: { ...s.alarms, ringing: { ...ringing, occurrence: undefined } } })).toBeNull();
 });
 
-test('while away, a remembered alarm the person changed or put on leave is not rung by the face', () => {
+test('while away, a remembered alarm the person changed is not rung by the face; another with its id still is', () => {
   // the sceptic, round S: the face remembered Work 06:30 from the disk; with the disk away, the person switched Work
   // off (skipped, deleted, moved it) on the phone; the face rang it all the same, and its toast had said "it is off"
   const heard: Heard = { next, ring: null, at: T - 3_600_000 };
-  const away = { ...EMPTY_STATE, alarms: { ...EMPTY_STATE.alarms, degraded: true, changed_away: [1] } };
+  const changed = (...c: { id: number; at: string }[]) => ({ ...EMPTY_STATE, alarms: { ...EMPTY_STATE.alarms, degraded: true, changed_away: c } });
   const key = `alarm:1:${next.at}`;
-  expect(changedWhileAway(heard, away)).toBe(key);
-  expect(changedWhileAway(heard, { ...away, alarms: { ...away.alarms, changed_away: [2] } })).toBeNull(); // another alarm
-  expect(changedWhileAway(heard, { ...away, alarms: { ...away.alarms, degraded: false } })).toBeNull(); // core knows its alarms
-  expect(changedWhileAway(heard, { ...away, alarms: { ...away.alarms, changed_away: undefined } })).toBeNull(); // an older core
-  // leave keeps repeating alarms quiet up to and including its day
-  const leave = (until: string) => ({ ...away, alarms: { ...away.alarms, changed_away: [], on_leave_until: until } });
-  expect(changedWhileAway(heard, leave('2026-10-07'))).toBe(key);
-  expect(changedWhileAway(heard, leave('2026-10-06'))).toBeNull();
-  expect(changedWhileAway(null, away)).toBeNull();
+  expect(changedWhileAway(heard, changed({ id: 1, at: next.at }))).toBe(key);
+  expect(changedWhileAway(heard, changed({ id: 1, at: '2026-10-06T19:30:00+00:00' }))).toBe(key); // the same instant
+  expect(changedWhileAway(heard, changed({ id: 2, at: next.at }))).toBeNull(); // another alarm
+  // security review, round T: the copy's alarm 1 (old Friday) is not the disk's alarm 1 (new Monday, which SQLite gave
+  // that id again): switching the one off must not silence the other, which the copy does not have and core cannot ring
+  expect(changedWhileAway(heard, changed({ id: 1, at: '2026-10-09T06:00:00+11:00' }))).toBeNull();
+  expect(changedWhileAway(heard, { ...changed({ id: 1, at: next.at }), alarms: { ...changed({ id: 1, at: next.at }).alarms, degraded: false } })).toBeNull();
+  expect(changedWhileAway(heard, { ...changed(), alarms: { ...changed().alarms, changed_away: undefined } })).toBeNull(); // an older core
+  // ...nor an older core's ids alone, nor a leave: what that quiets, and since when, the face cannot tell (round T)
+  expect(changedWhileAway(heard, { ...changed(), alarms: { ...changed().alarms, changed_away: [1] as never } })).toBeNull();
+  expect(changedWhileAway(heard, { ...changed(), alarms: { ...changed().alarms, on_leave_until: '2026-10-07' } })).toBeNull();
+  expect(changedWhileAway(null, changed({ id: 1, at: next.at }))).toBeNull();
 });
 
-test('what useBackup silences with each state core sends: the ring core rings, and what the person changed while away', () => {
+test('what useBackup holds back with each state core sends: the ring core rings, for good; what the person changed while away, while away', () => {
   // the sceptic, round S: the hook's use of rungByCore could be taken out and every test still passed
   const heard: Heard = { next, ring: null, at: T - 3_600_000 };
   const key = `alarm:1:${next.at}`;
+  const none = { silenced: [], away: [] };
   const ringing = { kind: 'alarm' as const, alarm_id: 1, label: 'Work', started_at: '2026-10-07T06:30:02+11:00', snoozed_until: null, snooze_count: 0,
     source: 'chime:gentle_bell', fallback: false, tier: 'source' as const, fallback_reason: null, audible: true, face_beep: false, volume_target: 70,
     ends_at: null, occurrence: next.at, test: false };
   const rung = { ...EMPTY_STATE, alarms: { ...EMPTY_STATE.alarms, degraded: true, ringing } };
-  expect(silencedAfter(heard, rung, [])).toEqual([key]);
-  expect(silencedAfter(heard, rung, [key])).toEqual([key]); // once
-  const changed = { ...EMPTY_STATE, alarms: { ...EMPTY_STATE.alarms, degraded: true, changed_away: [1] } };
-  expect(silencedAfter(heard, changed, ['ring:x'])).toEqual(['ring:x', key]);
-  expect(silencedAfter(heard, { ...changed, alarms: { ...changed.alarms, ringing } }, [])).toEqual([key]); // both: once
-  expect(silencedAfter(heard, { ...EMPTY_STATE, alarms: { ...EMPTY_STATE.alarms, degraded: true } }, [])).toEqual([]);
-  // the hook itself: it takes the list from silencedAfter, and nothing else
+  expect(silencedAfter(heard, rung, none)).toEqual({ silenced: [key], away: [] });
+  expect(silencedAfter(heard, rung, { silenced: [key], away: [] })).toEqual({ silenced: [key], away: [] }); // once
+  const changed = { ...EMPTY_STATE, alarms: { ...EMPTY_STATE.alarms, degraded: true, changed_away: [{ id: 1, at: next.at }] } };
+  expect(silencedAfter(heard, changed, { silenced: ['ring:x'], away: [] })).toEqual({ silenced: ['ring:x'], away: [key] });
+  expect(owedRing(heard, T + LOCAL_AFTER_MS, [...silencedAfter(heard, changed, none).silenced, ...silencedAfter(heard, changed, none).away])).toBeNull();
+  // the sceptic, round T: the disk back (core not degraded), what was changed while away is gone, and so is what the
+  // face held back for it: with core down at 06:30, the face rings Work again; a ring core rang stays held back
+  const back = { ...EMPTY_STATE, alarms: { ...EMPTY_STATE.alarms, degraded: false } };
+  expect(silencedAfter(heard, back, { silenced: ['ring:x'], away: [key] })).toEqual({ silenced: ['ring:x'], away: [] });
+  expect(owedRing(heard, T + LOCAL_AFTER_MS, ['ring:x'])?.key).toBe(key);
+  // the hook itself: it takes what it holds back from silencedAfter, and rings by both lists
   const src = readFileSync(new URL('../src/face/backup.ts', import.meta.url), 'utf8');
   const hook = src.slice(src.indexOf('export function useBackup('));
-  expect(hook).toContain('const silenced = silencedAfter(heard, s, saved.current.silenced);');
-  expect(hook).toContain('saved.current = { ...saved.current, heard, silenced };');
+  expect(hook).toContain('const held = silencedAfter(heard, s, saved.current);');
+  expect(hook).toContain('saved.current = { ...saved.current, heard, ...held };');
+  expect(hook).toContain('owedRing(saved.current.heard, now, [...saved.current.silenced, ...saved.current.away])');
 });

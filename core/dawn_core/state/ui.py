@@ -170,6 +170,13 @@ class NextAlarm(BaseModel):
     light_wake_at: str | None = None  # when its light-wake starts, if it has one
 
 
+class AwayChange(BaseModel):
+    """An alarm of the SD card's copy the person changed while Dawn's data disk is away, and the occurrence it was due
+    at when the copy was made (AlarmsState.changed_away)."""
+    id: int
+    at: str
+
+
 class RingingInfo(BaseModel):
     kind: Literal["alarm", "nap"]
     alarm_id: int | None = None
@@ -230,9 +237,10 @@ class AlarmsState(BaseModel):
     degraded: bool = False
     degraded_reason: str | None = None
     # Dawn's data disk away: the alarms of the SD card's copy that the person has changed since (switched off, skipped,
-    # edited, deleted), whose ring the face, which keeps its own memory of the next alarm then, drops (the sceptic,
-    # round S: it rang one that had been switched off, and said "it is off")
-    changed_away: list[int] = Field(default_factory=list)
+    # edited, deleted), each with the occurrence it was due at when the copy was made; the face, which keeps its own
+    # memory of the next alarm then, drops its ring of that very occurrence (the sceptic, round S: it rang one that had
+    # been switched off, and said "it is off")
+    changed_away: list[AwayChange] = Field(default_factory=list)
     # the engine ticks (sysinfo sets it every heartbeat); false means no alarm is being evaluated, so the face
     # treats core as down for its own backup ring even though core answers
     engine_alive: bool = True

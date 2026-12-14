@@ -24,6 +24,7 @@ import logging
 import time
 from contextlib import suppress
 from datetime import UTC, date, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 from pydantic import ValidationError
@@ -35,7 +36,7 @@ from ..config import DawnConfig
 from ..context import DawnContext
 from ..db.models import AlarmRow
 from ..services import Service
-from ..state.ui import AlarmPrep, AlarmSummary, NextAlarm
+from ..state.ui import AlarmPrep, AlarmSummary, AwayChange, NextAlarm
 from ..tasks import spawn
 from .buzzer import Buzzer, BuzzerSource
 from .holidays import HolidayCalendar
@@ -128,7 +129,7 @@ class AlarmService(Service):
         self._last_summary: Any = None
         # what the engine changed but the database may not have taken (see the module docstring)
         self._handled: dict[int, str] = {}  # alarm id -> latest occurrence handled
-        self._away_ids: set[int] | None = None  # Dawn's data disk away: the alarms the copy had (_away_base)
+        self._away_ids: dict[int, str | None] | None = None  # Dawn's data disk away: the alarms the copy had (_away_base)
         self._away_changed: set[int] = set()  # ... and those of them the person has changed since
         self._pulled: dict[int, str] = {}  # alarm id -> a stored stamp from a fast clock, to be ignored
         self._disabled: set[int] = set()  # once-alarms that switched themselves off
@@ -392,37 +393,71 @@ class AlarmService(Service):
         return out
 
     # ---- Dawn's data disk away -------------------------------------------------
-    def _away_base(self) -> set[int] | None:
-        """The alarms the SD card's copy had when it was copied (Dawn's data disk away; kept in the copy, so a restart
-        of dawn-core in that boot reads them again), or None when not away. A change the person makes to one of them is
-        told to the face (changed_away), which keeps its own memory of the next alarm while away, and drops its ring of
-        it. One made since is not: its id may be another alarm's on the disk, which the face remembers."""
-        if getattr(self.ctx.db, "away", None) is None or self.ctx.db.mode != "away":
+    def _away_file(self) -> Path | None:
+        work = getattr(self.ctx.db, "work_path", None)
+        if getattr(self.ctx.db, "away", None) is None or self.ctx.db.mode != "away" or work is None:
+            return None
+        return Path(work).with_name("away-alarms.json")
+
+    def _away_base(self) -> dict[int, str | None] | None:
+        """The alarms the SD card's copy had when it was copied (Dawn's data disk away), each with the occurrence it was
+        due at then, or None when not away. Kept beside the copy, in memory (a restart of dawn-core in that boot reads
+        it again; it goes with the copy; a backup never holds it: security review, round T). A change the person makes
+        to one of them is told to the face as that very occurrence (changed_away), which the face drops when it is the
+        one it remembers: an id alone named another alarm on the disk, which the face remembered, when SQLite had given
+        it again there (security review, round T: that alarm then rang nowhere)."""
+        f = self._away_file()
+        if f is None:
             return None
         if self._away_ids is None:
             try:
-                base = self.ctx.db.get("away.base_alarms")
-                if not isinstance(base, list):
-                    base = [row.id for row in self.rows_safe() if row.id is not None]
-                    self.ctx.db.try_set("away.base_alarms", base)
-                self._away_ids = {int(i) for i in base}
-                self._away_changed = {int(i) for i in self.ctx.db.get("away.changed_alarms") or []}
+                kept = json.loads(f.read_text()) if f.exists() else None
+                if isinstance(kept, dict) and isinstance(kept.get("base"), dict):
+                    self._away_ids = {int(k): (v if isinstance(v, str) else None) for k, v in kept["base"].items()}
+                    self._away_changed = {int(i) for i in kept.get("changed") or [] if int(i) in self._away_ids}
+                else:
+                    now = self.ctx.store.now()
+                    base: dict[int, str | None] = {}
+                    for row in self.rows_safe():
+                        if row.id is None:
+                            continue
+                        try:
+                            n = self.next_for(row, now)
+                        except Exception:  # noqa: BLE001
+                            n = None
+                        base[row.id] = n.isoformat(timespec="seconds") if n else None
+                    self._away_ids, self._away_changed = base, set()
+                    self._away_save()
             except Exception:  # noqa: BLE001
                 log.exception("cannot read which alarms the SD card's copy had")
                 return None
         return self._away_ids
 
+    def _away_save(self) -> None:
+        f = self._away_file()
+        if f is None or self._away_ids is None:
+            return
+        try:
+            tmp = f.with_name(f.name + ".tmp")
+            tmp.write_text(json.dumps({"base": {str(k): v for k, v in self._away_ids.items()}, "changed": sorted(self._away_changed)}))
+            tmp.replace(f)
+        except OSError as e:
+            log.error("cannot keep which alarms were changed while away (%s): a restart of dawn-core forgets them", e)
+
     def _changed_by_person(self, alarm_id: int) -> None:
         """The person changed this alarm (switched it off or on, skipped it, edited, deleted it): while away, the face
-        drops its own ring of it (changed_away)."""
+        drops its own ring of the occurrence it was due at when the copy was made (changed_away)."""
         base = self._away_base()
         if base is None or alarm_id not in base or alarm_id in self._away_changed:
             return
         self._away_changed.add(alarm_id)
-        self.ctx.db.try_set("away.changed_alarms", sorted(self._away_changed))  # (kept across a restart of dawn-core)
+        self._away_save()
 
-    def _changed_away(self) -> list[int]:
-        return sorted(self._away_changed) if self._away_base() is not None else []
+    def _changed_away(self) -> list[AwayChange]:
+        base = self._away_base()
+        if base is None:
+            return []
+        return [AwayChange(id=i, at=base[i]) for i in sorted(self._away_changed) if base.get(i)]
 
     def patch(self, alarm_id: int, **fields: Any) -> AlarmRow | None:
         self._invalidate()

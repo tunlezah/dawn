@@ -62,8 +62,9 @@ export interface AlarmsState {
   /** core could not read its alarms, or what it read may miss recent changes (the database is unreadable, or
    *  read-only with a write-ahead log it cannot read): `items` and `next` are not to be trusted */
   degraded: boolean; degraded_reason: string | null;
-  /** Dawn's data disk away: the alarms of the SD card's copy the person has changed since, whose ring the face drops */
-  changed_away?: number[];
+  /** Dawn's data disk away: the alarms of the SD card's copy the person has changed since, each with the occurrence it
+   *  was due at when the copy was made: the face drops its ring of that very occurrence */
+  changed_away?: { id: number; at: string }[];
   /** the alarm engine ticks; false: core answers but evaluates no alarm, and the face rings by itself */
   engine_alive: boolean;
 }

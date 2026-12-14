@@ -9,20 +9,23 @@ const lasts = "until Dawn's data disk is back, or the Pi restarts";
 const with_ = (system: Partial<UIState['system']>, degraded = true): UIState =>
   ({ ...EMPTY_STATE, system: { ...EMPTY_STATE.system, panel: 'waveshare-7', ...system }, alarms: { ...EMPTY_STATE.alarms, degraded } });
 
-test('away: what is changed lasts until the disk is back, settings are saved, and the face rings too where there is one', () => {
+test('away: what is changed lasts until the disk is back, and the face rings too where there is one', () => {
   // the sceptic, round Q: the notice said changes were gone at a restart, while they were refused; and spoke of a face
   // on a clock without one. Round S: it said changes were not saved, and a setting changed then was kept for good.
   const s = with_({ storage_error: away, storage_lasts: lasts });
-  expect(storageNotice(s)).toBe(`Alarms, presets and stations are not saved for good right now (${away}): what is changed of them now lasts ${lasts} `
-    + '(settings are saved as ever); the face also rings the next alarm it remembers. Diagnostics says why, and what to do.');
+  expect(storageNotice(s)).toBe(`Alarms, presets and stations, the volume, the brightness and a leave are not saved for good right now (${away}): `
+    + `what is changed of them now lasts ${lasts}; the face also rings the next alarm it remembers. Diagnostics says why, and what to do.`);
+  // (the sceptic, round T: those three were said to be settings, "saved as ever", and were gone with the disk back;
+  // and on a card gone read-only, settings were not saved at all: nothing is said of them)
+  expect(storageNotice(s)).not.toContain('settings');
   expect(storageNotice({ ...s, system: { ...s.system, panel: 'none' } })).not.toContain('face');
 });
 
 test('a database that can only be read keeps nothing; one in memory, until a restart', () => {
   expect(storageNotice(with_({ storage_error: 'the data directory /var/lib/dawn is on storage that is read-only', storage_lasts: null })))
-    .toContain('): nothing changed of them now is kept (settings are saved as ever);');
+    .toContain('): nothing changed of them now is kept;');
   expect(storageNotice(with_({ storage_error: 'OperationalError: unable to open database file', storage_lasts: 'until Dawn restarts' })))
-    .toContain('what is changed of them now lasts until Dawn restarts (settings are saved as ever);');
+    .toContain('what is changed of them now lasts until Dawn restarts;');
 });
 
 test("the face's alarm screen: its banner and the toast once an alarm is saved", () => {

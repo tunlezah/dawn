@@ -222,4 +222,11 @@ async def test_a_slide_larger_than_any_dab_slideshow_is_not_read_whole_nor_fetch
     svc.logos = type("L", (), {"store": lambda self, sid, data, ctype: stored.append(sid)})()
     await svc._fetch_slide("1002", 77)
     assert svc._slide_seen == {"1002": 77} and stored == []
+    # and the web app's slide route: read to the bound too, the logo in its place (security review, round T)
+    from dawn_core.api.router_dab import slide as slide_route
+    route_d = type("D", (), {"client": client, "logo": lambda self, sid: (b"<svg/>", "image/svg+xml")})()
+    r = await slide_route("1002", route_d)
+    assert r.body == b"<svg/>" and r.media_type == "image/svg+xml"
+    r = await slide_route("1003", route_d)
+    assert len(r.body) == 1000 and r.media_type == "image/jpeg"
     await client._client.aclose()

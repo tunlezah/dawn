@@ -1,17 +1,17 @@
 import type { UIState } from './types';
 
-// What is said while Dawn's database is not its own as it should be (storage_error): its alarms, presets and stations
-// (what is in it) are not saved for good; settings are (config.yaml, in /etc/dawn, as ever: the sceptic, round S, set
-// one while Dawn's data disk was away, and it stayed once the disk was back, where every text said nothing changed was
-// kept).
+// What is said while Dawn's database is not its own as it should be (storage_error): what is in it is not saved for
+// good: its alarms, presets and stations, and the volume, the brightness and a leave, which it keeps too (the sceptic,
+// round T: those were said to be settings, "saved as ever", and were gone once the disk was back). Nothing is said of
+// the settings in config.yaml: they are saved where /etc/dawn can be written, and not where it cannot (round T).
 
 /** The notice on every page of the web app: why, how long what is changed lasts (storage_lasts; nothing at all for a
- *  database that can only be read), that settings are saved as ever, and the face. */
+ *  database that can only be read), and the face. */
 export function storageNotice(s: UIState): string {
   const lasts = s.system.storage_lasts;
   const kept = lasts ? `what is changed of them now lasts ${lasts}` : 'nothing changed of them now is kept';
   const face = s.system.panel !== 'none' ? '; the face also rings the next alarm it remembers' : '';
-  return `Alarms, presets and stations are not saved for good right now (${s.system.storage_error}): ${kept} (settings are saved as ever)${face}. `
+  return `Alarms, presets and stations, the volume, the brightness and a leave are not saved for good right now (${s.system.storage_error}): ${kept}${face}. `
     + 'Diagnostics says why, and what to do.';
 }
 

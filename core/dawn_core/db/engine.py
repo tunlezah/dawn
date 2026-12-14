@@ -54,9 +54,14 @@ def _why(e: BaseException) -> str:
     return f"{type(inner).__name__}: {inner}"
 
 
-# the copy worked on while Dawn's data disk is away, in memory (Database._away_bound)
-AWAY_SLACK = 4 * 1024 * 1024
-AWAY_MAX = 64 * 1024 * 1024
+# the copy worked on while Dawn's data disk is away, in memory (Database._working_copy)
+MIB = 1024 * 1024
+AWAY_MAX = 64 * MIB  # at most, the file
+AWAY_LOG = 1 * MIB  # its write-ahead log, between checkpoints
+
+
+class AwayTooLarge(Exception):
+    """The SD card's copy is larger than may be copied into memory (Database._working_copy)."""
 
 
 class Database:
@@ -138,15 +143,17 @@ class Database:
             try:
                 if work_dir is None:
                     raise OSError("no runtime directory to make a copy in")
-                work = self._working_copy(work_dir)
+                work, bound = self._working_copy(work_dir)
                 with sqlite3.connect(work) as c:  # its -wal read in; a copy that opens and is not Dawn's is not taken
                     c.execute("SELECT 1 FROM kv, alarm, preset LIMIT 0").fetchall()
-                self.engine = self._open(f"sqlite:///{work}", create=True, max_bytes=self._away_bound(work))
+                self.engine = self._open(f"sqlite:///{work}", create=True, max_bytes=bound)
                 self.mode, self.work_path = "away", work
                 self.keeps = "until Dawn's data disk is back, or the Pi restarts"
                 self.open_error = f"{away}: Dawn runs on a copy of the copy on the SD card under it, as old as the day the data moved off the card"
                 log.critical("%s is copied to %s and run on: %s", self.path, work, away)
                 return
+            except AwayTooLarge as e:
+                why = str(e)
             except sqlite3.DatabaseError as e:  # (OperationalError too: no such table)
                 what = "is not Dawn's database" if "no such table" in str(e) else "cannot be read"
                 why = f"the copy on the SD card under it {what} ({_why(e)})"
@@ -158,22 +165,13 @@ class Database:
         self.engine = self._open("sqlite://", create=True)
         self.mode = "memory"
 
-    @staticmethod
-    def _away_bound(work: Path) -> int:
-        """How large the copy may grow: it is in memory (/run), which the rest of the system needs too (sudo, logind,
-        the installer). A quarter of what is free there as it is opened, but never less than the copy and 4 MiB more,
-        nor more than 64 MiB (security review, round S: changes from the LAN, with no PIN set, filled /run)."""
-        size = sum(f.stat().st_size for f in (work, work.with_name(work.name + "-wal")) if f.exists())
-        try:
-            st = os.statvfs(work.parent)
-            free = st.f_bavail * st.f_frsize
-        except OSError:
-            free = 0
-        return max(size + AWAY_SLACK, min(AWAY_MAX, free // 4))
-
-    def _working_copy(self, work_dir: Path) -> Path:
+    def _working_copy(self, work_dir: Path) -> tuple[Path, int]:
         """dawn.db and its -wal, copied into `work_dir` (made the first time in this boot, or when the SD card's files
-        have changed since: their sizes and times are kept beside the copy)."""
+        have changed since: their sizes and times are kept beside the copy), and how large it may grow. That is in
+        memory (/run), which the rest of the system needs too (sudo, logind, the installer): a quarter of what is free
+        there as the copy is made, at most 64 MiB, kept with it for every start in that boot; a copy larger than that is
+        not made (security review, rounds S and T: changes from the LAN, with no PIN set, filled /run; the bound, taken
+        afresh at each start, grew by 4 MiB at each; and a card's copy of 64 MiB filled it as it was copied)."""
         def stamp(f: Path) -> list[int] | None:
             try:
                 st = f.stat()
@@ -182,23 +180,35 @@ class Database:
             return [st.st_size, st.st_mtime_ns]
 
         wal = self.path.with_name(self.path.name + "-wal")
-        mark = json.dumps([stamp(self.path), stamp(wal)])
+        stamps = [stamp(self.path), stamp(wal)]
         work, made = work_dir / "dawn.db", work_dir / "copied-from.json"
         work_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         try:
-            if work.is_file() and made.read_text() == mark:
-                return work
-        except OSError:
+            kept = json.loads(made.read_text())
+            if work.is_file() and kept.get("from") == stamps and isinstance(kept.get("bound"), int):
+                return work, kept["bound"]
+        except (OSError, ValueError, AttributeError):
             pass
         made.unlink(missing_ok=True)
         for f in work_dir.glob("dawn.db*"):
             f.unlink()
-        if wal.is_file():
-            shutil.copyfile(wal, work_dir / "dawn.db-wal")
-        shutil.copyfile(self.path, work_dir / "dawn.db.part")
-        os.replace(work_dir / "dawn.db.part", work)
-        made.write_text(mark)
-        return work
+        st = os.statvfs(work_dir)
+        bound = min(AWAY_MAX, st.f_bavail * st.f_frsize // 4)
+        size = sum(s[0] for s in stamps if s)
+        if size >= bound:
+            raise AwayTooLarge(f"the copy on the SD card under it is {size / MIB:.1f} MiB, more than may be copied into memory "
+                               f"({bound / MIB:.1f} MiB: a quarter of what is free there, 64 MiB at most)")
+        try:
+            if wal.is_file():
+                shutil.copyfile(wal, work_dir / "dawn.db-wal")
+            shutil.copyfile(self.path, work_dir / "dawn.db.part")
+            os.replace(work_dir / "dawn.db.part", work)
+        except BaseException:
+            for f in work_dir.glob("dawn.db*"):  # (nothing of a copy that did not finish is left in memory)
+                f.unlink(missing_ok=True)
+            raise
+        made.write_text(json.dumps({"from": stamps, "bound": bound}))
+        return work, bound
 
     def _wal_unread(self) -> bool:
         """A write-ahead log beside the file, which an immutable open does not read."""
@@ -247,9 +257,11 @@ class Database:
             pragmas = ["PRAGMA journal_mode=WAL", "PRAGMA synchronous=NORMAL", "PRAGMA foreign_keys=ON"]
             if max_bytes is not None:
                 # (a bound on the file, set on every connection: SQLite keeps it per connection; a write past it fails
-                # as "database or disk is full", which Diagnostics shows; the log is cut back after each checkpoint)
+                # as "database or disk is full", which Diagnostics shows; the log is checkpointed at 1 MiB, and cut back
+                # to that after each checkpoint)
                 page = cur.execute("PRAGMA page_size").fetchone()[0] or 4096
-                pragmas += [f"PRAGMA max_page_count={max(1, max_bytes // page)}", f"PRAGMA journal_size_limit={AWAY_SLACK}"]
+                pragmas += [f"PRAGMA max_page_count={max(1, max_bytes // page)}", f"PRAGMA wal_autocheckpoint={max(1, AWAY_LOG // page)}",
+                            f"PRAGMA journal_size_limit={AWAY_LOG}"]
             for pragma in pragmas:
                 try:
                     cur.execute(pragma)
