@@ -19,6 +19,7 @@ from .api import router_config, router_state, ws
 from .api.limits import BodyLimit
 from .config import ConfigManager
 from .context import DawnContext
+from .texts import short_loc
 from .wiring import build_services
 
 log = logging.getLogger("dawn.app")
@@ -147,7 +148,7 @@ def create_app(cfg_mgr: ConfigManager | None = None) -> FastAPI:
         # input that made it, and 64 KiB of {"days": [{}, {}, ...]} made 21,841 of them, an answer of 2 MiB (security
         # review, round X)
         errors = exc.errors()
-        shown = [{k: e[k] for k in ("loc", "msg", "type") if k in e} for e in errors[:VALIDATION_ERRORS_SHOWN]]
+        shown = [{k: (short_loc(e[k]) if k == "loc" else e[k]) for k in ("loc", "msg", "type") if k in e} for e in errors[:VALIDATION_ERRORS_SHOWN]]
         more = {"more": len(errors) - len(shown)} if len(errors) > len(shown) else {}
         return JSONResponse({"detail": shown, **more}, status_code=422)
 

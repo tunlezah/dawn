@@ -24,8 +24,9 @@ def serve_options(host: str, port: int) -> dict[str, object]:
     its page, every phone and dawn-update's check had 503); but some at once from each address, and a request in time
     (api/serve.py: h11, with those limits; connections from this machine are never refused). A body is held to its
     length by api/limits.py."""
-    from .api.serve import DawnH11Protocol, DawnWebSocketProtocol, usable
+    from .api.serve import DawnH11Protocol, DawnWebSocketProtocol, quiet_uvicorn, usable
 
+    quiet_uvicorn()  # (its warning for each request it refuses, said once a minute: api/serve.py)
     http: Any = DawnH11Protocol
     ws: Any = DawnWebSocketProtocol
     why = usable()

@@ -17,6 +17,7 @@ from typing import Any
 import yaml
 from pydantic import ValidationError
 
+from ..texts import short_loc
 from .schema import DabConfig, DawnConfig, branch_name_ok, clean_device_name, plain_welle_args
 
 log = logging.getLogger("dawn.config")
@@ -207,7 +208,7 @@ def explain(e: Exception) -> str:
         # (the first 20, and how many more: the sceptic, round Y, a restore with a million wrong values made an answer
         # of 61 MB naming each)
         errors = e.errors(include_url=False, include_context=False, include_input=False)
-        said = "; ".join(f"{'.'.join(str(x) for x in err['loc']) or 'config'}: {err['msg']}" for err in errors[:20])
+        said = "; ".join(f"{'.'.join(str(x) for x in short_loc(err['loc'])) or 'config'}: {err['msg']}" for err in errors[:20])
         return said + (f"; and {len(errors) - 20} more" if len(errors) > 20 else "")
     return str(e)
 

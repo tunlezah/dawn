@@ -3,6 +3,7 @@ to the database; with Dawn's data disk away, its log filled /run)."""
 
 from __future__ import annotations
 
+import contextlib
 from pathlib import Path
 
 from httpx import ASGITransport, AsyncClient
@@ -83,6 +84,25 @@ async def test_a_restore_refused_while_the_disk_is_away_is_not_read(tmp_config: 
             assert r.status_code == 409 and read == [], (r.status_code, read)
 
 
+def read_response(c) -> bytes:
+    """One whole answer from a socket: its head, then as much body as its Content-Length says (one recv may hold only the
+    head: the sceptic, round Z, found a test that read the rest of an answer as the server's close)."""
+    data = b""
+    while b"\r\n\r\n" not in data:
+        b = c.recv(65536)
+        if not b:
+            return data
+        data += b
+    head, _, body = data.partition(b"\r\n\r\n")
+    length = next((int(line.split(b":", 1)[1]) for line in head.split(b"\r\n") if line.lower().startswith(b"content-length:")), 0)
+    while len(body) < length:
+        b = c.recv(65536)
+        if not b:
+            break
+        body += b
+    return head + b"\r\n\r\n" + body
+
+
 def test_dawn_cores_server_bounds_a_head_and_a_websocket_message_and_lets_idle_connections_shut_no_one_out(tmp_config: Path) -> None:
     """Security review, round W: uvicorn's defaults read a header of 64 MiB whole (a PIN set or not) and parsed a
     WebSocket message of 16 MiB, compressed or not. The sceptic, round X: a limit on connections let 31 idle ones, held
@@ -111,10 +131,14 @@ def test_dawn_cores_server_bounds_a_head_and_a_websocket_message_and_lets_idle_c
 
     def ask(raw: bytes) -> bytes:
         with socket.create_connection(("127.0.0.1", port), timeout=10) as c:
-            c.sendall(raw)
+            with contextlib.suppress(BrokenPipeError, ConnectionResetError):  # (a head refused as it comes: cut off mid-send)
+                c.sendall(raw)
             out = b""
             while b"\r\n\r\n" not in out:
-                part = c.recv(65536)
+                try:
+                    part = c.recv(65536)
+                except ConnectionResetError:
+                    break
                 if not part:
                     break
                 out += part
@@ -139,7 +163,11 @@ def test_dawn_cores_server_bounds_a_head_and_a_websocket_message_and_lets_idle_c
         with connect(f"ws://127.0.0.1:{port}/ws", additional_headers={"Origin": f"http://127.0.0.1:{port}"}, open_timeout=10, proxy=None) as ws:
             ws.recv(timeout=10)  # (the state, sent first)
             ws.send('{"type": "ping"}')
-            assert "pong" in ws.recv(timeout=10)
+            for _ in range(20):  # (a state may come first: the pong is what is waited for)
+                if "pong" in ws.recv(timeout=10):
+                    break
+            else:
+                raise AssertionError("no pong")
             ws.send("x" * (65 * 1024))
             try:
                 while True:
@@ -242,9 +270,10 @@ async def test_backups_are_read_two_at_a_time_and_small_bodies_never_wait(tmp_co
         held = asyncio.Event()
         released = asyncio.Event()
 
-        async def hold(scope, receive, send):  # (an app that reads nothing and waits, as a slow upload keeps a request)
-            held.set()
-            await released.wait()
+        async def hold(scope, receive, send):  # (an app that, for a backup, reads nothing and waits, as a slow upload keeps a request)
+            if int(dict(scope["headers"]).get(b"content-length", b"0")) > limits.BODY_MAX:
+                held.set()
+                await released.wait()
             await send({"type": "http.response.start", "status": 204, "headers": []})
             await send({"type": "http.response.body", "body": b""})
 
@@ -269,8 +298,8 @@ async def test_backups_are_read_two_at_a_time_and_small_bodies_never_wait(tmp_co
         await asyncio.sleep(0.05)
         assert mw.big == 2
         assert await asyncio.wait_for(call(big), 2) == 503  # (a third backup, at once)
-        released.set()  # (the small one goes straight through: the app answers it)
-        assert await asyncio.wait_for(call(100), 2) == 204
+        assert await asyncio.wait_for(call(100), 2) == 204  # (a small one, while the two are held: straight through)
+        released.set()
         assert await first == 204 and await second == 204 and mw.big == 0
 
 
@@ -286,17 +315,28 @@ async def test_what_is_wrong_is_named_twenty_times_at_most_everywhere(tmp_config
             detail = r.json()["detail"]
             assert len(detail) == 21 and detail[-1]["msg"].startswith("and ") and detail[-1]["msg"].endswith(" more"), detail[-1]
             backup = (await c.get("/api/system/backup")).json()
-            backup["config"].setdefault("holidays", {})["extra_dates"] = list(range(3000))
+            backup["config"].setdefault("holidays", {})["extra_dates"] = list(range(900))
             r = await c.post("/api/system/restore", json=backup)
             assert r.status_code == 422 and len(r.content) < 8 * 1024 and "more" in r.text, (r.status_code, r.text[:300])
-            backup["config"]["holidays"]["extra_dates"] = list(range(6000))
+            backup["config"]["holidays"]["extra_dates"] = list(range(1500))
             r = await c.post("/api/system/restore", json=backup)
-            assert r.status_code == 422 and "a list of more than 5000 things" in r.text, r.text[:300]
+            assert r.status_code == 422 and "a list of more than 1000 things" in r.text, r.text[:300]
             del backup["config"]["holidays"]["extra_dates"]
-            backup["config"]["k" * 5000] = 1  # (a name is a text too)
+            backup["config"]["k" * 70_000] = 1  # (a name is a text too)
             r = await c.post("/api/system/restore", json=backup)
-            assert r.status_code == 422 and "a text of more than 4096 characters" in r.text, r.text[:300]
+            assert r.status_code == 422 and "a text of more than 65536 characters" in r.text, r.text[:300]
+            del backup["config"]["k" * 70_000]
+            backup["config"]["k" * 5000] = [1] * 30  # (where an error is: each name in it cut, round Z)
+            r = await c.post("/api/system/restore", json=backup)
+            assert r.status_code == 422 and len(r.content) < 8 * 1024, (r.status_code, len(r.content))
             del backup["config"]["k" * 5000]
+            r = await c.patch("/api/config", json={"general": {"k" * 3000: list(range(30))}, "k" * 3000: [{}] * 30})
+            assert r.status_code == 422 and len(r.content) < 16 * 1024, (r.status_code, len(r.content))
+            r = await c.post("/api/alarms", json={"k" * 3000: 1, "label": [1] * 30, "time": "07:00"})
+            assert len(r.content) < 16 * 1024, len(r.content)
+            # twenty errors, each under a name of 2,000 characters the request gave: the names cut (an answer of 40 KB)
+            r = await c.post("/api/audio/volume/step", json={f"{i:02d}" + "k" * 2000: "x" for i in range(25)})
+            assert r.status_code == 422 and len(r.content) < 8 * 1024 and "..." in r.text, (r.status_code, len(r.content))
             backup["db"]["alarms"] = [{"label": "bad", "time": "07:00", "days": [{}] * 500}]
             r = await c.post("/api/system/restore", json=backup)
             assert r.status_code == 422 and "days: List should have at most 7 items" in r.text and len(r.content) < 8 * 1024, (r.status_code, r.text[:300])
@@ -306,15 +346,17 @@ async def test_what_is_wrong_is_named_twenty_times_at_most_everywhere(tmp_config
             assert (await c.post("/api/system/restore", json=backup)).status_code == 200
             backup["db"]["alarms"] = [{"label": "long", "time": "07:00", "repeat": "custom", "days": ",".join(["1"] * 3000)}]
             r = await c.post("/api/system/restore", json=backup)
-            assert r.status_code == 422 and "a text of more than 4096 characters" in r.text, r.text[:300]
+            assert r.status_code == 422 and "days: List should have at most 7 items" in r.text, r.text[:300]
             backup["db"]["alarms"] = [{"label": "dup", "time": "07:00", "repeat": "custom", "days": "1,1,1,1,1,1,1,1"}]
             assert (await c.post("/api/system/restore", json=backup)).status_code == 422
             backup["db"]["alarms"] = [{"label": "as checked", "time": "7:5", "repeat": "custom", "days": [3, 1]}]
             assert (await c.post("/api/system/restore", json=backup)).status_code == 200
             [stored] = (await c.get("/api/alarms")).json()
             assert stored["time"] == "07:05" and stored["days"] == [1, 3], stored
-            backup["db"]["alarms"] = [{"label": "x" * 201, "time": "07:00"}]
-            assert (await c.post("/api/system/restore", json=backup)).status_code == 422
+            backup["db"]["alarms"] = [{"label": "x" * 250, "time": "07:00"}]  # (as round Y's pages took it: cut, round Z)
+            assert (await c.post("/api/system/restore", json=backup)).status_code == 200
+            [stored] = (await c.get("/api/alarms")).json()
+            assert stored["label"] == "x" * 200 and stored["problem"] is None, stored
             # what the restore says when something else in it is wrong: 2,000 characters at most
             from dawn_core.api import router_system
 
@@ -355,6 +397,12 @@ def test_dawn_cores_keepalives_need_no_new_file_and_it_has_files_to_spare(tmp_pa
         for _ in range(3):
             sysinfo.sd_notify("WATCHDOG=1")
         assert [srv.recv(64) for _ in range(3)] == [b"WATCHDOG=1"] * 3 and len(opened) == 1, opened
+        # one that fails (systemd restarted, its socket made anew) is let go, and the next keepalive opens it again
+        sysinfo._notify.close()
+        sysinfo.sd_notify("WATCHDOG=1")
+        assert sysinfo._notify is None
+        sysinfo.sd_notify("WATCHDOG=1")
+        assert srv.recv(64) == b"WATCHDOG=1" and len(opened) == 2, opened
     finally:
         srv.close()
         if sysinfo._notify is not None:
@@ -395,6 +443,12 @@ def test_this_uvicorn_has_what_the_limits_on_connections_build_on_and_another_is
     with monkeypatch.context() as m:  # (one with none of it: said what)
         m.setattr(serve, "H11Protocol", type("Another", (), {"__init__": lambda self: None, "connection_made": lambda self, t: None}))
         assert "handle_events" in (serve.usable() or "") and "self.cycle" in (serve.usable() or ""), serve.usable()
+    with monkeypatch.context() as m:  # (one with no __init__ of its own: said, not raised; the sceptic, round Z)
+        m.setattr(serve, "H11Protocol", type("Bare", (), {}))
+        assert "connection_made" in (serve.usable() or ""), serve.usable()
+    with monkeypatch.context() as m:  # (and whatever looking at it raises)
+        m.setattr(serve, "_lacks", lambda: 1 / 0)
+        assert "could not be looked at" in (serve.usable() or "")
     monkeypatch.setattr(serve, "usable", lambda: "its h11 protocol has no handle_events")
     caplog.set_level(logging.WARNING, logger="dawn.serve")
     o = serve_options("127.0.0.1", 0)
@@ -420,13 +474,13 @@ def test_some_connections_from_each_address_and_all_others_together(monkeypatch)
 
 
 def test_what_a_connection_is_counted_under() -> None:
-    """Security review, round Y: some connections at once from each address (a /64 for IPv6, where a device has many);
-    this machine's never counted (the face, dawn-update)."""
+    """Security review, round Y: some connections at once from each address; this machine's never counted (the face,
+    dawn-update). An IPv6 address counts as itself (the sceptic, round Z: a home's /64 is every device's in it)."""
     from dawn_core.api.serve import address_key
 
     assert [address_key(c) for c in (("127.0.0.1", 5), ("::1", 5), ("::ffff:127.0.0.1", 5))] == [None, None, None]
     assert address_key(("192.168.1.5", 5)) == "192.168.1.5" and address_key(("::ffff:192.168.1.5", 5)) == "192.168.1.5"
-    assert address_key(("2001:db8::1", 5)) == address_key(("2001:db8::ffff", 5)) == "2001:db8::/64"
+    assert address_key(("2001:db8::1", 5)) == "2001:db8::1" != address_key(("2001:db8::ffff", 5))
     assert address_key(None) == address_key(("not an address", 5)) == "unknown"
 
 
@@ -522,7 +576,7 @@ def test_dawn_cores_server_takes_some_connections_from_each_address_and_a_reques
         # after an answer, the next request on the connection must come in time too (a head trickled after it: closed)
         with socket.create_connection((here, port), timeout=10) as c:
             c.sendall(b"GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
-            assert c.recv(4096).startswith(b"HTTP/1.1 200")
+            assert read_response(c).startswith(b"HTTP/1.1 200")
             c.sendall(b"GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\n")
             t = time.monotonic()
             assert closed(c, 4) and time.monotonic() - t < 3, "a trickled head after an answer was kept"
@@ -559,7 +613,7 @@ def test_dawn_cores_server_takes_some_connections_from_each_address_and_a_reques
             c.sendall(head[:-2])
             time.sleep(0.2)
             c.sendall(head[-2:])
-            assert c.recv(4096).startswith(b"HTTP/1.1 200")
+            assert read_response(c).startswith(b"HTTP/1.1 200")
             c.sendall(b"GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
             assert c.recv(64).startswith(b"HTTP/1.1 200")
         with socket.create_connection((here, port), timeout=10) as c:  # (and a body that comes after its head is no head:
@@ -637,3 +691,397 @@ async def test_a_head_that_arrives_whole_is_held_to_what_one_in_pieces_is(tmp_co
     scope = {"type": "websocket", "path": "/ws", "headers": [(b"x-%d" % i, b"1") for i in range(limits.HEADERS_MOST + 1)]}
     await limits.BodyLimit(app_ws)(scope, None, send)  # type: ignore[arg-type]
     assert sent == [{"type": "websocket.close", "code": 1009}], sent
+
+
+def _here() -> str:
+    import socket
+
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as u:
+        try:
+            u.connect(("192.0.2.1", 9))  # (no packet is sent: the address this machine would use)
+            return u.getsockname()[0]
+        except OSError:
+            return ""
+
+
+class _Live:
+    """dawn-core served as it is (serve_options) on a port of its own, from a thread, with a route of the test's."""
+
+    def __init__(self, tmp_config: Path, routes: dict | None = None, asgi: dict | None = None) -> None:
+        import socket
+        import threading
+
+        import uvicorn
+
+        from dawn_core.__main__ import serve_options
+
+        app = create_app(ConfigManager(tmp_config, poll_s=10))
+        for path, fn in (routes or {}).items():
+            app.add_api_route(path, fn)
+            app.router.routes.insert(0, app.router.routes.pop())  # (before the pages' catch-all)
+        if asgi:
+            from starlette.routing import Route
+
+            for path, fn in asgi.items():
+                app.router.routes.insert(0, Route(path, fn))
+        self.seen: list[str] = []
+
+        async def counted(scope, receive, send):
+            if scope["type"] == "http":
+                self.seen.append(scope.get("path"))
+            await app(scope, receive, send)
+        with socket.socket() as probe:
+            probe.bind(("0.0.0.0", 0))
+            self.port = probe.getsockname()[1]
+        self.server = uvicorn.Server(uvicorn.Config(counted, **serve_options("0.0.0.0", self.port)))
+        self.thread = threading.Thread(target=self.server.run, daemon=True)
+
+    def __enter__(self) -> _Live:
+        import time
+
+        self.thread.start()
+        for _ in range(200):
+            if self.server.started:
+                return self
+            time.sleep(0.05)
+        raise AssertionError("dawn-core did not start")
+
+    def __exit__(self, *exc) -> None:
+        self.server.should_exit = True
+        self.thread.join(40)
+        assert not self.thread.is_alive(), "dawn-core did not stop"
+
+
+def test_a_request_sent_before_the_one_before_is_answered_is_counted_as_any(tmp_config: Path) -> None:
+    """Security review, round Z: a head behind another on one connection (pipelined), or a chunked body's trailer, was
+    parsed by h11 unchecked: thousands of headers at 18 ms of the event loop each. What comes while an answer is being
+    finished is held (a head's worth) and read after it, counted as any head; more ends the connection with the answer;
+    what follows a chunked head is not read (411)."""
+    import socket
+
+    import pytest as _pytest
+
+    here = _here()
+    if not here or here.startswith("127."):
+        _pytest.skip("no address on a network here to connect from")
+    big = b"GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\n" + b"".join(b"x%d: 1\r\n" % i for i in range(3969)) + b"\r\n"
+
+    def answers(c: socket.socket) -> bytes:
+        c.settimeout(5)
+        data = b""
+        while True:
+            try:
+                b = c.recv(65536)
+            except (TimeoutError, ConnectionResetError):
+                break
+            if not b:
+                break
+            data += b
+        return data
+
+    with _Live(tmp_config) as live:
+        with socket.create_connection((here, live.port), timeout=10) as c:
+            c.sendall(b"GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n" + big)
+            got = answers(c)
+        assert got.count(b"HTTP/1.1 200") == 1 and got.count(b"HTTP/1.1 ") == 1 and live.seen.count("/api/health") == 1, got[:200]
+        with socket.create_connection((here, live.port), timeout=10) as c:  # (two small ones: both answered, in turn)
+            c.sendall(b"GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\nGET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+            got = answers(c)
+        assert got.count(b"HTTP/1.1 200") == 2, got[:300]
+        before = len(live.seen)
+        with socket.create_connection((here, live.port), timeout=10) as c:  # (a small one, then a big one: the big one refused as it comes)
+            c.sendall(b"GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\nGET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                      + b"".join(b"x%d: 1\r\n" % i for i in range(150)) + b"\r\n")
+            got = answers(c)
+        assert got.count(b"HTTP/1.1 200") == 1 and b"HTTP/1.1 431" in got, got[:300]
+        assert len(live.seen) == before + 1, live.seen[before:]  # (the big one never became a request)
+        with socket.create_connection((here, live.port), timeout=10) as c:  # (behind a body, the same)
+            c.sendall(b"POST /api/auth/logout HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Dawn-Client: 1\r\nContent-Length: 2\r\n\r\n{}" + big)
+            got = answers(c)
+        assert got.count(b"HTTP/1.1 ") == 1, got[:200]
+        # a chunked body's trailer, in the same read as its head, is not parsed: 411 (h11 would have said 400 to this one)
+        with socket.create_connection((here, live.port), timeout=10) as c:
+            c.sendall(b"POST /api/auth/login HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Dawn-Client: 1\r\nTransfer-Encoding: chunked\r\n\r\n"
+                      b"0\r\nthis is no header line\r\n\r\n")
+            got = answers(c)
+        assert got.startswith(b"HTTP/1.1 411"), got[:200]
+        # and a keep-alive request after an answer is read as before
+        with socket.create_connection((here, live.port), timeout=10) as c:
+            c.sendall(b"GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            assert read_response(c).startswith(b"HTTP/1.1 200")
+            c.sendall(b"GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+            assert answers(c).startswith(b"HTTP/1.1 200")
+
+
+def test_a_device_that_takes_nothing_of_what_it_is_sent_is_cut(tmp_config: Path, monkeypatch, caplog) -> None:
+    """Security review, round Z: a client that read nothing kept its connection, its place and what was sent to it
+    (16 WebSockets: +336 MiB) for as long as it liked: a close waits for what was sent to go. What piles up must be
+    taken within WRITE_STALL_S (here 1 s), or the connection is cut; a device's connections also have TCP_USER_TIMEOUT."""
+    import logging
+    import socket
+    import time
+
+    import pytest as _pytest
+
+    from dawn_core.api import serve
+
+    here = _here()
+    if not here or here.startswith("127."):
+        _pytest.skip("no address on a network here to connect from")
+    monkeypatch.setattr(serve, "WRITE_STALL_S", 1.0)
+    monkeypatch.setattr(serve, "_stalled", serve._Tally("cut"))
+    caplog.set_level(logging.WARNING, logger="dawn.serve")
+    timed: list[int] = []
+    real_timeout = serve._user_timeout
+    monkeypatch.setattr(serve, "_user_timeout", lambda t: (timed.append(1), real_timeout(t))[1])
+
+    async def big() -> dict:
+        return {"x": "y" * (4 * 1024 * 1024)}
+
+    async def middling() -> dict:  # (one the socket's buffers hold whole: the transport never pauses)
+        return {"x": "y" * (200 * 1024)}
+
+    class Trickle:  # (what is pending grows a little, again and again, as WebSocket pings make it: no progress)
+        async def __call__(self, scope, receive, send):
+            import asyncio
+
+            await send({"type": "http.response.start", "status": 200, "headers": []})
+            await send({"type": "http.response.body", "body": b"y" * (200 * 1024), "more_body": True})
+            for _ in range(100):
+                await asyncio.sleep(0.1)
+                await send({"type": "http.response.body", "body": b"z" * 10, "more_body": True})
+            await send({"type": "http.response.body", "body": b"", "more_body": False})
+    with _Live(tmp_config, {"/api/big-for-the-test": big, "/api/middling-for-the-test": middling},
+               asgi={"/api/trickle-for-the-test": Trickle()}) as live:
+        c = socket.socket()
+        c.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+        c.connect((here, live.port))
+        try:
+            c.sendall(b"GET /api/big-for-the-test HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            time.sleep(0.5)
+            assert serve._open.get(here) == 1
+            for _ in range(80):  # (nothing read: cut within the second and some)
+                if not serve._open.get(here):
+                    break
+                time.sleep(0.05)
+            assert not serve._open.get(here), serve._open
+            assert any("cut" in r.getMessage() for r in caplog.records if r.name == "dawn.serve")
+            c.settimeout(3)  # (cut with a reset, not a close: what the kernel held for it let go)
+            with _pytest.raises(ConnectionResetError):
+                while c.recv(65536):
+                    pass
+            assert timed == [1], timed  # (the connection from another device had its TCP_USER_TIMEOUT)
+            with socket.create_connection(("127.0.0.1", live.port), timeout=10) as local:  # (this machine's: none)
+                local.sendall(b"GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+                assert read_response(local).startswith(b"HTTP/1.1 200")
+            assert timed == [1], timed
+        finally:
+            c.close()
+        # an answer the socket's buffers hold whole, never read: cut too
+        c = socket.socket()
+        c.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+        c.connect((here, live.port))
+        try:
+            c.sendall(b"GET /api/middling-for-the-test HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            time.sleep(0.3)
+            assert serve._open.get(here) == 1
+            for _ in range(80):
+                if not serve._open.get(here):
+                    break
+                time.sleep(0.05)
+            assert not serve._open.get(here), serve._open
+        finally:
+            c.close()
+        # and one sent a little more, again and again, that takes none of it: cut as well
+        c = socket.socket()
+        c.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+        c.connect((here, live.port))
+        try:
+            c.sendall(b"GET /api/trickle-for-the-test HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            time.sleep(0.3)
+            assert serve._open.get(here) == 1
+            for _ in range(80):
+                if not serve._open.get(here):
+                    break
+                time.sleep(0.05)
+            assert not serve._open.get(here), serve._open
+        finally:
+            c.close()
+        # and one asked to be closed after it (Connection: close): the close waits for it to be taken, the place kept
+        # meanwhile (else the kernel kept it, and the device could open another), and the connection is cut after
+        c = socket.socket()
+        c.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+        c.connect((here, live.port))
+        try:
+            c.sendall(b"GET /api/middling-for-the-test HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+            time.sleep(0.5)
+            assert serve._open.get(here) == 1, serve._open  # (closed by uvicorn, not yet by the kernel: still counted)
+            for _ in range(80):
+                if not serve._open.get(here):
+                    break
+                time.sleep(0.05)
+            assert not serve._open.get(here), serve._open
+        finally:
+            c.close()
+        # one that reads, if slowly (4 MiB in some 6 s: what is sent piles up the whole time), is not cut
+        with socket.create_connection((here, live.port), timeout=10) as c:
+            c.sendall(b"GET /api/big-for-the-test HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+            got = 0
+            while True:
+                b = c.recv(64 * 1024)
+                if not b:
+                    break
+                got += len(b)
+                time.sleep(0.1)
+            assert got > 4 * 1024 * 1024, got
+
+
+def test_another_devices_connections_have_a_user_timeout() -> None:
+    import socket
+
+    from dawn_core.api import serve
+
+    with socket.socket() as s:
+        class T:
+            def get_extra_info(self, name):
+                return s if name == "socket" else None
+        serve._user_timeout(T())
+        assert s.getsockopt(socket.IPPROTO_TCP, socket.TCP_USER_TIMEOUT) == serve.USER_TIMEOUT_MS
+
+
+def test_what_uvicorn_refuses_is_said_once_a_minute_and_the_last_of_it_too(tmp_config: Path, monkeypatch, caplog) -> None:
+    """Security review, round Z: uvicorn's own warning for each request it could not read was 55,121 lines in 10 s
+    from one device. Said once a minute, with how many; and what comes after the line is said when the minute is up."""
+    import logging
+    import socket
+    import time
+
+    import pytest as _pytest
+
+    from dawn_core.api import serve
+
+    here = _here()
+    if not here or here.startswith("127."):
+        _pytest.skip("no address on a network here to connect from")
+    monkeypatch.setattr(serve, "SAY_EVERY_S", 1.0)
+    monkeypatch.setattr(serve, "_bad", serve._Tally("refused by the web server", of="request(s)"))
+    caplog.set_level(logging.WARNING)
+    with _Live(tmp_config) as live:
+        for _ in range(20):
+            with socket.create_connection((here, live.port), timeout=10) as c:
+                c.sendall(b"NOT HTTP AT ALL\r\n\r\n")
+                c.settimeout(5)
+                with contextlib.suppress(OSError):
+                    c.recv(1024)
+        time.sleep(1.5)  # (the minute, here a second, is up: the rest is said)
+    said = [r.getMessage() for r in caplog.records if "refused by the web server" in r.getMessage()]
+    raw = [r for r in caplog.records if r.getMessage() == "Invalid HTTP request received."]
+    assert not raw and len(said) == 2 and said[0].startswith("1 request(s)") and said[1].startswith("19 request(s)"), (said, len(raw))
+
+
+def test_a_link_local_device_counts_as_itself() -> None:
+    from dawn_core.api.serve import address_key
+
+    assert address_key(("fe80::1", 5)) == "fe80::1" and address_key(("fe80::2", 5)) == "fe80::2"
+
+
+def test_a_devices_websockets_leave_its_requests_room(tmp_config: Path, monkeypatch) -> None:
+    """The sceptic, round Z: a browser with 16 tabs of Dawn's held 16 WebSockets, every place its address had, and the
+    stop button failed in every tab while each still looked connected. WebSockets may take WS_PER_ADDRESS of the
+    places (here 2 of 4): one more is refused (503), and requests are still answered."""
+    import socket
+
+    import pytest as _pytest
+    from websockets.exceptions import InvalidStatus
+    from websockets.sync.client import connect
+
+    from dawn_core.api import serve
+
+    here = _here()
+    if not here or here.startswith("127."):
+        _pytest.skip("no address on a network here to connect from")
+    monkeypatch.setattr(serve, "PER_ADDRESS", 4)
+    monkeypatch.setattr(serve, "WS_PER_ADDRESS", 2)
+    with _Live(tmp_config) as live:
+        url = f"ws://{here}:{live.port}/ws"
+        kw = {"additional_headers": {"Origin": f"http://{here}:{live.port}"}, "open_timeout": 10, "proxy": None}
+        with connect(url, **kw) as a, connect(url, **kw) as b:
+            a.recv(timeout=10)
+            b.recv(timeout=10)
+            assert serve._ws_open.get(here) == 2
+            with _pytest.raises(InvalidStatus) as refused:
+                connect(url, **kw)
+            assert refused.value.response.status_code == 503
+            for _ in range(3):  # (and the stop button is answered, over and over)
+                with socket.create_connection((here, live.port), timeout=10) as c:
+                    c.sendall(b"POST /api/alarms/stop HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Dawn-Client: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    assert read_response(c).startswith(b"HTTP/1.1 200")
+        import time
+
+        for _ in range(50):
+            if not serve._ws_open.get(here) and not serve._open.get(here):
+                break
+            time.sleep(0.05)
+        assert not serve._ws_open.get(here) and not serve._open.get(here), (serve._ws_open, serve._open)
+
+
+def test_a_browsers_next_request_sent_as_soon_as_it_has_the_body_is_answered(tmp_config: Path) -> None:
+    """Round Z (found in its own tests): an answer's body is all there before the answer ends (Dawn's middleware sends
+    an empty last part after it), and a browser sends its next request on the connection as soon as it has the body.
+    Taken for pipelining, the connection was ended and that request (a stop, say) left unanswered. It is held and
+    answered after the answer before."""
+    import asyncio
+    import socket
+
+    import pytest as _pytest
+
+    here = _here()
+    if not here or here.startswith("127."):
+        _pytest.skip("no address on a network here to connect from")
+
+    class Slow:  # (the whole body, then, half a second later, the answer's end)
+        async def __call__(self, scope, receive, send):
+            await send({"type": "http.response.start", "status": 200, "headers": [(b"content-length", b"2")]})
+            await send({"type": "http.response.body", "body": b"ok", "more_body": True})
+            await asyncio.sleep(0.5)
+            await send({"type": "http.response.body", "body": b"", "more_body": False})
+    with _Live(tmp_config, asgi={"/api/slow-end-for-the-test": Slow()}) as live:
+        with socket.create_connection((here, live.port), timeout=10) as c:
+            c.sendall(b"GET /api/slow-end-for-the-test HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            first = read_response(c)
+            assert first.startswith(b"HTTP/1.1 200") and first.endswith(b"ok"), first
+            c.sendall(b"POST /api/alarms/stop HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Dawn-Client: 1\r\nContent-Length: 0\r\n\r\n")
+            assert read_response(c).startswith(b"HTTP/1.1 200")
+
+
+def test_dawn_core_stops_at_once_whatever_a_device_has_not_taken(tmp_config: Path) -> None:
+    """A close waits for what was sent to be taken (WRITE_STALL_S, 30 s, at most); dawn-core stopping (an update, a
+    restart) waits for none of it: what is pending is cut."""
+    import socket
+    import time
+
+    import pytest as _pytest
+
+    from dawn_core.api import serve
+
+    here = _here()
+    if not here or here.startswith("127."):
+        _pytest.skip("no address on a network here to connect from")
+    assert serve.WRITE_STALL_S >= 30
+
+    async def middling() -> dict:
+        return {"x": "y" * (200 * 1024)}
+    live = _Live(tmp_config, {"/api/middling-for-the-test": middling})
+    with live:
+        c = socket.socket()
+        c.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+        c.connect((here, live.port))
+        c.sendall(b"GET /api/middling-for-the-test HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        time.sleep(0.5)
+        assert serve._open.get(here) == 1
+        t = time.monotonic()
+    try:
+        assert time.monotonic() - t < 10, time.monotonic() - t  # (_Live waited for it to stop)
+    finally:
+        c.close()
+

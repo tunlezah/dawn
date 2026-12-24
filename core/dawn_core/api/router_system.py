@@ -27,6 +27,10 @@ async def get_backup(ctx: DawnContext = Depends(get_ctx)) -> JSONResponse:
     return JSONResponse(doc, headers={"Content-Disposition": f'attachment; filename="{name}"'})
 
 
+def _not_json(name: str) -> Any:
+    raise ValueError(f"{name} is not JSON")
+
+
 @router.post("/restore")
 async def post_restore(request: Request, ctx: DawnContext = Depends(get_ctx)) -> dict[str, Any]:
     # (the body is read once the backup can be restored: one refused is not parsed; security review, round W)
@@ -39,7 +43,8 @@ async def post_restore(request: Request, ctx: DawnContext = Depends(get_ctx)) ->
                                  f"restored now, {lasts}, and the backup's settings would stay for good. Put that right "
                                  "first (Settings → Diagnostics → System → Database says how), then restore.")
     try:
-        doc = json.loads(await request.body())
+        # (NaN and Infinity are not JSON: every answer with one in, the backup's too, would be a 500)
+        doc = json.loads(await request.body(), parse_constant=_not_json)
     except (ValueError, RecursionError) as e:  # (nested past what Python reads: security review, round X)
         raise HTTPException(422, "that is not a backup of Dawn's: it is not JSON Dawn reads") from e
     if not isinstance(doc, dict):

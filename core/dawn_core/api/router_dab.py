@@ -14,6 +14,7 @@ from ..dab.service import DabService, TunerBusy
 from ..dab.welle import norm_sid
 from ..db.models import PresetRow
 from ..system.backup import MOST
+from ..texts import PRESETS_TEXT, Label, Source, text_of, too_much
 from .deps import get_ctx
 
 router = APIRouter(prefix="/api", tags=["dab", "presets"])
@@ -32,9 +33,10 @@ class ChannelBody(BaseModel):
 
 
 class PresetBody(BaseModel):
-    # (as a backup's restore takes, and in every state sent: security review, round Y, 600 presets of 60 KB)
-    label: str = Field(max_length=200)
-    source: str = Field(max_length=2048)
+    # (as a backup's restore takes, and in every state sent: security review, round Y, 600 presets of 60 KB; round Z,
+    # bounded as sent: texts.py)
+    label: Label
+    source: Source
 
 
 class PresetOrder(BaseModel):
@@ -123,9 +125,13 @@ async def add_preset(body: PresetBody, ctx: DawnContext = Depends(get_ctx)) -> d
     if problem:
         raise HTTPException(422, f"This preset cannot be played: {problem}")
     with ctx.db.session() as s:
-        n = len(s.exec(select(PresetRow)).all())
+        rows = s.exec(select(PresetRow)).all()
+        n = len(rows)
         if n >= MOST["presets"]:  # (as many as a restore takes: a backup of more would be refused whole; round Y)
             raise HTTPException(409, f"Dawn keeps {MOST['presets']} presets at most: delete one first")
+        said = too_much("presets", text_of(rows) + text_of([body]), PRESETS_TEXT)
+        if said:
+            raise HTTPException(409, said)
         row = PresetRow(label=body.label, source=body.source, position=n)
         s.add(row)
         s.commit()
@@ -164,6 +170,10 @@ async def update_preset(pid: int, body: PresetBody, ctx: DawnContext = Depends(g
         problem = source_problem(body.source) if body.source != row.source else None  # renaming one keeps what it plays
         if problem:
             raise HTTPException(422, f"This preset cannot be played: {problem}")
+        others = [r for r in s.exec(select(PresetRow)).all() if r.id != pid]
+        said = too_much("presets", text_of(others) + text_of([body]), PRESETS_TEXT)
+        if said:
+            raise HTTPException(409, said)
         row.label, row.source = body.label, body.source
         s.add(row)
         s.commit()

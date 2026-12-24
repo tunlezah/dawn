@@ -248,23 +248,36 @@ A review of this release looked at what the `dawn` user (the web server's accoun
 value in `config.yaml` could make the root-run installer and updater do. What it found is fixed here:
 - **A request to dawn-core may send 64 KiB at most** (a backup to restore, 2 MiB, read only once it can be
   restored), and must say its length: a larger one is refused (413) before anything reads it, one sent in chunks too
-  (411); a request's head may hold 100 headers and 16 KiB, refused as it comes, before it is parsed (431; 150
-  sign-ins with 3,969 headers each, held, took 237 MiB), and a WebSocket message 64 KiB (not compressed). Connections: 16 at once from one address (a /64 for
-  IPv6) and 256 from all others together, none from the clock itself (the face, dawn-update) ever counted or refused,
-  and a request must arrive within 30 s; what is refused is said in the journal once a minute (no limit on all of
-  them at once: 31 held by another device had the face's stop button, its page and every phone answered 503; a
-  thousand took all of dawn-core's files, and the watchdog killed it). Backups are read two at a time (300 uploads
-  held open, one byte short, made dawn-core hold 760 MiB); dawn-core may hold 16,384 files, and its watchdog's
-  keepalives need none of their own. An alarm's label and a preset's are 200 characters at most, a preset's source
-  2,048, an alarm's days 7; and a WebSocket client too slow to take the state is closed. A restore takes 100 alarms,
-  500 presets, 5,000 DAB services, 500
-  ensembles and 1,000 settings at most (one of 172 KiB with 10,000 alarms kept dawn-core busy for minutes, its health
-  unanswered), no list in it longer than 5,000 (one of a million made a million errors, and 1.1 GB) and no text
-  longer than 4,096 characters, and it stores what it checked (days of 1.9 MB were stored as given); Dawn keeps 100
-  alarms and 500 presets at most; an answer to a request that was not right, the settings and a restore included,
-  names the first 20 things wrong (64 KiB of empty objects made 21,841, an answer of 2 MiB). One alarm with a label
-  of 20 MiB was one change to the database: with Dawn's data disk away,
-  its log took what was left of `/run`, which `sudo`, logind and the installer need, for the rest of the boot; and a
+  (411, and nothing after its head is read); a request's head may hold 100 headers and 16 KiB, refused as it comes,
+  before it is parsed (431; 150 sign-ins with 3,969 headers each, held, took 237 MiB); a request sent before the one
+  before it is answered (pipelined, which no browser does) is not read, and the connection ends with that answer; a
+  WebSocket message may hold 64 KiB (not compressed). Connections: 32 at once from one address, of them 24 WebSockets
+  (so that a browser's tabs always leave its requests room: 16 tabs once left the stop button no way through), and 512
+  from all others together; none from the clock itself (the face, dawn-update) is ever counted or refused. A request
+  must arrive within 30 s; what is sent to a connection must be taken (what is not yet taken, in dawn-core or the
+  kernel, must move within 30 s, or the connection is cut, with a reset that lets the kernel's buffers go; a device's
+  connections also end after 60 s of taking nothing, TCP_USER_TIMEOUT); what is
+  refused or cut is said in the journal once a minute, uvicorn's own warnings too (one line for each was 55,121 lines
+  in 10 s). With no limit on all of them at once, 31 connections held by another device had the face's stop button,
+  its page and every phone answered 503; with none at all, a thousand took all of dawn-core's files, and the watchdog
+  killed it. Backups are read two at a time (300 uploads held open, one byte short, made dawn-core hold 760 MiB);
+  dawn-core may hold 16,384 files, and its watchdog's keepalives need none of their own. On a uvicorn whose protocol is
+  not the one these limits were made for, dawn-core is served without them and says so; `pyproject.toml` asks for
+  uvicorn 0.54 to 0.59 and h11 0.16 or later.
+- **What Dawn keeps is bounded as it sends it**: every alarm, preset and station is in the state each page is sent
+  several times a second, with what is not ASCII escaped (an emoji takes 12 bytes). An alarm's or a preset's label
+  takes 600 bytes at most (200 letters, 50 emoji), its source 2,048, an alarm's days 7; the labels and sources of all
+  the alarms together 64 KiB, of all the presets 128 KiB; Dawn keeps 100 alarms and 500 presets (500 presets of 200
+  emoji made a state of 13 MiB, sent three times a second, and a backup its own restore refused). A WebSocket client too
+  slow to take the state is closed. A restore stores only rows it checked, as Dawn's own pages make them (a preset's
+  position "first" made `GET /api/presets` answer 500 for good): 100 alarms, 500 presets, 1,000 DAB services, 500
+  ensembles and 1,000 settings at most (one of 172 KiB with 10,000 alarms kept dawn-core busy for minutes); no list
+  in it longer than 1,000, no text longer than 64 KiB, no more than 100,000 values in all, no NaN and no text that is
+  not UTF-8 (each would have made every answer with it in a 500); a label kept from before these bounds is cut to
+  fit, not refused. An answer to a request that was not right, from the settings, a restore or the display's curve,
+  names the first 20 things wrong, each name in where it is cut to 60 characters (64 KiB of empty objects made 21,841,
+  an answer of 2 MiB). One alarm with a label of 20 MiB was one change to the database: with Dawn's data disk away, its
+  log took what was left of `/run`, which `sudo`, logind and the installer need, for the rest of the boot; and a
   body, a header or a WebSocket message was held in memory whole as it was read, and parsed (hundreds of MiB for one
   of 16 MiB, with a PIN set too, for a header).
 - **Root no longer opens a path in the `dawn` user's directories** (`/etc/dawn`, `/var/lib/dawn`, `/opt/dawn`):

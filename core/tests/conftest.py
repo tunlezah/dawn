@@ -22,6 +22,9 @@ def tmp_config(tmp_path: Path) -> Path:
         # nor a dawn-timed running on the machine (on the clock itself, its status file is real and the supervisor
         # would judge it stale against a test's jumping clock)
         "diagnostics:\n  timed_status_file: %s\n"
+        # nor the weather service on the internet: it fetched as each test's dawn-core started (the sceptic, round Z:
+        # "429 Too Many Requests" from api.open-meteo.com in a run of the suite); tests of the weather set it themselves
+        "weather:\n  provider: none\n"
         % (tmp_path / "data", tmp_path / "run", tmp_path / "run" / "dawn-timed-status.json")
     )
     os.environ["DAWN_DATA_DIR"] = str(tmp_path / "data")

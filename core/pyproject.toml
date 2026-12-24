@@ -10,7 +10,10 @@ requires-python = ">=3.11"
 license = { text = "MIT" }
 dependencies = [
   "fastapi>=0.110",
-  "uvicorn[standard]>=0.27",
+  # the versions api/serve.py was made and checked with (it subclasses uvicorn's protocol; on another it serves
+  # without its limits and says so); h11 0.16 is the one whose chunked bodies are read as they should be
+  "uvicorn[standard]>=0.54,<0.60",
+  "h11>=0.16",
   "sqlmodel>=0.0.16",
   "pydantic>=2.6",
   "pydantic-settings>=2.2",

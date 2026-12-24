@@ -4,21 +4,24 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator
 
+from ..texts import Label, Short, Source
+
 Repeat = Literal["once", "weekdays", "weekends", "daily", "custom"]
 
 
 class AlarmIn(BaseModel):
-    # (a label and the days of no more than a clock shows: an alarm's are in every state sent, several times a second,
-    # and days are read at every tick; security review, round Y: labels of 60 KB, and days of 1.9 MB, were taken)
-    label: str = Field("Alarm", max_length=200)
+    # (a label, a source and the days of no more than a clock shows: an alarm's are in every state sent, several times
+    # a second, and days are read at every tick; security review, round Y: labels of 60 KB, and days of 1.9 MB, were
+    # taken; round Z: sources had no bound, and 200 emoji were 2,400 bytes as sent: texts are bounded as sent, texts.py)
+    label: Label = "Alarm"
     enabled: bool = True
     time: str = "06:30"
     repeat: Repeat = "weekdays"
     days: list[int] = Field(default_factory=list, max_length=7)
     skip_public_holidays: bool = False
-    holiday_region: str | None = None
+    holiday_region: Short | None = None
     holiday_scope: Literal["statewide", "include_regional"] | None = None
-    source: str = "chime:gentle_bell"
+    source: Source = "chime:gentle_bell"
     volume: int = Field(70, ge=1, le=100)
     ramp_seconds: int = Field(60, ge=0, le=600)
     snooze_minutes: int = Field(9, ge=1, le=60)
@@ -51,6 +54,11 @@ class AlarmIn(BaseModel):
 
 
 class AlarmOut(AlarmIn):
+    # (what is shown of an alarm is what is kept, bounded or not: one kept from before the bounds is shown, and its
+    # label shortened when it is next saved; the sceptic, round Z: shown as a problem, its next_at with it)
+    label: str = "Alarm"
+    source: str = "chime:gentle_bell"
+    holiday_region: str | None = None
     id: int
     next_at: str | None = None
     last_fired_occurrence: str | None = None
@@ -62,8 +70,8 @@ class AlarmOut(AlarmIn):
 
 
 class TestRingIn(BaseModel):
-    source: str = "chime:gentle_bell"
-    label: str = "Test"
+    source: Source = "chime:gentle_bell"
+    label: Label = "Test"
     volume: int = Field(60, ge=1, le=100)
     ramp_seconds: int = Field(0, ge=0, le=600)
 

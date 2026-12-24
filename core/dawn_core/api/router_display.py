@@ -5,6 +5,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
+from ..config.loader import explain
 from ..context import DawnContext
 from ..display.service import DisplayService
 from .deps import get_ctx
@@ -48,7 +49,9 @@ async def set_curve(body: CurveBody, ctx: DawnContext = Depends(get_ctx)) -> dic
     try:
         await ctx.cfg_mgr.update({"display": {"brightness": {"curve": pts}}})
     except Exception as e:  # noqa: BLE001
-        raise HTTPException(422, str(e)) from e
+        # (the first 20 things wrong, without the input: 2,000 points out of range made an answer of 457 KB naming each;
+        # the sceptic, round Z)
+        raise HTTPException(422, explain(e)[:2000]) from e
     return {"curve": pts}
 
 

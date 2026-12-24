@@ -38,6 +38,7 @@ from ..db.models import AlarmRow
 from ..services import Service
 from ..state.ui import AlarmPrep, AlarmSummary, AwayChange, NextAlarm
 from ..tasks import spawn
+from ..texts import ALARMS_TEXT, text_of, too_much
 from .buzzer import Buzzer, BuzzerSource
 from .holidays import HolidayCalendar
 from .listener import Listener
@@ -66,7 +67,7 @@ MAX_ALARMS = 100
 
 
 class TooManyAlarms(RuntimeError):
-    """A new alarm past MAX_ALARMS."""
+    """A new alarm past MAX_ALARMS, or alarms whose texts together would be past texts.ALARMS_TEXT."""
 
 
 class AlarmConflict(RuntimeError):
@@ -392,8 +393,12 @@ class AlarmService(Service):
     def create(self, data: AlarmIn, *, now: datetime | None = None) -> AlarmRow:
         row = AlarmRow(**data.model_dump(exclude={"days"}), days=",".join(map(str, data.days)), last_fired_occurrence=self._armed(now))
         with self.ctx.db.session() as s:
-            if len(s.exec(select(AlarmRow.id)).all()) >= MAX_ALARMS:
+            rows = s.exec(select(AlarmRow)).all()
+            if len(rows) >= MAX_ALARMS:
                 raise TooManyAlarms(f"Dawn keeps {MAX_ALARMS} alarms at most: delete one first")
+            said = too_much("alarms", text_of(rows) + text_of([data]), ALARMS_TEXT)
+            if said:
+                raise TooManyAlarms(said)
             s.add(row)
             s.commit()
             s.refresh(row)
@@ -412,6 +417,10 @@ class AlarmService(Service):
             if not row:
                 return None
             _check_version(row, expect)
+            others = [r for r in s.exec(select(AlarmRow)).all() if r.id != alarm_id]
+            said = too_much("alarms", text_of(others) + text_of([data]), ALARMS_TEXT)
+            if said:
+                raise TooManyAlarms(said)
             for k, v in data.model_dump(exclude={"days"}).items():
                 setattr(row, k, v)
             row.days = ",".join(map(str, data.days))

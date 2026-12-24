@@ -128,6 +128,8 @@ async def update_alarm(alarm_id: int, body: AlarmIn, a: AlarmService = Depends(a
         row = a.update(alarm_id, body, expect=_version(if_match))
     except AlarmConflict as e:
         raise _conflict(a, e) from e
+    except TooManyAlarms as e:  # (their texts together: texts.ALARMS_TEXT)
+        raise HTTPException(409, str(e)) from e
     if not row:
         raise HTTPException(404)
     return a.to_out(row).model_dump()
