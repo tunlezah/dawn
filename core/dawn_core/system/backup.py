@@ -7,7 +7,7 @@ import math
 from datetime import UTC, datetime
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from sqlmodel import delete, select
 
 from .. import __version__
@@ -15,7 +15,18 @@ from ..config import DawnConfig, policy
 from ..config.loader import explain, tidy_names, tidy_plain
 from ..context import DawnContext
 from ..db.models import KV, AlarmRow, DabEnsembleRow, DabServiceRow, PresetRow
-from ..texts import ALARMS_TEXT, PRESETS_TEXT, Label, Short, Source, Tiny, fit, text_of, too_much
+from ..texts import (
+    ALARMS_TEXT,
+    PRESETS_TEXT,
+    STATION_FIELDS,
+    STATIONS_TEXT,
+    Label,
+    Short,
+    Source,
+    Tiny,
+    text_of,
+    too_much,
+)
 
 log = logging.getLogger("dawn.backup")
 
@@ -33,6 +44,32 @@ SHAPE_MOST = max(MOST.values())
 TEXT_MOST = 64 * 1024
 NODES_MOST = 100_000  # values in it in all, names included (one with the most of everything has some 45,000)
 KV_TEXT = 64 * 1024  # characters of the settings the clock keeps (kv) together
+# a restore takes alarms and presets whose texts together are up to twice what the pages make: a clock that held more
+# before the bounds (round Z: 300 presets of 460 bytes, 135 KiB) has a backup its restore takes (the sceptic, round AA)
+RESTORE_TIMES = 2
+KV_VALUE_MOST = 4096  # ... and of one of them
+
+
+def _kv_kept(kv: dict[Any, Any]) -> dict[str, str]:
+    """The settings the clock keeps (kv) that a backup carries and a restore takes: text (a number or a yes/no made
+    text), a name of 128 characters and a value of 4,096 at most, 64 KiB together. They are runtime state (a volume,
+    the display's mode, the last source): what is past that is left out, by the backup and the restore alike, not a
+    reason to refuse the rest (security review, round AA: a source played of 65,521 characters made the clock's own
+    backup one its restore refused)."""
+    out: dict[str, str] = {}
+    total = 0
+    for k, v in kv.items():
+        if isinstance(v, bool):
+            v = "true" if v else "false"
+        elif isinstance(v, int | float):
+            v = str(v)
+        if not isinstance(k, str) or not isinstance(v, str) or len(k) > 128 or len(v) > KV_VALUE_MOST:
+            continue
+        if total + len(k) + len(v) > KV_TEXT:
+            continue
+        out[k] = v
+        total += len(k) + len(v)
+    return out
 
 
 class _Row(BaseModel):
@@ -46,10 +83,7 @@ class _PresetIn(_Row):
     source: Source
     position: int = Field(0, ge=0, le=100_000)
 
-    @field_validator("label", mode="before")
-    @classmethod
-    def _cut(cls, v: Any) -> Any:  # (one kept from before the bounds: cut, not refused; texts.fit)
-        return fit(v) if isinstance(v, str) else v
+
 
 
 class _ServiceIn(_Row):
@@ -60,7 +94,7 @@ class _ServiceIn(_Row):
     label: Short = ""
     short_label: Short = ""
     bitrate: int | None = Field(None, ge=0, le=100_000)
-    codec: Short | None = None
+    codec: Tiny | None = None
     pty: Short | None = None
     signal: int | None = Field(None, ge=-1000, le=1000)
     has_slide: bool = False
@@ -88,7 +122,7 @@ def make_backup(ctx: DawnContext) -> dict[str, Any]:
     with ctx.db.session() as s:
         for name, model in TABLES.items():
             out["db"][name] = [r.model_dump(mode="json") for r in s.exec(select(model)).all()]
-        out["db"]["kv"] = {r.key: r.value for r in s.exec(select(KV)).all() if not r.key.startswith(OWN_KV)}
+        out["db"]["kv"] = _kv_kept({r.key: r.value for r in s.exec(select(KV)).all() if not r.key.startswith(OWN_KV)})
     return out
 
 
@@ -100,8 +134,6 @@ def _check_alarm(r: dict[str, Any]) -> dict[str, Any]:
     from ..alarms.schemas import AlarmIn
 
     fields = {k: r[k] for k in AlarmIn.model_fields if k in r and k != "days"}
-    if isinstance(fields.get("label"), str):
-        fields["label"] = fit(fields["label"])  # (one kept from before the bounds: cut, not refused; texts.fit)
     days = r.get("days")
     fields["days"] = [int(x) for x in str(days).split(",") if x.strip()] if isinstance(days, str) else (days or [])
     try:
@@ -184,27 +216,28 @@ async def restore_backup(ctx: DawnContext, doc: dict[str, Any], *, kept: list[st
     db = doc.get("db") if isinstance(doc.get("db"), dict) else {}
     if isinstance(db.get("alarms"), list):
         db["alarms"] = [_check_alarm(dict(r)) for r in db["alarms"]]
-        said = too_much("alarms", text_of(db["alarms"]), ALARMS_TEXT)
+        said = too_much("alarms", text_of(db["alarms"]), RESTORE_TIMES * ALARMS_TEXT)
         if said:
             raise ValueError(f"the backup's alarms are too large: {said}")
     for name in ROW_CHECKS:
         if isinstance(db.get(name), list):
             db[name] = _check_rows(name, db[name])
     if isinstance(db.get("presets"), list):
-        said = too_much("presets", text_of(db["presets"]), PRESETS_TEXT)
+        said = too_much("presets", text_of(db["presets"]), RESTORE_TIMES * PRESETS_TEXT)
         if said:
             raise ValueError(f"the backup's presets are too large: {said}")
     kv_in = db.get("kv")
     if kv_in is not None:
         if not isinstance(kv_in, dict):
             raise ValueError("the settings the clock keeps (kv) in the backup are not a mapping")
-        for k, v in kv_in.items():
-            if isinstance(v, bool | int | float) and not isinstance(v, str):
-                kv_in[k] = v = str(v).lower() if isinstance(v, bool) else str(v)
-            if not isinstance(v, str) or len(str(k)) > 128:
-                raise ValueError(f"the setting the clock keeps {str(k)[:60]!r} in the backup is not one Dawn writes")
-        if sum(len(str(k)) + len(v) for k, v in kv_in.items()) > KV_TEXT:
-            raise ValueError(f"the settings the clock keeps (kv) in the backup take more than {KV_TEXT // 1024} KiB")
+        kept_kv = _kv_kept(kv_in)
+        if len(kept_kv) < len(kv_in):
+            log.info("restore: %d of the settings the clock keeps (kv) left out (not text, or too long)", len(kv_in) - len(kept_kv))
+        db["kv"] = kept_kv
+    if isinstance(db.get("dab_services"), list):
+        said = too_much("stations", text_of(db["dab_services"], STATION_FIELDS), STATIONS_TEXT)
+        if said:
+            raise ValueError(f"the backup's stations are too large: {said}")
     counts: dict[str, int] = {}
     with ctx.db.session() as s:
         for name, model in TABLES.items():

@@ -35,7 +35,10 @@ def serve_options(host: str, port: int) -> dict[str, object]:
                                                 "(%s) is not the one they were made for: %s", uvicorn.__version__, why)
         http, ws = "h11", "auto"
     return {"host": host, "port": port, "log_level": "warning", "ws_ping_interval": 20, "ws_ping_timeout": 20,
-            "http": http, "ws": ws, "ws_max_size": 64 * 1024, "ws_per_message_deflate": False}
+            "http": http, "ws": ws, "ws_max_size": 64 * 1024, "ws_per_message_deflate": False,
+            # (a stop waits 10 s at most for what is left: systemd's own limit is 45 s, past which it kills dawn-core
+            # and its shutdown never runs; security review, round AA)
+            "timeout_graceful_shutdown": 10}
 
 
 def main(argv: list[str] | None = None) -> int:

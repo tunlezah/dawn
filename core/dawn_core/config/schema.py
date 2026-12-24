@@ -13,11 +13,14 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from ..texts import Label
+
 AUState = Literal["ACT", "NSW", "NT", "QLD", "SA", "TAS", "VIC", "WA"]
 
 
 class StrictModel(BaseModel):
-    model_config = ConfigDict(extra="forbid", validate_assignment=True)
+    # (no NaN nor infinity: JSON has neither, and a setting with one made every answer carrying it fail; round AA)
+    model_config = ConfigDict(extra="forbid", validate_assignment=True, allow_inf_nan=False)
 
 
 # --------------------------------------------------------------------------- #
@@ -92,7 +95,8 @@ class LocationConfig(StrictModel):
     longitude: float = Field(151.2093, ge=-180, le=180, description="Fallback longitude when there is no GPS fix.")
     elevation_m: float = Field(0.0, description="Elevation in metres (for sunrise/sunset).")
     prefer_gps: bool = Field(True, description="Use the GPS position when a fix is available.")
-    city_label: str = Field("Sydney", description="Label shown on the face next to the weather.")
+    # (in every state sent: bounded as sent, texts.py; security review, round AA, a city of 16,000 emoji)
+    city_label: Label = Field("Sydney", description="Label shown on the face next to the weather.")
 
 
 class HolidayConfig(StrictModel):

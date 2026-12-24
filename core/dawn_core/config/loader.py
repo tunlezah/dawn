@@ -17,7 +17,7 @@ from typing import Any
 import yaml
 from pydantic import ValidationError
 
-from ..texts import short_loc
+from ..texts import mend, short_loc, unsendable
 from .schema import DabConfig, DawnConfig, branch_name_ok, clean_device_name, plain_welle_args
 
 log = logging.getLogger("dawn.config")
@@ -47,7 +47,21 @@ def _read_yaml(path: Path) -> dict[str, Any]:
     migrate(data)
     tidy_names(data, str(path))
     tidy_pin(data, str(path), text)
+    tidy_values(data, str(path))
     return data
+
+
+def tidy_values(data: dict[str, Any], where: str) -> None:
+    """What no answer could carry (texts.unsendable) made sendable, in a file or a backup kept from before the check (in
+    place): each made the settings page, the state and the backup answer 500 (security review, round AA). (The city's
+    name is cut to fit as it is validated: texts.Label.)"""
+    said = unsendable(data)
+    if said:
+        mended = mend(data)
+        data.clear()
+        data.update(mended)
+        log.warning("%s held %s: made one Dawn can send (a lone surrogate became ?, a NaN or an infinity its default)", where, said)
+
 
 
 def tidy_names(data: dict[str, Any], where: str) -> None:

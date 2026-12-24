@@ -235,6 +235,32 @@ async def test_one_slow_phone_does_not_hold_the_face_back(monkeypatch) -> None:
         hub.info[w] = {}  # type: ignore[index]
     t0 = time.monotonic()
     await hub.broadcast({"x": 1})
+    assert time.monotonic() - t0 < 0.05  # (none waited for: the store goes on; round AA)
+    await hub.settled()
     assert face.got and face.got[0] - t0 < 0.1  # not behind the slow one
     assert slow.got and time.monotonic() - t0 < 1.0  # all at once: one budget, not one per client
     assert hung not in hub.clients and slow in hub.clients and face in hub.clients
+
+
+async def test_a_client_still_taking_a_state_is_sent_the_latest_after_it_and_never_those_between(monkeypatch) -> None:
+    """Round AA: each client on its own; one still taking the state before gets only the latest when it is done."""
+    import dawn_core.api.ws as ws
+
+    monkeypatch.setattr(ws, "SEND_TIMEOUT_S", 2.0)
+
+    class Recording(FakeWs):
+        async def send_text(self, msg: str) -> None:
+            await asyncio.sleep(self.delay)
+            self.got.append(msg)
+
+    hub = WsHub()
+    slow, face = Recording(0.3), Recording(0.0)
+    for w in (slow, face):
+        hub.clients.add(w)  # type: ignore[arg-type]
+        hub.info[w] = {}  # type: ignore[index]
+    for i in range(5):
+        await hub.broadcast({"n": i})
+        await asyncio.sleep(0.01)
+    await hub.settled()
+    assert [m.count('"n":') for m in face.got] == [1] * 5 and len(face.got) == 5
+    assert len(slow.got) == 2 and '"n":0' in slow.got[0] and '"n":4' in slow.got[1], slow.got

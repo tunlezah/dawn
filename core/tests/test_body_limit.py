@@ -121,6 +121,7 @@ def test_dawn_cores_server_bounds_a_head_and_a_websocket_message_and_lets_idle_c
 
     o = serve_options("127.0.0.1", 0)
     assert o["http"] is DawnH11Protocol and o["ws"] is DawnWebSocketProtocol and o["ws_max_size"] == 64 * 1024, o
+    assert o["timeout_graceful_shutdown"] == 10, o  # (a stop waits 10 s at most: systemd kills at 45)
     assert o["ws_per_message_deflate"] is False and "limit_concurrency" not in o, o
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
@@ -369,10 +370,9 @@ async def test_what_is_wrong_is_named_twenty_times_at_most_everywhere(tmp_config
             finally:
                 router_system.backup.restore_backup = real
             assert r.status_code == 422 and len(r.json()["detail"]) == 2000, (r.status_code, len(r.text))
-            # and an alarm's label, a preset's and its source as long as a clock shows
-            assert (await c.post("/api/alarms", json={"label": "x" * 201, "time": "07:00"})).status_code == 422
-            assert (await c.post("/api/alarms", json={"label": "x" * 200, "time": "07:00"})).status_code == 201
-            assert (await c.post("/api/presets", json={"label": "x" * 201, "source": "chime:gentle_bell"})).status_code == 422
+            # and an alarm's label, a preset's and its source as long as a clock shows (a label cut to fit: round AA)
+            r = await c.post("/api/alarms", json={"label": "x" * 201, "time": "07:00"})
+            assert r.status_code == 201 and r.json()["label"] == "x" * 200, r.text[:200]
             assert (await c.post("/api/presets", json={"label": "p", "source": "x" * 2049})).status_code == 422
 
 
@@ -664,6 +664,7 @@ async def test_a_websocket_client_too_slow_to_take_the_state_is_closed(monkeypat
     hub.info[stuck] = {"role": "phone"}  # type: ignore[index]
     hub.info[fine] = {"role": "face"}  # type: ignore[index]
     await hub.broadcast({"x": 1})
+    await hub.settled()
     await asyncio.sleep(0.1)
     assert closed == [1013] and stuck not in hub.clients and fine in hub.clients and len(fine.sent) == 1, (closed, hub.clients)
 
@@ -979,6 +980,81 @@ def test_what_uvicorn_refuses_is_said_once_a_minute_and_the_last_of_it_too(tmp_c
     assert not raw and len(said) == 2 and said[0].startswith("1 request(s)") and said[1].startswith("19 request(s)"), (said, len(raw))
 
 
+def test_an_upgrade_dawn_does_not_do_is_answered_and_said_as_such(tmp_config: Path, caplog) -> None:
+    """The sceptic, round AA: curl --http2 (an h2c upgrade) is answered over HTTP/1.1, but the journal said it was
+    refused. Said apart, once a minute, and never one line of uvicorn's for each."""
+    import logging
+    import socket
+
+    import pytest as _pytest
+
+    here = _here()
+    if not here or here.startswith("127."):
+        _pytest.skip("no address on a network here to connect from")
+    caplog.set_level(logging.WARNING)
+    with _Live(tmp_config) as live:
+        for _ in range(3):
+            with socket.create_connection((here, live.port), timeout=10) as c:
+                c.sendall(b"GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\n"
+                          b"HTTP2-Settings: AAMAAABkAAQCAAAAAAIAAAAA\r\n\r\n")
+                assert read_response(c).startswith(b"HTTP/1.1 200")
+    msgs = [r.getMessage() for r in caplog.records]
+    assert any("asked for an upgrade Dawn does not do" in m for m in msgs), msgs[-5:]
+    assert not any("refused by the web server" in m for m in msgs) and "Unsupported upgrade request." not in msgs
+
+
+def test_the_limits_are_the_ones_said() -> None:
+    """The numbers the CHANGELOG and serve.py say, pinned (the tests set their own, shorter, to run in seconds: the
+    sceptic, round AA, tripled the stall limit and no test noticed)."""
+    from dawn_core.api import serve
+
+    assert (serve.PER_ADDRESS, serve.WS_PER_ADDRESS, serve.OTHERS) == (32, 24, 512)
+    assert (serve.REQUEST_S, serve.WRITE_STALL_S, serve.USER_TIMEOUT_MS) == (30.0, 30.0, 60_000)
+    assert (serve.HEAD_LINES_MOST, serve.HEAD_MOST, serve.SAY_EVERY_S) == (102, 16 * 1024, 60.0)
+    assert (limits.HEADERS_MOST, limits.HEAD_MAX, limits.BIG_AT_ONCE, limits.BODY_MAX) == (100, 16 * 1024, 2, 64 * 1024)
+
+
+def test_dawn_core_stops_at_once_whatever_its_websockets_have_not_taken(tmp_config: Path) -> None:
+    """The sceptic, round AA: with 20 WebSockets from another device reading nothing, dawn-core stopped in 0.2 s, but in
+    26.5 s without the WebSocket's hurry, and no test noticed (the one there covered an HTTP answer)."""
+    import base64
+    import os
+    import socket
+    import time
+
+    import pytest as _pytest
+
+    from dawn_core.api import serve
+
+    here = _here()
+    if not here or here.startswith("127."):
+        _pytest.skip("no address on a network here to connect from")
+    assert serve.WRITE_STALL_S >= 30
+    socks = []
+    live = _Live(tmp_config)
+    with live:
+        for _ in range(3):
+            s = socket.socket()
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+            s.connect((here, live.port))
+            key = base64.b64encode(os.urandom(16)).decode()
+            s.sendall(f"GET /ws HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                      f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n".encode())
+            socks.append(s)
+        for _ in range(60):  # (the states pile up, none read)
+            if serve._ws_open.get(here) == 3:
+                break
+            time.sleep(0.05)
+        assert serve._ws_open.get(here) == 3, serve._ws_open
+        time.sleep(4)  # (the store sends a state some 3 times a second: none of it taken)
+        t = time.monotonic()
+    try:
+        assert time.monotonic() - t < 10, time.monotonic() - t
+    finally:
+        for s in socks:
+            s.close()
+
+
 def test_a_link_local_device_counts_as_itself() -> None:
     from dawn_core.api.serve import address_key
 
@@ -1085,3 +1161,201 @@ def test_dawn_core_stops_at_once_whatever_a_device_has_not_taken(tmp_config: Pat
     finally:
         c.close()
 
+
+def test_a_device_that_half_closes_and_takes_nothing_is_cut_too(tmp_config: Path, monkeypatch) -> None:
+    """Security review, round AA: a request, then a FIN (shutdown(SHUT_WR)), then nothing read: the transport closed
+    itself past _Conn, no cut, the place held a minute, the kernel kept the answer. Closed through _Conn now: cut; and
+    one that half-closes and reads gets all of its answer."""
+    import socket
+    import time
+
+    import pytest as _pytest
+
+    from dawn_core.api import serve
+
+    here = _here()
+    if not here or here.startswith("127."):
+        _pytest.skip("no address on a network here to connect from")
+    monkeypatch.setattr(serve, "WRITE_STALL_S", 1.0)
+
+    async def big() -> dict:
+        return {"x": "y" * (4 * 1024 * 1024)}
+    with _Live(tmp_config, {"/api/big-for-the-test": big}) as live:
+        c = socket.socket()
+        c.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+        c.connect((here, live.port))
+        try:
+            c.sendall(b"GET /api/big-for-the-test HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            c.shutdown(socket.SHUT_WR)
+            time.sleep(0.5)
+            assert serve._open.get(here) == 1
+            for _ in range(80):
+                if not serve._open.get(here):
+                    break
+                time.sleep(0.05)
+            assert not serve._open.get(here), serve._open
+        finally:
+            c.close()
+        # a WebSocket that half-closes and reads nothing: cut too
+        import base64
+        import os
+
+        w = socket.socket()
+        w.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+        w.connect((here, live.port))
+        try:
+            key = base64.b64encode(os.urandom(16)).decode()
+            w.sendall(f"GET /ws HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                      f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n".encode())
+            time.sleep(0.5)
+            assert serve._ws_open.get(here) == 1, serve._ws_open
+            w.shutdown(socket.SHUT_WR)
+            for _ in range(80):
+                if not serve._open.get(here):
+                    break
+                time.sleep(0.05)
+            assert not serve._open.get(here) and not serve._ws_open.get(here), (serve._open, serve._ws_open)
+        finally:
+            w.close()
+        with socket.create_connection((here, live.port), timeout=10) as c:
+            c.sendall(b"GET /api/big-for-the-test HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            c.shutdown(socket.SHUT_WR)
+            got = b""
+            while True:
+                part = c.recv(1 << 20)
+                if not part:
+                    break
+                got += part
+            assert got.startswith(b"HTTP/1.1 200") and len(got) > 4 * 1024 * 1024, len(got)
+
+
+def test_no_head_behind_a_body_its_answer_did_not_wait_for_is_read(tmp_config: Path) -> None:
+    """Security review, round AA: a request saying a body of 1 byte, answered without it; then the byte and a head of
+    thousands of lines behind it: h11 read the head whole. The connection ends instead; the head is never a request."""
+    import socket
+
+    import pytest as _pytest
+
+    here = _here()
+    if not here or here.startswith("127."):
+        _pytest.skip("no address on a network here to connect from")
+    with _Live(tmp_config) as live:
+        before = len(live.seen)
+        with socket.create_connection((here, live.port), timeout=10) as c:
+            c.sendall(b"GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 1\r\n\r\n")
+            assert read_response(c).startswith(b"HTTP/1.1 200")
+            c.sendall(b"x" + b"GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\n" + b"".join(b"x%d: 1\r\n" % i for i in range(150)) + b"\r\n")
+            c.settimeout(5)
+            rest = b""
+            with contextlib.suppress(OSError):
+                while True:
+                    part = c.recv(65536)
+                    if not part:
+                        break
+                    rest += part
+        assert b"HTTP/1.1" not in rest and len(live.seen) == before + 1, (rest[:100], live.seen[before:])
+
+
+def test_dawn_core_stops_at_once_with_an_answer_still_being_sent(tmp_config: Path) -> None:
+    """Security review, round AA: hurry() hurried only a close already asked for; with a 234 KiB answer being sent to
+    a device that read a little every 10 s, a stop took 61 s (systemd kills at 45). What is pending is cut at once."""
+    import socket
+    import time
+
+    import pytest as _pytest
+
+    from dawn_core.api import serve
+
+    here = _here()
+    if not here or here.startswith("127."):
+        _pytest.skip("no address on a network here to connect from")
+    assert serve.WRITE_STALL_S >= 30
+
+    async def big() -> dict:
+        return {"x": "y" * (4 * 1024 * 1024)}
+    live = _Live(tmp_config, {"/api/big-for-the-test": big})
+    with live:
+        c = socket.socket()
+        c.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+        c.connect((here, live.port))
+        c.sendall(b"GET /api/big-for-the-test HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")  # (keep-alive: no close asked)
+        time.sleep(0.5)
+        assert serve._open.get(here) == 1
+        t = time.monotonic()
+    try:
+        assert time.monotonic() - t < 10, time.monotonic() - t
+    finally:
+        c.close()
+
+
+def test_what_the_kernel_still_holds_for_another_device_is_let_go_as_it_ends() -> None:
+    """The last stop: a connection from another device that ends with something still queued for it (a path past
+    _Conn) is reset; one from this machine is not."""
+    import socket
+    import struct
+
+    from dawn_core.api import serve
+
+    with socket.socket() as s:
+        class T:
+            def get_extra_info(self, name):
+                return s if name == "socket" else None
+
+            def get_write_buffer_size(self):
+                return 5
+        serve._let_go(T(), "192.168.1.5")
+        assert struct.unpack("ii", s.getsockopt(socket.SOL_SOCKET, socket.SO_LINGER, 8)) == (1, 0)
+    with socket.socket() as s:
+        class L(T):
+            def get_extra_info(self, name):
+                return s if name == "socket" else None
+        serve._let_go(L(), None)
+        assert struct.unpack("ii", s.getsockopt(socket.SOL_SOCKET, socket.SO_LINGER, 8))[0] == 0
+
+
+async def test_what_is_played_is_bounded_as_sent(tmp_config: Path) -> None:
+    """Security review, round AA: POST /api/audio/play took a source of 65,521 characters, kept as the last one, in
+    every state, and the clock's backup was then refused by its restore."""
+    app = create_app(ConfigManager(tmp_config, poll_s=10))
+    async with app.router.lifespan_context(app):
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test", headers={"X-Dawn-Client": "1"}) as c:
+            r = await c.post("/api/audio/play", json={"source": "url:http://x/" + "a" * 3000})
+            assert r.status_code == 422, r.text[:200]
+
+
+
+def test_a_client_that_resets_while_its_close_waits_lets_its_place_go_at_once(tmp_config: Path) -> None:
+    """Round AA's flood: reading stopped while a close waited for what was sent to be taken, so a client's reset was
+    not seen, and its place was held until the cut (30 s). Reading goes on: the reset is seen, the place let go."""
+    import socket
+    import struct
+    import time
+
+    import pytest as _pytest
+
+    from dawn_core.api import serve
+
+    here = _here()
+    if not here or here.startswith("127."):
+        _pytest.skip("no address on a network here to connect from")
+    assert serve.WRITE_STALL_S >= 30
+
+    async def big() -> dict:
+        return {"x": "y" * (4 * 1024 * 1024)}
+    with _Live(tmp_config, {"/api/big-for-the-test": big}) as live:
+        c = socket.socket()
+        c.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+        c.connect((here, live.port))
+        c.sendall(b"GET /api/big-for-the-test HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        time.sleep(0.5)
+        assert serve._open.get(here) == 1
+        c.sendall(b"GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")  # (what comes while it ends: let go)
+        time.sleep(0.3)
+        c.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        c.close()  # (a reset)
+        t = time.monotonic()
+        for _ in range(60):
+            if not serve._open.get(here):
+                break
+            time.sleep(0.05)
+        assert not serve._open.get(here) and time.monotonic() - t < 3, (serve._open, time.monotonic() - t)

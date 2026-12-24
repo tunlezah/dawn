@@ -396,7 +396,7 @@ class AlarmService(Service):
             rows = s.exec(select(AlarmRow)).all()
             if len(rows) >= MAX_ALARMS:
                 raise TooManyAlarms(f"Dawn keeps {MAX_ALARMS} alarms at most: delete one first")
-            said = too_much("alarms", text_of(rows) + text_of([data]), ALARMS_TEXT)
+            said = too_much("alarms", text_of(rows) + text_of([data]), ALARMS_TEXT, before=text_of(rows))
             if said:
                 raise TooManyAlarms(said)
             s.add(row)
@@ -418,7 +418,7 @@ class AlarmService(Service):
                 return None
             _check_version(row, expect)
             others = [r for r in s.exec(select(AlarmRow)).all() if r.id != alarm_id]
-            said = too_much("alarms", text_of(others) + text_of([data]), ALARMS_TEXT)
+            said = too_much("alarms", text_of(others) + text_of([data]), ALARMS_TEXT, before=text_of(others) + text_of([row]))
             if said:
                 raise TooManyAlarms(said)
             for k, v in data.model_dump(exclude={"days"}).items():

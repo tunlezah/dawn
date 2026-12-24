@@ -33,6 +33,18 @@ def tmp_config(tmp_path: Path) -> Path:
 
 
 @pytest.fixture(autouse=True)
+def _no_weather_service_on_the_internet(monkeypatch):
+    """No test reaches the weather service on the internet (api.open-meteo.com), whatever settings its dawn-core ends
+    up with: the weather service finds itself offline (the sceptic, round AA: a test restoring empty settings put
+    the default provider back, and its dawn-core fetched the weather; the tests' config alone could not stop that)."""
+    from dawn_core.weather import service
+
+    async def offline(self) -> bool:
+        return False
+    monkeypatch.setattr(service.WeatherService, "_online", offline)
+
+
+@pytest.fixture(autouse=True)
 def _loops_driven_by_hand(request, monkeypatch):
     """Many tests cancel a service's loop and drive it by hand; the heartbeat's liveness repair would start it again
     under them. Off here, except for tests marked `liveness`, which exercise it."""

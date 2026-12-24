@@ -129,7 +129,7 @@ async def add_preset(body: PresetBody, ctx: DawnContext = Depends(get_ctx)) -> d
         n = len(rows)
         if n >= MOST["presets"]:  # (as many as a restore takes: a backup of more would be refused whole; round Y)
             raise HTTPException(409, f"Dawn keeps {MOST['presets']} presets at most: delete one first")
-        said = too_much("presets", text_of(rows) + text_of([body]), PRESETS_TEXT)
+        said = too_much("presets", text_of(rows) + text_of([body]), PRESETS_TEXT, before=text_of(rows))
         if said:
             raise HTTPException(409, said)
         row = PresetRow(label=body.label, source=body.source, position=n)
@@ -171,7 +171,7 @@ async def update_preset(pid: int, body: PresetBody, ctx: DawnContext = Depends(g
         if problem:
             raise HTTPException(422, f"This preset cannot be played: {problem}")
         others = [r for r in s.exec(select(PresetRow)).all() if r.id != pid]
-        said = too_much("presets", text_of(others) + text_of([body]), PRESETS_TEXT)
+        said = too_much("presets", text_of(others) + text_of([body]), PRESETS_TEXT, before=text_of(others) + text_of([row]))
         if said:
             raise HTTPException(409, said)
         row.label, row.source = body.label, body.source

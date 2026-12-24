@@ -97,6 +97,8 @@ class WsHub:
         # from one that is fine: the browser keeps answering protocol pings on a frozen page's behalf)
         self.info: dict[WebSocket, dict] = {}
         self._closing: set[asyncio.Task] = set()  # (closes of clients too slow: kept until done)
+        self._sending: dict[WebSocket, asyncio.Task] = {}  # (each client's sender, while it sends)
+        self._next: dict[WebSocket, str] = {}  # (the latest state for a client still taking the one before)
 
     def connections(self) -> list[dict]:
         return [dict(v) for v in self.info.values()]
@@ -147,26 +149,38 @@ class WsHub:
         return sum(ok for ws, ok in zip(faces, results, strict=True) if ws in own)
 
     async def broadcast(self, payload: dict) -> None:
-        """Send to every client at once, each with its own 2 s budget: one slow phone used to hold the face's copy of a
-        ring back by 2 s per broadcast, as the sends went one after another."""
+        """Send to every client, each on its own and none waited for: one taking its time (a phone on poor Wi-Fi) holds
+        back neither the face's copy nor the next state (the sceptic, round AA: the store waited for every send, and a
+        phone reading at 1 MB/s cut the face's states from 40 to 13 in 15 s; before round Y the sends went one after
+        another). A client still taking the state before is sent the latest after it, those between never; one whose
+        send takes longer than SEND_TIMEOUT_S is dropped and closed."""
         if not self.clients:
             return
         msg = json.dumps({"type": "state", "data": payload}, separators=(",", ":"))
-        clients = list(self.clients)
+        loop = asyncio.get_running_loop()
+        for ws in list(self.clients):
+            if ws in self._sending:
+                self._next[ws] = msg
+                continue
+            self._sending[ws] = loop.create_task(self._send_to(ws, msg))
 
-        async def send(ws: WebSocket) -> bool:
-            try:
+    async def _send_to(self, ws: WebSocket, msg: str | None) -> None:
+        try:
+            while msg is not None:
                 await asyncio.wait_for(ws.send_text(msg), timeout=SEND_TIMEOUT_S)
-                return True
-            except Exception:  # noqa: BLE001
-                return False
+                msg = self._next.pop(ws, None)
+        except Exception:  # noqa: BLE001
+            self._next.pop(ws, None)
+            self.clients.discard(ws)
+            self.info.pop(ws, None)
+            self._close(ws)
+        finally:
+            self._sending.pop(ws, None)
 
-        results = await asyncio.gather(*(send(ws) for ws in clients))
-        for ws, ok in zip(clients, results, strict=True):
-            if not ok:
-                self.clients.discard(ws)
-                self.info.pop(ws, None)
-                self._close(ws)
+    async def settled(self) -> None:
+        """Until the sends under way are done (the tests; a stop)."""
+        while self._sending:
+            await asyncio.gather(*list(self._sending.values()), return_exceptions=True)
 
 
 @router.websocket("/ws")

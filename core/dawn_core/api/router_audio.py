@@ -3,10 +3,11 @@ from __future__ import annotations
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from ..audio.service import AudioService
 from ..context import DawnContext
+from ..texts import Source
 from .deps import get_ctx
 
 router = APIRouter(prefix="/api/audio", tags=["audio"])
@@ -35,8 +36,9 @@ class EqBody(BaseModel):
 
 
 class PlayBody(BaseModel):
-    source: str
-    level: str = "user"
+    # (kept as the last source, in every state sent: bounded as sent; security review, round AA, 65,521 characters)
+    source: Source
+    level: str = Field("user", max_length=32)
 
 
 @router.put("/volume")

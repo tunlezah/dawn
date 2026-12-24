@@ -86,7 +86,9 @@ _refused = _Tally(f"refused ({PER_ADDRESS} at once from one address, {OTHERS} fr
 _late = _Tally(f"closed, their request not all there within {REQUEST_S:.0f} s")
 _ws_refused = _Tally(f"refused a WebSocket ({WS_PER_ADDRESS} at once from one address at most)")
 _stalled = _Tally(f"cut, what was sent to them not taken within {WRITE_STALL_S:.0f} s")
-_bad = _Tally("refused by the web server (not HTTP Dawn reads, or an upgrade it does not do)", of="request(s)")
+_bad = _Tally("refused by the web server (not HTTP Dawn reads)", of="request(s)")
+_upgrades = _Tally("asked for an upgrade Dawn does not do (answered over HTTP/1.1)", of="request(s)")
+_no_ws = _Tally("for a WebSocket refused: the web server has no WebSocket library (pip install 'uvicorn[standard]')", of="request(s)")
 
 
 class _QuietUvicorn(logging.Filter):
@@ -94,12 +96,17 @@ class _QuietUvicorn(logging.Filter):
     was 55,121 lines in 10 s from one device, which wore the SD card and pushed Dawn's own out of the journal (security
     review, round Z)."""
 
-    SAID = ("Invalid HTTP request received.", "Unsupported upgrade request.", "No supported WebSocket library detected")
-
     def filter(self, record: logging.LogRecord) -> bool:
-        if record.levelno <= logging.WARNING and str(record.msg).startswith(self.SAID):
-            _bad.add(None)
-            return False
+        if record.levelno > logging.WARNING:
+            return True
+        msg = str(record.msg)
+        # each said apart: an upgrade it does not do (h2c, say) is answered, not refused; and a web server with no
+        # WebSocket library is an install to mend, not a device's doing (the sceptic, round AA)
+        for start, tally in (("Invalid HTTP request received.", _bad), ("Unsupported upgrade request.", _upgrades),
+                             ("No supported WebSocket library detected", _no_ws)):
+            if msg.startswith(start):
+                tally.add(None)
+                return False
         return True
 
 
@@ -222,9 +229,7 @@ class _Conn:
     def close(self) -> None:
         if self._closing or self._t.is_closing():
             return
-        self._closing = True
-        with suppress(Exception):
-            self._t.pause_reading()
+        self._closing = True  # (reading goes on: a reset or a FIN from the client is seen, and what comes is let go)
         if self._hurry:
             self._finish()
         else:
@@ -233,10 +238,18 @@ class _Conn:
             self._check()
 
     def hurry(self) -> None:
-        """dawn-core is stopping: its connections are closed now, what is still pending cut, and a restart does not wait
-        on a device that reads nothing (WRITE_STALL_S)."""
+        """dawn-core is stopping: its connections are closed now, what is still pending cut, an answer being sent too,
+        and a restart does not wait on a device that reads nothing (security review, round AA: one reading a little
+        every 10 s held a stop 61 s, past systemd's 45)."""
         self._hurry = True
-        if self._closing and not self._t.is_closing():
+        if self._t.is_closing():
+            return
+        try:
+            pending = _pending(self._t)
+        except Exception:  # noqa: BLE001
+            pending = 0
+        if pending or self._closing:
+            self._closing = True
             self._finish()
 
     def _finish(self) -> None:
@@ -311,6 +324,16 @@ def _cut(transport: Any) -> None:
     transport.abort()
 
 
+def _let_go(transport: Any, key: str | None) -> None:
+    """When a connection from another device ends with what was sent to it still in the kernel's queue (a path that
+    closed it past _Conn), a reset, so that the kernel does not keep it: the last stop after every other (round AA)."""
+    if key is None:
+        return
+    with suppress(Exception):
+        if _pending(transport):
+            transport.get_extra_info("socket").setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+
+
 def _user_timeout(transport: Any) -> None:
     """TCP_USER_TIMEOUT on a connection from another device: what is sent to it and not taken (or not acknowledged: a
     device gone) for USER_TIMEOUT_MS ends it, as a close that waits for it would not."""
@@ -346,9 +369,22 @@ class DawnH11Protocol(H11Protocol or asyncio.Protocol):  # type: ignore[misc]
     def connection_lost(self, exc: Exception | None) -> None:
         self._dawn_disarm()
         self._dawn_held = b""
+        _let_go(self.transport, self._dawn_key)
         _give_back(self._dawn_key)
         self._dawn_key = None
         super().connection_lost(exc)
+
+    def eof_received(self) -> bool:
+        """The client has sent all it will (a FIN): the connection ends through _Conn, the answer being sent first (and
+        what is sent of it must still be taken, or it is cut). uvicorn's own returned None, and the transport closed
+        itself, past _Conn: no cut, the place held a minute, and the kernel kept the answer (security review, round
+        AA: 320 such from one device in 7 s)."""
+        cycle = self.cycle
+        if cycle is not None and not getattr(cycle, "response_complete", True):
+            cycle.keep_alive = False
+        else:
+            self.transport.close()
+        return True
 
     def data_received(self, data: bytes) -> None:
         """A head is counted as it comes, before h11 makes anything of it: one of thousands of tiny headers that arrived
@@ -359,6 +395,8 @@ class DawnH11Protocol(H11Protocol or asyncio.Protocol):  # type: ignore[misc]
         once that answer is done, counted as any head; more than that (pipelining, which no browser does) ends the
         connection with that answer. Nor is what follows a head whose body comes in chunks read (refused, 411). A head
         behind another, or a chunked body's trailer, was parsed unchecked (security review, round Z)."""
+        if self.transport.is_closing():
+            return  # (the connection is ending: what still comes is let go; round AA's flood held 32 till their cut)
         state = getattr(getattr(self, "conn", None), "their_state", None)
         if state is not None and state in (h11.DONE, h11.MIGHT_SWITCH_PROTOCOL):
             if len(self._dawn_held) + len(data) > HEAD_MOST:
@@ -368,6 +406,11 @@ class DawnH11Protocol(H11Protocol or asyncio.Protocol):  # type: ignore[misc]
                 self._dawn_held += data
             return
         if state is not None and state is h11.SEND_BODY and self._dawn_chunked:
+            return
+        if state is not None and state is h11.SEND_BODY and getattr(self.conn, "our_state", None) is h11.DONE:
+            # (the rest of a body its answer did not wait for, and what may follow it: not read, and the connection
+            # ends; h11 would have read a head behind it whole: security review, round AA)
+            self._dawn_one_only()
             return
         ok, cut = self._dawn_head_ok(data)
         if not ok:
@@ -452,7 +495,12 @@ class DawnH11Protocol(H11Protocol or asyncio.Protocol):  # type: ignore[misc]
         self._dawn_key = None
         if key is not None:
             _ws_open[key] = _ws_open.get(key, 0) + 1
-        super().handle_websocket_upgrade(event)
+        try:
+            super().handle_websocket_upgrade(event)
+        except BaseException:
+            _give_back(key)
+            _ws_give_back(key)
+            raise
         protocol = self.transport.get_protocol()
         if isinstance(protocol, DawnWebSocketProtocol):
             protocol._dawn_key = key  # (given back when the WebSocket ends)
@@ -487,7 +535,18 @@ class DawnWebSocketProtocol(AutoWebSocketsProtocol or asyncio.Protocol):  # type
             self.transport.hurry()
         super().shutdown()
 
+    def eof_received(self) -> bool:
+        """As DawnH11Protocol's: a FIN ends the WebSocket through _Conn."""
+        self.transport.close()
+        return True
+
+    def data_received(self, data: bytes) -> None:
+        if self.transport.is_closing():
+            return  # (the connection is ending: what still comes is let go)
+        super().data_received(data)
+
     def connection_lost(self, exc: Exception | None) -> None:
+        _let_go(self.transport, self._dawn_key)
         _give_back(self._dawn_key)
         _ws_give_back(self._dawn_key)
         self._dawn_key = None

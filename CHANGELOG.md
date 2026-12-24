@@ -248,17 +248,21 @@ A review of this release looked at what the `dawn` user (the web server's accoun
 value in `config.yaml` could make the root-run installer and updater do. What it found is fixed here:
 - **A request to dawn-core may send 64 KiB at most** (a backup to restore, 2 MiB, read only once it can be
   restored), and must say its length: a larger one is refused (413) before anything reads it, one sent in chunks too
-  (411, and nothing after its head is read); a request's head may hold 100 headers and 16 KiB, refused as it comes,
+  (411, and nothing after its head is read, nor after a body its answer did not wait for); a request's head may hold
+  100 headers and 16 KiB, refused as it comes,
   before it is parsed (431; 150 sign-ins with 3,969 headers each, held, took 237 MiB); a request sent before the one
   before it is answered (pipelined, which no browser does) is not read, and the connection ends with that answer; a
   WebSocket message may hold 64 KiB (not compressed). Connections: 32 at once from one address, of them 24 WebSockets
   (so that a browser's tabs always leave its requests room: 16 tabs once left the stop button no way through), and 512
   from all others together; none from the clock itself (the face, dawn-update) is ever counted or refused. A request
   must arrive within 30 s; what is sent to a connection must be taken (what is not yet taken, in dawn-core or the
-  kernel, must move within 30 s, or the connection is cut, with a reset that lets the kernel's buffers go; a device's
-  connections also end after 60 s of taking nothing, TCP_USER_TIMEOUT); what is
-  refused or cut is said in the journal once a minute, uvicorn's own warnings too (one line for each was 55,121 lines
-  in 10 s). With no limit on all of them at once, 31 connections held by another device had the face's stop button,
+  kernel, must move within 30 s, or the connection is cut, with a reset that lets the kernel's buffers go; a close,
+  one a client asks for with a FIN too, waits for it, the connection keeping its place; a device's connections also
+  end after 60 s of taking nothing, TCP_USER_TIMEOUT); dawn-core stopping cuts what is pending and waits 10 s at most
+  (systemd kills it at 45); what is
+  refused or cut is said in the journal once a minute, uvicorn's own warnings too, each kind apart (one line for each
+  was 55,121 lines in 10 s). The state is sent to each page on its own, never waited for: a page still taking one is
+  sent the latest after it (one phone reading at 1 MB/s cut the face's states from 40 to 13 in 15 s). With no limit on all of them at once, 31 connections held by another device had the face's stop button,
   its page and every phone answered 503; with none at all, a thousand took all of dawn-core's files, and the watchdog
   killed it. Backups are read two at a time (300 uploads held open, one byte short, made dawn-core hold 760 MiB);
   dawn-core may hold 16,384 files, and its watchdog's keepalives need none of their own. On a uvicorn whose protocol is
@@ -266,15 +270,23 @@ value in `config.yaml` could make the root-run installer and updater do. What it
   uvicorn 0.54 to 0.59 and h11 0.16 or later.
 - **What Dawn keeps is bounded as it sends it**: every alarm, preset and station is in the state each page is sent
   several times a second, with what is not ASCII escaped (an emoji takes 12 bytes). An alarm's or a preset's label
-  takes 600 bytes at most (200 letters, 50 emoji), its source 2,048, an alarm's days 7; the labels and sources of all
-  the alarms together 64 KiB, of all the presets 128 KiB; Dawn keeps 100 alarms and 500 presets (500 presets of 200
+  takes 600 bytes at most (200 letters, 50 emoji; a longer one, a city's name too, is cut to fit, one kept from before
+  as well when it is next saved), its source 2,048, an alarm's days 7; the labels and sources of all
+  the alarms together 64 KiB, of all the presets 128 KiB, of all the stations a restore brings 96 KiB; the city's name
+  and a source played as an alarm's are; a change that makes none of them larger is never refused, and a restore takes
+  twice the totals (a clock that held more before these bounds has a backup its restore takes); the state a page is
+  sent stays under some 700 KiB with every table at what a restore takes; Dawn keeps 100 alarms and 500 presets (500
+  presets of 200
   emoji made a state of 13 MiB, sent three times a second, and a backup its own restore refused). A WebSocket client too
   slow to take the state is closed. A restore stores only rows it checked, as Dawn's own pages make them (a preset's
   position "first" made `GET /api/presets` answer 500 for good): 100 alarms, 500 presets, 1,000 DAB services, 500
   ensembles and 1,000 settings at most (one of 172 KiB with 10,000 alarms kept dawn-core busy for minutes); no list
   in it longer than 1,000, no text longer than 64 KiB, no more than 100,000 values in all, no NaN and no text that is
-  not UTF-8 (each would have made every answer with it in a 500); a label kept from before these bounds is cut to
-  fit, not refused. An answer to a request that was not right, from the settings, a restore or the display's curve,
+  not UTF-8 (each would have made every answer with it in a 500), and the settings page takes neither either (a city
+  with a lone surrogate, saved, made the settings page, the state and the backup answer 500 until the file was
+  mended by hand; a file that holds one is mended as it is read); a label, or a city's name, kept from before these
+  bounds is cut to fit, not refused; the settings the clock keeps for itself (a volume, the last source) that are not
+  text or too long are left out of a backup and a restore alike, not a reason to refuse the rest. An answer to a request that was not right, from the settings, a restore or the display's curve,
   names the first 20 things wrong, each name in where it is cut to 60 characters (64 KiB of empty objects made 21,841,
   an answer of 2 MiB). One alarm with a label of 20 MiB was one change to the database: with Dawn's data disk away, its
   log took what was left of `/run`, which `sudo`, logind and the installer need, for the rest of the boot; and a
