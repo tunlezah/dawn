@@ -326,7 +326,32 @@ def test_history_is_read_in_chunks_each_read_whole(monkeypatch) -> None:
     monkeypatch.setattr(db, "session", counted)
     out = h.series(["dab.snr"], hours=1, points=60, now=t0 + 30 * 60)
     pts = out["dab.snr"]["points"]
-    assert len(opened) == 5 and len(pts) == 30 and [p[1] for p in pts] == [float(i) for i in range(30)], (len(opened), pts[:3], len(pts))
+    # (the window's first row found, then 5 chunks of 7)
+    assert len(opened) == 6 and len(pts) == 30 and [p[1] for p in pts] == [float(i) for i in range(30)], (len(opened), pts[:3], len(pts))
+    # ... through the index on the rows' time, not by going through the table from its first row (the sceptic, round Y)
+    monkeypatch.setattr(db, "session", real)
+    q = history_mod.first_row(datetime.now(UTC))
+    sql = str(q.compile(db.engine, compile_kwargs={"literal_binds": True}))
+    with db.engine.connect() as conn:
+        plan = [r[-1] for r in conn.exec_driver_sql("EXPLAIN QUERY PLAN " + sql)]
+    assert any("USING COVERING INDEX ix_metric_at" in p for p in plan), plan
+    assert not any("TEMP B-TREE" in p for p in plan), plan  # (a seek in the index: not each of the window's rows sorted)
+
+
+def test_a_window_read_by_id_misses_no_row_written_before_a_clock_step_back() -> None:
+    """Round Z: the window is read by id from its first row by time; a row written before the clock stepped back (a
+    lower id, a later time) is in it still: the first row is looked for from an hour before the window."""
+    import json as _json
+
+    db = Database(":memory:")
+    h = History(db)
+    t0 = (int(time.time() // 60) - 120) * 60.0  # (the window: an hour from t0)
+    with db.session() as s:
+        for at, v in ((t0 - 600, 100), (t0 + 300, 5), (t0 + 120, 2), (t0 + 180, 3)):  # (the clock back 4 min after the second)
+            s.add(MetricRow(at=datetime.fromtimestamp(at, UTC), data=_json.dumps({"dab.snr": [v, v, v]})))
+        s.commit()
+    vals = [p[1] for p in h.series(["dab.snr"], hours=1, points=60, now=t0 + 3600)["dab.snr"]["points"]]
+    assert sorted(vals) == [2.0, 3.0, 5.0], vals
 
 
 async def test_privileged_chronyc_is_reused_until_forgotten() -> None:

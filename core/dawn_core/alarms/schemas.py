@@ -8,11 +8,13 @@ Repeat = Literal["once", "weekdays", "weekends", "daily", "custom"]
 
 
 class AlarmIn(BaseModel):
-    label: str = "Alarm"
+    # (a label and the days of no more than a clock shows: an alarm's are in every state sent, several times a second,
+    # and days are read at every tick; security review, round Y: labels of 60 KB, and days of 1.9 MB, were taken)
+    label: str = Field("Alarm", max_length=200)
     enabled: bool = True
     time: str = "06:30"
     repeat: Repeat = "weekdays"
-    days: list[int] = Field(default_factory=list)
+    days: list[int] = Field(default_factory=list, max_length=7)
     skip_public_holidays: bool = False
     holiday_region: str | None = None
     holiday_scope: Literal["statewide", "include_regional"] | None = None

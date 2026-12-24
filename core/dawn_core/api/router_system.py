@@ -51,7 +51,7 @@ async def post_restore(request: Request, ctx: DawnContext = Depends(get_ctx)) ->
         # not str(e): pydantic quotes the document it refused, and this clock's PIN has been put into that by then
         raise HTTPException(422, explain(e)) from e
     except Exception as e:  # noqa: BLE001
-        raise HTTPException(422, str(e)) from e
+        raise HTTPException(422, str(e)[:2000]) from e  # (what is said, not a book: security review, round Y)
     return {"ok": True, "restored": counts, "kept": kept}
 
 

@@ -16,6 +16,7 @@ import json
 import logging
 import time
 from collections import deque
+from contextlib import suppress
 from urllib.parse import urlsplit
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
@@ -95,6 +96,7 @@ class WsHub:
         # the last message the page itself sent (monotonic, so a clock step cannot make a live face look absent) (the face pings every 15 s, so a kiosk whose page has frozen can be told
         # from one that is fine: the browser keeps answering protocol pings on a frozen page's behalf)
         self.info: dict[WebSocket, dict] = {}
+        self._closing: set[asyncio.Task] = set()  # (closes of clients too slow: kept until done)
 
     def connections(self) -> list[dict]:
         return [dict(v) for v in self.info.values()]
@@ -108,6 +110,16 @@ class WsHub:
         """A face is connected and its page has spoken within `max_age_s`."""
         now = time.monotonic()
         return any(v.get("role") == "face" and now - v.get("last_seen", 0.0) < max_age_s for v in self.info.values())
+
+    def _close(self, ws: WebSocket) -> None:
+        """A client too slow to take what is sent is closed, not only forgotten: its socket held every state sent to it
+        that it did not read (security review, round Y: 20 such, 619 MiB). The page opens another."""
+        async def close() -> None:
+            with suppress(Exception):
+                await asyncio.wait_for(ws.close(code=1013), timeout=SEND_TIMEOUT_S)
+        task = asyncio.get_running_loop().create_task(close())
+        self._closing.add(task)
+        task.add_done_callback(self._closing.discard)
 
     async def send_face(self, payload: dict) -> int:
         """A one-shot message to the face pages only (the encoder moving through alarm management). In order: one
@@ -131,6 +143,7 @@ class WsHub:
             if not ok:
                 self.clients.discard(ws)
                 self.info.pop(ws, None)
+                self._close(ws)
         return sum(ok for ws, ok in zip(faces, results, strict=True) if ws in own)
 
     async def broadcast(self, payload: dict) -> None:
@@ -153,6 +166,7 @@ class WsHub:
             if not ok:
                 self.clients.discard(ws)
                 self.info.pop(ws, None)
+                self._close(ws)
 
 
 @router.websocket("/ws")

@@ -10,7 +10,7 @@ from sqlmodel import delete, select
 
 from .. import __version__
 from ..config import DawnConfig, policy
-from ..config.loader import tidy_names, tidy_plain
+from ..config.loader import explain, tidy_names, tidy_plain
 from ..context import DawnContext
 from ..db.models import KV, AlarmRow, DabEnsembleRow, DabServiceRow, PresetRow
 
@@ -21,6 +21,8 @@ TABLES = {"alarms": AlarmRow, "presets": PresetRow, "dab_services": DabServiceRo
 # hundreds of services where most are), and refused whole beyond (security review, round X: a backup of 172 KiB with
 # 10,000 alarms kept dawn-core busy for minutes after it was restored, its health unanswered)
 MOST = {"alarms": 100, "presets": 500, "dab_services": 5000, "dab_ensembles": 500, "kv": 1000}
+SHAPE_MOST = max(MOST.values())
+TEXT_MOST = 4096  # characters of any text in it (a stream's address, the longest, is some hundreds)
 
 
 # What stays this clock's own, neither written to a backup nor taken from one: its secrets, and what its microphone
@@ -37,17 +39,21 @@ def make_backup(ctx: DawnContext) -> dict[str, Any]:
     return out
 
 
-def _check_alarm(r: dict[str, Any]) -> None:
-    """An alarm row from a backup must make a valid alarm (time, days, ranges), or the whole restore is refused."""
+def _check_alarm(r: dict[str, Any]) -> dict[str, Any]:
+    """An alarm row from a backup must make a valid alarm (time, days, ranges), or the whole restore is refused. What
+    is stored is what was checked: the row with its alarm's fields as validated (security review, round Y: a row's
+    days, a string of 1.9 MB, was checked as numbers and stored as it came, and read at every tick)."""
     from ..alarms.schemas import AlarmIn
 
     fields = {k: r[k] for k in AlarmIn.model_fields if k in r and k != "days"}
     days = r.get("days")
     fields["days"] = [int(x) for x in str(days).split(",") if x.strip()] if isinstance(days, str) else (days or [])
     try:
-        AlarmIn.model_validate(fields)
+        alarm = AlarmIn.model_validate(fields)
     except ValueError as e:
-        raise ValueError(f"alarm {r.get('label', r.get('id'))!r} in the backup is not valid: {e}") from e
+        # (what is wrong, not the input: the first 20 things; the sceptic, round Y)
+        raise ValueError(f"alarm {str(r.get('label', r.get('id')))[:60]!r} in the backup is not valid: {explain(e)}") from e
+    return {**r, **alarm.model_dump(exclude={"days"}), "days": ",".join(map(str, alarm.days))}
 
 
 async def restore_backup(ctx: DawnContext, doc: dict[str, Any], *, kept: list[str] | None = None) -> dict[str, int]:
@@ -55,18 +61,32 @@ async def restore_backup(ctx: DawnContext, doc: dict[str, Any], *, kept: list[st
     back. `kept` (a list to fill in) receives the settings of this clock that the backup did not replace."""
     if doc.get("dawn_backup") != 1:
         raise ValueError("not a Dawn backup document")
+    # (before anything in it is looked at: each item of a list is, and a list of a million made a million errors)
+    for name, most in MOST.items():
+        rows = (doc.get("db") or {}).get(name)
+        if isinstance(rows, list | dict) and len(rows) > most:
+            raise ValueError(f"the backup holds more {name.replace('_', ' ')} than a clock keeps ({most} at most)")
+    # and no list or mapping anywhere in it longer than the longest of those: each item of a list is checked, and a
+    # million made a million errors and 1.1 GB (the sceptic, round Y)
+    stack: list[Any] = [doc]
+    while stack:
+        v = stack.pop()
+        if isinstance(v, list | dict):
+            if len(v) > SHAPE_MOST:
+                raise ValueError(f"the backup holds a list of more than {SHAPE_MOST} things, which no backup of Dawn's has")
+            stack.extend(v.values() if isinstance(v, dict) else v)
+            if isinstance(v, dict):
+                stack.extend(v.keys())
+        elif isinstance(v, str) and len(v) > TEXT_MOST:  # (a station's name of 1.9 MB was taken: security review, round Y)
+            raise ValueError(f"the backup holds a text of more than {TEXT_MOST} characters, which no backup of Dawn's has")
     cfg_doc = doc.get("config") or {}
     if isinstance(cfg_doc, dict):
         tidy_names(cfg_doc, "backup")  # a backup from before the name rule is restored, not refused
         tidy_plain(cfg_doc, "backup")  # ...and so is one from before decoder arguments and the branch had to be plain
         cfg_doc = policy.own_pin(ctx.config, cfg_doc)  # a backup carries no PIN: this clock keeps the one it has
     cfg = DawnConfig.model_validate(cfg_doc)
-    for name, most in MOST.items():
-        rows = (doc.get("db") or {}).get(name)
-        if isinstance(rows, list | dict) and len(rows) > most:
-            raise ValueError(f"the backup holds more {name.replace('_', ' ')} than a clock keeps ({most} at most)")
-    for r in doc.get("db", {}).get("alarms") or []:
-        _check_alarm(dict(r))
+    if isinstance(doc.get("db"), dict) and isinstance(doc["db"].get("alarms"), list):
+        doc["db"]["alarms"] = [_check_alarm(dict(r)) for r in doc["db"]["alarms"]]
     counts: dict[str, int] = {}
     with ctx.db.session() as s:
         for name, model in TABLES.items():

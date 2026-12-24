@@ -33,10 +33,11 @@ async def test_a_body_larger_than_a_route_takes_is_refused_before_it_is_read(tmp
             assert r.status_code == 413 and r.text == "a request here may send 64 KiB at most", r.text
             assert r.headers.get("x-content-type-options") == "nosniff"  # (as every answer: the security headers)
             assert read == [] and len((await c.get("/api/alarms")).json()) == alarms
-            # one just as large as may be: taken
-            label = "x" * (limits.BODY_MAX - len('{"label":"","time":"07:15"}'))
-            r = await c.post("/api/alarms", content=f'{{"label":"{label}","time":"07:15"}}', headers={"Content-Type": "application/json"})
-            assert r.status_code == 201, r.text
+            # one just as large as may be: taken (a label is 200 characters at most: the rest is room, as JSON has it)
+            doc = '{"label":"Work","time":"07:15"}'
+            body = doc + " " * (limits.BODY_MAX - len(doc))
+            r = await c.post("/api/alarms", content=body, headers={"Content-Type": "application/json"})
+            assert r.status_code == 201 and len(body) == limits.BODY_MAX, r.text
             # a backup may be larger, 2 MiB just as it may be (what is said of one that is not a backup is not about its
             # size), and not a byte more (the sceptic, round W: the restore's own limit was pinned by no test)
             most = limits.BODY_MAX_FOR["/api/system/restore"]
@@ -96,9 +97,11 @@ def test_dawn_cores_server_bounds_a_head_and_a_websocket_message_and_lets_idle_c
     from websockets.sync.client import connect
 
     from dawn_core.__main__ import serve_options
+    from dawn_core.api.serve import DawnH11Protocol, DawnWebSocketProtocol
 
     o = serve_options("127.0.0.1", 0)
-    assert o["http"] == "h11" and o["ws_max_size"] == 64 * 1024 and o["ws_per_message_deflate"] is False and "limit_concurrency" not in o, o
+    assert o["http"] is DawnH11Protocol and o["ws"] is DawnWebSocketProtocol and o["ws_max_size"] == 64 * 1024, o
+    assert o["ws_per_message_deflate"] is False and "limit_concurrency" not in o, o
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
@@ -133,7 +136,7 @@ def test_dawn_cores_server_bounds_a_head_and_a_websocket_message_and_lets_idle_c
         answer = ask(big)
         assert answer == b"" or answer.startswith(b"HTTP/1.1 4"), answer[:80]
         # a WebSocket message past 64 KiB closes the socket (1009); one under it is read
-        with connect(f"ws://127.0.0.1:{port}/ws", additional_headers={"Origin": f"http://127.0.0.1:{port}"}, open_timeout=10) as ws:
+        with connect(f"ws://127.0.0.1:{port}/ws", additional_headers={"Origin": f"http://127.0.0.1:{port}"}, open_timeout=10, proxy=None) as ws:
             ws.recv(timeout=10)  # (the state, sent first)
             ws.send('{"type": "ping"}')
             assert "pong" in ws.recv(timeout=10)
@@ -201,8 +204,19 @@ async def test_what_one_request_makes_dawn_core_do_or_answer_is_bounded(tmp_conf
             assert (await c.post("/api/system/restore", json=backup)).status_code == 200
             r = await c.post("/api/alarms", json={"label": "one more", "time": "07:00"})
             assert r.status_code == 409 and f"Dawn keeps {MAX_ALARMS} alarms at most" in r.text, r.text
-            # what was wrong: the first 20 things, by where and what, and how many more; not the input
+            # presets: as many as a restore takes, so a backup of a clock is never one its restore refuses (round Y)
+            from dawn_core.db.models import PresetRow
+            with app.state.ctx.db.session() as s:
+                for i in range(MOST["presets"]):
+                    s.add(PresetRow(label=f"p{i}", source="chime:gentle_bell", position=i))
+                s.commit()
+            r = await c.post("/api/presets", json={"label": "one more", "source": "chime:gentle_bell"})
+            assert r.status_code == 409 and f"Dawn keeps {MOST['presets']} presets at most" in r.text, r.text
+            # what was wrong: the first 20 things, by where and what, and how many more; not the input (a list with no
+            # bound of its own: an alarm's days are 7 at most, and said so in one)
             r = await c.post("/api/alarms", json={"label": "x", "time": "07:00", "days": [{}] * 3000})
+            assert r.status_code == 422 and len(r.json()["detail"]) == 1 and "at most 7" in r.text, r.text
+            r = await c.put("/api/presets/order", json={"ids": [{}] * 3000})
             body = r.json()
             assert r.status_code == 422 and len(body["detail"]) == 20 and body["more"] >= 2980, (r.status_code, str(body)[:200])
             assert all(set(d) <= {"loc", "msg", "type"} for d in body["detail"]) and len(r.content) < 8 * 1024, len(r.content)
@@ -215,3 +229,411 @@ async def test_what_one_request_makes_dawn_core_do_or_answer_is_bounded(tmp_conf
         for p in range(20, 40):
             await d.series(["dab.snr"], 24, p)
         assert len(d._series_cache) <= 4, len(d._series_cache)
+
+
+async def test_backups_are_read_two_at_a_time_and_small_bodies_never_wait(tmp_config: Path, monkeypatch) -> None:
+    """The sceptic, round Y: with no limit on connections, 300 restores held open one byte short made dawn-core hold
+    760 MiB. Bodies larger than any other route takes (a backup) are read two at a time; a third is answered 503 at
+    once; a small body is never held back by them."""
+    import asyncio
+
+    app = create_app(ConfigManager(tmp_config, poll_s=10))
+    async with app.router.lifespan_context(app):
+        held = asyncio.Event()
+        released = asyncio.Event()
+
+        async def hold(scope, receive, send):  # (an app that reads nothing and waits, as a slow upload keeps a request)
+            held.set()
+            await released.wait()
+            await send({"type": "http.response.start", "status": 204, "headers": []})
+            await send({"type": "http.response.body", "body": b""})
+
+        mw = limits.BodyLimit(hold)
+        big = limits.BODY_MAX + 1
+
+        async def call(length: int) -> int:
+            out: list[int] = []
+
+            async def receive():
+                return {"type": "http.request", "body": b"", "more_body": False}
+
+            async def send(m):
+                if m["type"] == "http.response.start":
+                    out.append(m["status"])
+            scope = {"type": "http", "path": "/api/system/restore", "headers": [(b"content-length", str(length).encode())]}
+            await mw(scope, receive, send)
+            return out[0]
+
+        first = asyncio.create_task(call(big))
+        second = asyncio.create_task(call(big))
+        await asyncio.sleep(0.05)
+        assert mw.big == 2
+        assert await asyncio.wait_for(call(big), 2) == 503  # (a third backup, at once)
+        released.set()  # (the small one goes straight through: the app answers it)
+        assert await asyncio.wait_for(call(100), 2) == 204
+        assert await first == 204 and await second == 204 and mw.big == 0
+
+
+async def test_what_is_wrong_is_named_twenty_times_at_most_everywhere(tmp_config: Path) -> None:
+    """The sceptic, round Y: the settings (PATCH /api/config) and the restore named every error: 64 KiB of settings,
+    32,000 errors and 3 MiB; a restore with a million wrong values, 61 MB and 1.1 GB. The first 20, and how many more;
+    and a restore with a list longer than any backup's is refused before anything in it is looked at."""
+    app = create_app(ConfigManager(tmp_config, poll_s=10))
+    async with app.router.lifespan_context(app):
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test", headers={"X-Dawn-Client": "1"}) as c:
+            r = await c.patch("/api/config", json={"holidays": {"extra_dates": list(range(10_000))}})
+            assert r.status_code == 422 and len(r.content) < 16 * 1024, (r.status_code, len(r.content))
+            detail = r.json()["detail"]
+            assert len(detail) == 21 and detail[-1]["msg"].startswith("and ") and detail[-1]["msg"].endswith(" more"), detail[-1]
+            backup = (await c.get("/api/system/backup")).json()
+            backup["config"].setdefault("holidays", {})["extra_dates"] = list(range(3000))
+            r = await c.post("/api/system/restore", json=backup)
+            assert r.status_code == 422 and len(r.content) < 8 * 1024 and "more" in r.text, (r.status_code, r.text[:300])
+            backup["config"]["holidays"]["extra_dates"] = list(range(6000))
+            r = await c.post("/api/system/restore", json=backup)
+            assert r.status_code == 422 and "a list of more than 5000 things" in r.text, r.text[:300]
+            del backup["config"]["holidays"]["extra_dates"]
+            backup["config"]["k" * 5000] = 1  # (a name is a text too)
+            r = await c.post("/api/system/restore", json=backup)
+            assert r.status_code == 422 and "a text of more than 4096 characters" in r.text, r.text[:300]
+            del backup["config"]["k" * 5000]
+            backup["db"]["alarms"] = [{"label": "bad", "time": "07:00", "days": [{}] * 500}]
+            r = await c.post("/api/system/restore", json=backup)
+            assert r.status_code == 422 and "days: List should have at most 7 items" in r.text and len(r.content) < 8 * 1024, (r.status_code, r.text[:300])
+            # what is stored is what was checked: days given as a long string of weekdays are stored as the days they
+            # are, and a text longer than any backup's is refused (security review, round Y)
+            backup["db"]["alarms"] = [{"label": "ok", "time": "07:00", "repeat": "custom", "days": "1,2,3"}]
+            assert (await c.post("/api/system/restore", json=backup)).status_code == 200
+            backup["db"]["alarms"] = [{"label": "long", "time": "07:00", "repeat": "custom", "days": ",".join(["1"] * 3000)}]
+            r = await c.post("/api/system/restore", json=backup)
+            assert r.status_code == 422 and "a text of more than 4096 characters" in r.text, r.text[:300]
+            backup["db"]["alarms"] = [{"label": "dup", "time": "07:00", "repeat": "custom", "days": "1,1,1,1,1,1,1,1"}]
+            assert (await c.post("/api/system/restore", json=backup)).status_code == 422
+            backup["db"]["alarms"] = [{"label": "as checked", "time": "7:5", "repeat": "custom", "days": [3, 1]}]
+            assert (await c.post("/api/system/restore", json=backup)).status_code == 200
+            [stored] = (await c.get("/api/alarms")).json()
+            assert stored["time"] == "07:05" and stored["days"] == [1, 3], stored
+            backup["db"]["alarms"] = [{"label": "x" * 201, "time": "07:00"}]
+            assert (await c.post("/api/system/restore", json=backup)).status_code == 422
+            # what the restore says when something else in it is wrong: 2,000 characters at most
+            from dawn_core.api import router_system
+
+            async def wordy(*a, **k):
+                raise ValueError("wrong " * 5000)
+            real = router_system.backup.restore_backup
+            router_system.backup.restore_backup = wordy
+            try:
+                r = await c.post("/api/system/restore", json=backup)
+            finally:
+                router_system.backup.restore_backup = real
+            assert r.status_code == 422 and len(r.json()["detail"]) == 2000, (r.status_code, len(r.text))
+            # and an alarm's label, a preset's and its source as long as a clock shows
+            assert (await c.post("/api/alarms", json={"label": "x" * 201, "time": "07:00"})).status_code == 422
+            assert (await c.post("/api/alarms", json={"label": "x" * 200, "time": "07:00"})).status_code == 201
+            assert (await c.post("/api/presets", json={"label": "x" * 201, "source": "chime:gentle_bell"})).status_code == 422
+            assert (await c.post("/api/presets", json={"label": "p", "source": "x" * 2049})).status_code == 422
+
+
+def test_dawn_cores_keepalives_need_no_new_file_and_it_has_files_to_spare(tmp_path: Path, monkeypatch) -> None:
+    """The sceptic, round Y: with connections holding all of systemd's 1024 files, each keepalive opened a socket of its
+    own, found no file, and systemd's watchdog killed dawn-core every minute. The socket is opened once; the unit gives
+    dawn-core more files."""
+    import socket
+
+    from dawn_core.system import sysinfo
+
+    path = tmp_path / "notify"
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+    srv.bind(str(path))
+    srv.settimeout(2)
+    monkeypatch.setenv("NOTIFY_SOCKET", str(path))
+    monkeypatch.setattr(sysinfo, "_notify", None)
+    opened = []
+    real = socket.socket
+    monkeypatch.setattr(sysinfo.socket, "socket", lambda *a, **k: (opened.append(1), real(*a, **k))[1])
+    try:
+        for _ in range(3):
+            sysinfo.sd_notify("WATCHDOG=1")
+        assert [srv.recv(64) for _ in range(3)] == [b"WATCHDOG=1"] * 3 and len(opened) == 1, opened
+    finally:
+        srv.close()
+        if sysinfo._notify is not None:
+            sysinfo._notify.close()
+            monkeypatch.setattr(sysinfo, "_notify", None)
+    unit = (Path(__file__).resolve().parents[2] / "deploy" / "systemd" / "dawn-core.service").read_text()
+    assert "\nLimitNOFILE=16384\n" in unit
+
+
+async def test_the_history_cache_lets_an_answer_go_once_it_is_20_s_old(tmp_config: Path, monkeypatch) -> None:
+    """The sceptic, round Y: an answer was let go only when another came, so up to 4 stayed however long nobody asked."""
+    from dawn_core.diagnostics import service as diag_service
+    from dawn_core.diagnostics.service import DiagnosticsService
+
+    app = create_app(ConfigManager(tmp_config, poll_s=10))
+    async with app.router.lifespan_context(app):
+        d = app.state.ctx.registry.get(DiagnosticsService)
+        monkeypatch.setattr(d.history, "series", lambda keys, hours, points: {"points": points})
+        clock = [1000.0]
+        monkeypatch.setattr(diag_service.time, "monotonic", lambda: clock[0])
+        for p in (20, 21, 22):
+            await d.series(["dab.snr"], 24, p)
+        assert len(d._series_cache) == 3
+        clock[0] += 25
+        await d.series(["dab.snr"], 24, 20)  # (asked again, past 20 s: read again, the others let go)
+        assert list(d._series_cache) == [(("dab.snr",), 24, 20)], list(d._series_cache)
+
+
+def test_this_uvicorn_has_what_the_limits_on_connections_build_on_and_another_is_served_all_the_same(monkeypatch, caplog) -> None:
+    """Round Z: the limits subclass uvicorn's own protocol, and pip installs the newest uvicorn. On this one they are
+    used; on one laid out otherwise dawn-core is served as uvicorn serves, and the journal says why."""
+    import logging
+
+    from dawn_core.__main__ import serve_options
+    from dawn_core.api import serve
+
+    assert serve.usable() is None, serve.usable()
+    with monkeypatch.context() as m:  # (one with none of it: said what)
+        m.setattr(serve, "H11Protocol", type("Another", (), {"__init__": lambda self: None, "connection_made": lambda self, t: None}))
+        assert "handle_events" in (serve.usable() or "") and "self.cycle" in (serve.usable() or ""), serve.usable()
+    monkeypatch.setattr(serve, "usable", lambda: "its h11 protocol has no handle_events")
+    caplog.set_level(logging.WARNING, logger="dawn.serve")
+    o = serve_options("127.0.0.1", 0)
+    assert o["http"] == "h11" and o["ws"] == "auto", o
+    assert any("served without its limits on connections" in r.getMessage() and "handle_events" in r.getMessage() for r in caplog.records)
+
+
+def test_some_connections_from_each_address_and_all_others_together(monkeypatch) -> None:
+    """Round Z: PER_ADDRESS from one address, OTHERS from all but this machine together; this machine's never counted."""
+    from dawn_core.api import serve
+
+    monkeypatch.setattr(serve, "_open", {})
+    monkeypatch.setattr(serve, "PER_ADDRESS", 2)
+    monkeypatch.setattr(serve, "OTHERS", 3)
+    assert [serve._take("a"), serve._take("a"), serve._take("a")] == [True, True, False]
+    assert [serve._take("b"), serve._take("c")] == [True, False]  # (3 from all others: a, a, b)
+    assert all(serve._take(None) for _ in range(10))
+    serve._give_back("a")
+    assert serve._take("c") and serve._open == {"a": 1, "b": 1, "c": 1}
+    for k in ("a", "b", "c", "c", None):
+        serve._give_back(k)
+    assert serve._open == {}
+
+
+def test_what_a_connection_is_counted_under() -> None:
+    """Security review, round Y: some connections at once from each address (a /64 for IPv6, where a device has many);
+    this machine's never counted (the face, dawn-update)."""
+    from dawn_core.api.serve import address_key
+
+    assert [address_key(c) for c in (("127.0.0.1", 5), ("::1", 5), ("::ffff:127.0.0.1", 5))] == [None, None, None]
+    assert address_key(("192.168.1.5", 5)) == "192.168.1.5" and address_key(("::ffff:192.168.1.5", 5)) == "192.168.1.5"
+    assert address_key(("2001:db8::1", 5)) == address_key(("2001:db8::ffff", 5)) == "2001:db8::/64"
+    assert address_key(None) == address_key(("not an address", 5)) == "unknown"
+
+
+def test_dawn_cores_server_takes_some_connections_from_each_address_and_a_request_in_time(tmp_config: Path, monkeypatch, caplog) -> None:
+    """Security review and the sceptic, round Y: with no limit on connections, about a thousand held by another device
+    took all of dawn-core's files (the face's stop button, the health check and the watchdog's keepalives failed), and
+    held uploads its memory. Some at once from each address, a request (or none) in time, and this machine's never
+    refused: here PER_ADDRESS 4 and REQUEST_S 1 s, from this machine's address on the network and from loopback."""
+    import logging
+    import socket
+    import threading
+    import time
+
+    import pytest as _pytest
+    import uvicorn
+
+    from dawn_core.__main__ import serve_options
+    from dawn_core.api import serve
+
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as u:
+        try:
+            u.connect(("192.0.2.1", 9))  # (no packet is sent: the address this machine would use)
+            here = u.getsockname()[0]
+        except OSError:
+            here = ""
+    if not here or here.startswith("127."):
+        _pytest.skip("no address on a network here to connect from")
+    monkeypatch.setattr(serve, "PER_ADDRESS", 4)
+    monkeypatch.setattr(serve, "REQUEST_S", 1.0)
+    monkeypatch.setattr(serve, "_refused", serve._Tally("refused"))
+    caplog.set_level(logging.WARNING, logger="dawn.serve")
+    with socket.socket() as probe:
+        probe.bind(("0.0.0.0", 0))
+        port = probe.getsockname()[1]
+    app = create_app(ConfigManager(tmp_config, poll_s=10))
+
+    async def slow() -> dict:  # (a request all here whose answer takes longer than REQUEST_S: answered)
+        import asyncio
+
+        await asyncio.sleep(1.6)
+        return {"ok": True}
+    app.add_api_route("/api/slow-for-the-test", slow)
+    app.router.routes.insert(0, app.router.routes.pop())  # (before the pages' catch-all)
+    seen: list[str] = []  # (requests that reached the app at all)
+
+    async def counted(scope, receive, send):
+        if scope["type"] == "http":
+            seen.append(scope.get("path"))
+        await app(scope, receive, send)
+    server = uvicorn.Server(uvicorn.Config(counted, **serve_options("0.0.0.0", port)))
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+
+    def closed(c: socket.socket, within: float) -> bool:
+        c.settimeout(within)
+        try:
+            return c.recv(1) == b""
+        except (TimeoutError, OSError) as e:
+            return not isinstance(e, TimeoutError)
+
+    def health(host: str) -> bytes:
+        with socket.create_connection((host, port), timeout=10) as c:
+            c.sendall(b"GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+            return c.recv(64)
+
+    held: list[socket.socket] = []
+    try:
+        for _ in range(200):
+            if server.started:
+                break
+            time.sleep(0.05)
+        assert server.started
+        held = [socket.create_connection((here, port), timeout=10) for _ in range(4)]
+        time.sleep(0.1)
+        fifth = socket.create_connection((here, port), timeout=10)
+        assert closed(fifth, 0.5), "a fifth from one address was let in"
+        fifth.close()
+        # (and what is refused is said once in so long, not once for each: 147,000 lines in 75 s, round Z)
+        for _ in range(30):
+            socket.create_connection((here, port), timeout=10).close()
+        time.sleep(0.3)
+        said = [r for r in caplog.records if r.name == "dawn.serve" and "refused" in r.getMessage()]
+        assert len(said) == 1 and said[0].getMessage().startswith("1 connection(s) refused"), [r.getMessage() for r in said]
+        assert health("127.0.0.1").startswith(b"HTTP/1.1 200")  # (this machine: never counted)
+        # what sends nothing, or a head that trickles, is closed once REQUEST_S has gone by
+        held[0].sendall(b"GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\n")
+        assert all(closed(c, 3) for c in held), "a connection with no whole request was kept"
+        # and with them gone, that address is let in again
+        assert health(here).startswith(b"HTTP/1.1 200")
+        with socket.create_connection((here, port), timeout=10) as c:
+            c.sendall(b"GET /api/slow-for-the-test HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+            assert c.recv(64).startswith(b"HTTP/1.1 200")
+        # after an answer, the next request on the connection must come in time too (a head trickled after it: closed)
+        with socket.create_connection((here, port), timeout=10) as c:
+            c.sendall(b"GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            assert c.recv(4096).startswith(b"HTTP/1.1 200")
+            c.sendall(b"GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\n")
+            t = time.monotonic()
+            assert closed(c, 4) and time.monotonic() - t < 3, "a trickled head after an answer was kept"
+        # a WebSocket from it keeps its place while open, and gives it back when it ends
+        from websockets.sync.client import connect
+
+        for _ in range(6):
+            with connect(f"ws://{here}:{port}/ws", additional_headers={"Origin": f"http://{here}:{port}"}, open_timeout=10, proxy=None) as ws:
+                ws.recv(timeout=10)
+                assert serve._open.get(here) == 1, serve._open
+        for _ in range(50):
+            if not serve._open.get(here):
+                break
+            time.sleep(0.05)
+        assert not serve._open.get(here), serve._open
+        # a head of more headers than a request may have is refused as it comes, before it is parsed (round Z), and so
+        # is one larger than 16 KiB that arrives whole; one just within is answered
+        before = len(seen)
+        with socket.create_connection((here, port), timeout=10) as c:
+            c.sendall(b"GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\n" + b"".join(b"x%d: 1\r\n" % i for i in range(serve.HEAD_LINES_MOST - 2)) + b"\r\n")
+            assert c.recv(4096).startswith(b"HTTP/1.1 431"), "a head of 101 lines of headers was taken"
+        with socket.create_connection((here, port), timeout=10) as c:
+            c.sendall(b"GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\nx-big: " + b"y" * serve.HEAD_MOST + b"\r\n\r\n")
+            assert c.recv(4096).startswith(b"HTTP/1.1 431")
+        assert len(seen) == before, seen[before:]  # (neither became a request: refused before h11 parsed them)
+        with socket.create_connection((here, port), timeout=10) as c:  # (99 headers and Host, in pieces: taken)
+            head = b"GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n" + b"".join(b"x%d: 1\r\n" % i for i in range(98)) + b"\r\n"
+            for i in range(0, len(head), 7):
+                c.sendall(head[i:i + 7])
+            assert c.recv(64).startswith(b"HTTP/1.1 200")
+        with socket.create_connection((here, port), timeout=10) as c:  # (a head's end split between two reads is found:
+            # the next head on the connection is counted from nothing)
+            head = b"GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\n" + b"".join(b"x%d: 1\r\n" % i for i in range(98)) + b"\r\n"
+            c.sendall(head[:-2])
+            time.sleep(0.2)
+            c.sendall(head[-2:])
+            assert c.recv(4096).startswith(b"HTTP/1.1 200")
+            c.sendall(b"GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+            assert c.recv(64).startswith(b"HTTP/1.1 200")
+        with socket.create_connection((here, port), timeout=10) as c:  # (and a body that comes after its head is no head:
+            # the sign-in's answer waits for it)
+            body = b'{\n' + b'"a": 1,\n' * 199 + b'"pin": ""\n}'  # (201 lines, none blank: as a head, one too long)
+            c.sendall(b"POST /api/auth/login HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Dawn-Client: 1\r\nConnection: close\r\n"
+                      b"Content-Type: application/json\r\nContent-Length: %d\r\n\r\n" % len(body))
+            time.sleep(0.2)
+            c.sendall(body)
+            assert c.recv(64).startswith(b"HTTP/1.1 200")
+    finally:
+        for c in held:
+            c.close()
+        server.should_exit = True
+        thread.join(15)
+
+
+
+async def test_a_websocket_client_too_slow_to_take_the_state_is_closed(monkeypatch) -> None:
+    """Security review, round Y: a client whose send timed out was forgotten but left open, and its socket held every
+    state sent to it (20 such: 619 MiB). It is closed (1013), and the others are sent to as before."""
+    import asyncio
+
+    from dawn_core.api import ws as ws_mod
+
+    monkeypatch.setattr(ws_mod, "SEND_TIMEOUT_S", 0.2)
+    closed: list[int] = []
+
+    class Stuck:
+        async def send_text(self, msg: str) -> None:
+            await asyncio.sleep(10)
+
+        async def close(self, code: int = 1000) -> None:
+            closed.append(code)
+
+    class Fine:
+        sent: list[str] = []
+
+        async def send_text(self, msg: str) -> None:
+            self.sent.append(msg)
+
+        async def close(self, code: int = 1000) -> None:
+            closed.append(-1)
+
+    hub = ws_mod.WsHub()
+    stuck, fine = Stuck(), Fine()
+    hub.clients.update({stuck, fine})  # type: ignore[arg-type]
+    hub.info[stuck] = {"role": "phone"}  # type: ignore[index]
+    hub.info[fine] = {"role": "face"}  # type: ignore[index]
+    await hub.broadcast({"x": 1})
+    await asyncio.sleep(0.1)
+    assert closed == [1013] and stuck not in hub.clients and fine in hub.clients and len(fine.sent) == 1, (closed, hub.clients)
+
+
+async def test_a_head_that_arrives_whole_is_held_to_what_one_in_pieces_is(tmp_config: Path) -> None:
+    """Security review, round Y: uvicorn bounds a head that arrives in pieces (16 KiB) but not one that arrives whole: a
+    head of 60 KB, thousands of tiny headers, took some 2 MiB while its request (the PIN's sign-in) was held. More than
+    HEADERS_MOST headers or HEAD_MAX of them: 431 at once, as a WebSocket is refused before it is taken."""
+    app = create_app(ConfigManager(tmp_config, poll_s=10))
+    async with app.router.lifespan_context(app):
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test", headers={"X-Dawn-Client": "1"}) as c:
+            assert (await c.get("/api/health", headers={f"x-{i}": "1" for i in range(limits.HEADERS_MOST - 10)})).status_code == 200
+            r = await c.post("/api/auth/login", json={"pin": "1"}, headers={f"x-{i}": "1" for i in range(limits.HEADERS_MOST + 1)})
+            assert r.status_code == 431 and "100 headers" in r.text, (r.status_code, r.text)
+            r = await c.get("/api/health", headers={"x-big": "y" * limits.HEAD_MAX})
+            assert r.status_code == 431, r.status_code
+
+    sent: list[dict] = []
+
+    async def app_ws(scope, receive, send):  # (never reached)
+        raise AssertionError("a WebSocket with too large a head was taken")
+
+    async def send(m):
+        sent.append(m)
+    scope = {"type": "websocket", "path": "/ws", "headers": [(b"x-%d" % i, b"1") for i in range(limits.HEADERS_MOST + 1)]}
+    await limits.BodyLimit(app_ws)(scope, None, send)  # type: ignore[arg-type]
+    assert sent == [{"type": "websocket.close", "code": 1009}], sent

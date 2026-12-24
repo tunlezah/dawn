@@ -184,14 +184,22 @@ class Database:
         self.mode = "memory"
 
     def _run_on_copy(self, work_dir: Path) -> Path:
-        """The copy (_working_copy) checked to be Dawn's, and opened as the database."""
+        """The copy (_working_copy) checked to be Dawn's, and opened as the database. One that cannot be is not left in
+        memory (the sceptic, round Y: a card's copy of 23 MiB that was not Dawn's stayed in /run, and was made again at
+        every restart)."""
         work, bound = self._working_copy(work_dir)
-        c = sqlite3.connect(work)  # a copy that opens and is not Dawn's is not taken
         try:
-            c.execute("SELECT 1 FROM kv, alarm, preset LIMIT 0").fetchall()
-        finally:
-            c.close()
-        self.engine = self._open(f"sqlite:///{work}", create=True, max_bytes=bound)
+            c = sqlite3.connect(work)  # a copy that opens and is not Dawn's is not taken
+            try:
+                c.execute("SELECT 1 FROM kv, alarm, preset LIMIT 0").fetchall()
+            finally:
+                c.close()
+            self.engine = self._open(f"sqlite:///{work}", create=True, max_bytes=bound)
+        except BaseException:
+            for f in work_dir.iterdir():
+                if f.name.startswith("dawn.db") or f.name == "copied-from.json":
+                    f.unlink(missing_ok=True)
+            raise
         return work
 
     def _working_copy(self, work_dir: Path) -> tuple[Path, int]:

@@ -52,6 +52,12 @@ FRACTIONS = {k for k in METRICS if k.rsplit(".", 1)[1] in ("sync", "synced", "on
 HISTORY_CHUNK = 2000  # rows read at a time by series (a minute's row is some hundreds of bytes)
 
 
+def first_row(since: datetime) -> Any:
+    """The id of the first row of a window that begins at `since`, through the index on the rows' time (History.series),
+    from an hour before it."""
+    return select(MetricRow.id).where(MetricRow.at >= since - timedelta(hours=1)).order_by(MetricRow.at).limit(1)  # type: ignore[arg-type,operator]
+
+
 class History:
     def __init__(self, db: Database):
         self.db = db
@@ -128,8 +134,14 @@ class History:
         # read in chunks, each whole before it is folded and the next is asked for: memory stays at a chunk and the
         # answer, and no read holds the database long, which a change waits for while Dawn's data disk is away (the
         # sceptic, round X: one read of 31 days held some 50 MiB, the rows fetched whole however the loop was written)
-        since, last = datetime.fromtimestamp(start, UTC), 0
-        while True:
+        since = datetime.fromtimestamp(start, UTC)
+        # the window's first row found through the index on its time, from an hour before it (rows are written in time
+        # order, but a clock set back makes a few out of it): chunks are read by id from there, not from the table's
+        # first row (the sceptic, round Y: every read went through all 31 days' rows)
+        with self.db.session() as s:
+            first = s.exec(first_row(since)).first()
+        last = (first - 1) if first is not None else None
+        while last is not None:
             q = (select(MetricRow.id, MetricRow.at, MetricRow.data).where(MetricRow.at >= since, MetricRow.id > last)  # type: ignore[arg-type,operator]
                  .order_by(MetricRow.id).limit(HISTORY_CHUNK))  # type: ignore[arg-type]
             with self.db.session() as s:

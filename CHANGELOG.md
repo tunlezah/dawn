@@ -79,9 +79,9 @@ end it still restarts Dawn's services and the ones around them, as every run did
   not. A disk mounted somewhere else (the very device, not a FUSE mount that names it) is said to be so, with the
   `umount --all-targets` of the device that lets the run go on (e2fsck stopped at it, and the run said boot would not
   mount it). When a run copies the SD card's copy onto a disk after the data had moved off the card (a line names a
-  disk for it, or did, or the note the first move leaves on the card says so), it says that copy is as old as that
-  day, and that a backup saved since is the newer data; or, when Dawn has run on that copy since (its line taken
-  out), what is in it and what is not. The directory on the SD card is the `dawn` user's before the partition is
+  disk for it, or did, or the note the first move leaves on the card says so), it says that copy is as Dawn last left
+  it there (dated), what is not in it, and how to put the newer data in its place: the old disk's line back, a
+  reboot, the new disk erased (named by its UUID), and the run again; or a backup saved since. The directory on the SD card is the `dawn` user's before the partition is
   mounted over it.
 - **Dawn's data comes along onto a partition or an image of its own**: what is in `/var/lib/dawn` (alarms, settings,
   stations) is copied onto it before `/var/lib/dawn` is mounted from it, with Dawn's services stopped meanwhile and
@@ -99,7 +99,7 @@ end it still restarts Dawn's services and the ones around them, as every run did
   Dawn's, before Dawn is stopped or anything on it is changed. `--data-image-mb` makes the image under another name
   and gives it its own only once the copy is complete.
 - **Moving Dawn's data to another partition**: `--data-device` naming another partition than the one in use copies
-  the data from the one in use (the copy on the SD card under it is as old as the first move), then puts the new
+  the data from the one in use (the copy on the SD card under it is as Dawn last left it there), then puts the new
   partition's line in the place of the old one in `/etc/fstab`, the file before kept as `/etc/fstab.dawn-bak`.
   Should the new one not mount, the old one is mounted again and `/etc/fstab` put back. A move cut off in between
   (`kill -9`, the power) leaves `/etc/fstab` naming the old one or the new one, and each holds a whole copy: a boot
@@ -248,12 +248,22 @@ A review of this release looked at what the `dawn` user (the web server's accoun
 value in `config.yaml` could make the root-run installer and updater do. What it found is fixed here:
 - **A request to dawn-core may send 64 KiB at most** (a backup to restore, 2 MiB, read only once it can be
   restored), and must say its length: a larger one is refused (413) before anything reads it, one sent in chunks too
-  (411); a request's head of some hundreds of KiB is refused, and a WebSocket message may hold 64 KiB (not
-  compressed). There is no limit on connections at once: idle ones held open by another device would shut out the
-  face's stop button, its page and every phone. A restore takes 100 alarms, 500 presets, 5,000 DAB services, 500
+  (411); a request's head may hold 100 headers and 16 KiB, refused as it comes, before it is parsed (431; 150
+  sign-ins with 3,969 headers each, held, took 237 MiB), and a WebSocket message 64 KiB (not compressed). Connections: 16 at once from one address (a /64 for
+  IPv6) and 256 from all others together, none from the clock itself (the face, dawn-update) ever counted or refused,
+  and a request must arrive within 30 s; what is refused is said in the journal once a minute (no limit on all of
+  them at once: 31 held by another device had the face's stop button, its page and every phone answered 503; a
+  thousand took all of dawn-core's files, and the watchdog killed it). Backups are read two at a time (300 uploads
+  held open, one byte short, made dawn-core hold 760 MiB); dawn-core may hold 16,384 files, and its watchdog's
+  keepalives need none of their own. An alarm's label and a preset's are 200 characters at most, a preset's source
+  2,048, an alarm's days 7; and a WebSocket client too slow to take the state is closed. A restore takes 100 alarms,
+  500 presets, 5,000 DAB services, 500
   ensembles and 1,000 settings at most (one of 172 KiB with 10,000 alarms kept dawn-core busy for minutes, its health
-  unanswered), and Dawn keeps 100 alarms at most; an answer to a request that was not right names the first 20 things
-  wrong (64 KiB of empty objects made 21,841, an answer of 2 MiB). One alarm with a label of 20 MiB was one change to the database: with Dawn's data disk away,
+  unanswered), no list in it longer than 5,000 (one of a million made a million errors, and 1.1 GB) and no text
+  longer than 4,096 characters, and it stores what it checked (days of 1.9 MB were stored as given); Dawn keeps 100
+  alarms and 500 presets at most; an answer to a request that was not right, the settings and a restore included,
+  names the first 20 things wrong (64 KiB of empty objects made 21,841, an answer of 2 MiB). One alarm with a label
+  of 20 MiB was one change to the database: with Dawn's data disk away,
   its log took what was left of `/run`, which `sudo`, logind and the installer need, for the rest of the boot; and a
   body, a header or a WebSocket message was held in memory whole as it was read, and parsed (hundreds of MiB for one
   of 16 MiB, with a PIN set too, for a header).

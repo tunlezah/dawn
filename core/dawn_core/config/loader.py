@@ -204,8 +204,11 @@ def explain(e: Exception) -> str:
     """What is wrong with a configuration, without the values in it: pydantic quotes the input it refused, and a PIN
     or a password can be that input. The text goes to the journal, Diagnostics and every open page."""
     if isinstance(e, ValidationError):
+        # (the first 20, and how many more: the sceptic, round Y, a restore with a million wrong values made an answer
+        # of 61 MB naming each)
         errors = e.errors(include_url=False, include_context=False, include_input=False)
-        return "; ".join(f"{'.'.join(str(x) for x in err['loc']) or 'config'}: {err['msg']}" for err in errors)
+        said = "; ".join(f"{'.'.join(str(x) for x in err['loc']) or 'config'}: {err['msg']}" for err in errors[:20])
+        return said + (f"; and {len(errors) - 20} more" if len(errors) > 20 else "")
     return str(e)
 
 

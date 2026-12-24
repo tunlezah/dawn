@@ -184,19 +184,20 @@ class DiagnosticsService(Service):
     async def series(self, keys: list[str], hours: float, points: int) -> dict[str, Any]:
         """History for the graphs. Several open pages poll the same ranges: answers are reused for 20 s."""
         key = (tuple(sorted(set(keys))), round(hours, 2), points)
+        now = time.monotonic()
+        for k in [k for k, (at, _) in self._series_cache.items() if now - at >= 20]:  # (gone at every look past 20 s)
+            del self._series_cache[k]
         hit = self._series_cache.get(key)
-        if hit and time.monotonic() - hit[0] < 20:
+        if hit:
             return hit[1]
         async with self._series_lock:
             hit = self._series_cache.get(key)  # (made meanwhile by the read before)
             if hit and time.monotonic() - hit[0] < 20:
                 return hit[1]
             out = await asyncio.to_thread(self.history.series, list(key[0]), hours, points)
-        # (a few answers, none older than they are reused for: each can be some MiB, and 32 of them were kept until a
-        # 33rd came; security review, round X)
+        # (4 answers at most, each reused for 20 s and let go at the first look after: each can be some MiB, and 32 of
+        # them were kept until a 33rd came; security review, round X)
         now = time.monotonic()
-        for k in [k for k, (at, _) in self._series_cache.items() if now - at >= 20]:
-            del self._series_cache[k]
         while len(self._series_cache) >= 4:
             del self._series_cache[next(iter(self._series_cache))]
         self._series_cache[key] = (now, out)

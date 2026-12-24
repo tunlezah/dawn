@@ -33,6 +33,9 @@ TimeoutStopSec=45
 OOMScoreAdjust=-800
 # no core dumps onto the SD card
 LimitCORE=0
+# files to spare: at systemd's 1024, connections held open by another device took them all, and the health check,
+# the face and Dawn's own reads of dawn-timed and chrony failed (the sceptic, round Y)
+LimitNOFILE=16384
 # cool mode may have capped the CPU: whatever happened, the full frequency comes back when dawn-core stops
 ExecStopPost=/bin/sh -c 'cat /sys/devices/system/cpu/cpufreq/policy0/cpuinfo_max_freq > /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq 2>/dev/null || true'
 RuntimeDirectory=dawn

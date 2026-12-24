@@ -14,10 +14,12 @@ router = APIRouter(prefix="/api/config", tags=["config"])
 
 
 def _errors(e: ValidationError) -> list[dict[str, Any]]:
-    """pydantic error dicts contain exception objects in ctx; make them JSON-safe."""
-    out = []
-    for err in e.errors():
-        out.append({"loc": list(err.get("loc", ())), "msg": err.get("msg", ""), "type": err.get("type", "")})
+    """pydantic error dicts contain exception objects in ctx; make them JSON-safe. The first 20, and how many more (the
+    sceptic, round Y: 64 KiB of settings made 32,000 errors, an answer of 3 MiB)."""
+    errors = e.errors(include_url=False, include_context=False, include_input=False)
+    out: list[dict[str, Any]] = [{"loc": list(err.get("loc", ())), "msg": err.get("msg", ""), "type": err.get("type", "")} for err in errors[:20]]
+    if len(errors) > 20:
+        out.append({"loc": [], "msg": f"and {len(errors) - 20} more", "type": "more"})
     return out
 
 

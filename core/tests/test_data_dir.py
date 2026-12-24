@@ -1075,8 +1075,24 @@ def test_a_copy_kept_from_earlier_that_cannot_be_used_is_made_again(tmp_path: Pa
     again = Database(sd / "dawn.db", away="away for the test", work_dir=work)
     assert again.mode == "away" and again.get("audio.volume") == 77, again.open_error
     assert again.open_error.endswith("the copy made of it earlier in this boot could not be used, and was made again: what was changed on it is lost")
-    # a fresh copy that cannot be used is not made again and again: memory, with why
+    # a fresh copy that cannot be used is not made again and again: memory, with why, and nothing of it left in memory
+    # (the sceptic, round Y: one of 23 MiB stayed in /run, and was made again at every restart)
     again.engine.dispose()
     (sd / "dawn.db").write_bytes(b"not a database either" * 300)
     os.utime(sd / "dawn.db", (1_900_000_000, 1_900_000_000))
     assert Database(sd / "dawn.db", away="away for the test", work_dir=work).mode == "memory"
+    assert not [f.name for f in work.iterdir() if f.name.startswith("dawn.db") or f.name == "copied-from.json"], sorted(f.name for f in work.iterdir())
+
+
+def test_an_engine_that_could_not_open_its_database_is_disposed_of(tmp_path: Path, monkeypatch) -> None:
+    """The sceptic, round Y: _open disposing of an engine that failed (so that nothing holds the copy it would have
+    worked on, which is then made again) was in no test."""
+    from sqlalchemy.engine import Engine
+
+    disposed = []
+    real = Engine.dispose
+    monkeypatch.setattr(Engine, "dispose", lambda self, *a, **k: (disposed.append(1), real(self, *a, **k))[1])
+    (tmp_path / "dawn.db").write_bytes(b"not a database" * 300)
+    with pytest.raises(Exception):  # noqa: B017
+        Database(tmp_path / "dawn.db")._open(f"sqlite:///{tmp_path / 'dawn.db'}", create=False)
+    assert disposed, "not disposed of"

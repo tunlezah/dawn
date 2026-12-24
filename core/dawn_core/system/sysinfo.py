@@ -21,19 +21,29 @@ HEARTBEAT_URL_EVERY_S = 300.0
 REPO_DIR = str(Path(__file__).resolve().parents[3])
 
 
+_notify: socket.socket | None = None
+
+
 def sd_notify(msg: str) -> None:
-    """Minimal sd_notify(3) without a dependency."""
+    """Minimal sd_notify(3) without a dependency. Its socket is opened once and kept: one opened for each keepalive
+    found no file to spare while connections held them all, and systemd's watchdog killed dawn-core (the sceptic,
+    round Y)."""
+    global _notify
     addr = os.environ.get("NOTIFY_SOCKET")
     if not addr:
         return
     if addr.startswith("@"):
         addr = "\0" + addr[1:]
     try:
-        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as s:
+        if _notify is None:
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
             s.connect(addr)
-            s.sendall(msg.encode())
+            _notify = s
+        _notify.sendall(msg.encode())
     except OSError:
-        pass
+        if _notify is not None:  # (opened again at the next one)
+            _notify.close()
+            _notify = None
 
 
 def watchdog_armed() -> bool:
