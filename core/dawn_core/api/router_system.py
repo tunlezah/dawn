@@ -40,8 +40,8 @@ async def post_restore(request: Request, ctx: DawnContext = Depends(get_ctx)) ->
                                  "first (Settings → Diagnostics → System → Database says how), then restore.")
     try:
         doc = json.loads(await request.body())
-    except ValueError as e:
-        raise HTTPException(422, "that is not a backup of Dawn's: it is not JSON") from e
+    except (ValueError, RecursionError) as e:  # (nested past what Python reads: security review, round X)
+        raise HTTPException(422, "that is not a backup of Dawn's: it is not JSON Dawn reads") from e
     if not isinstance(doc, dict):
         raise HTTPException(422, "that is not a backup of Dawn's")
     kept: list[str] = []  # settings that belong to the install: the backup's values for them are not taken

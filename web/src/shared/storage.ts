@@ -32,20 +32,17 @@ export function savedToast(s: UIState, when: string): string | null {
 }
 
 /** What the leave setting says: and while the face rings the alarm it remembers, that its ring is not quieted by it
- *  (the sceptic, round U: it rang, and nothing said so). Said as it is: with Dawn's data disk away, with no alarms
+ *  (the sceptic, round U: it rang, and nothing said so). Said as it is: with Dawn's data disk away, or with no alarms
  *  known at all (the sceptic, round V: "while the data disk is away" was said with no disk away, and "skip it" skipped
- *  the first ring after the leave), or with the alarm engine not running (the sceptic, round W: the face rang through
- *  the leave then too, unsaid; and an alarm made on the disk since is not here to switch off). */
+ *  the first ring after the leave; round W: an alarm made on the disk since is not here to switch off). With the
+ *  alarm engine stopped, and core's alarms known, the face remembers core's next alarm, which the leave has moved
+ *  already: nothing to say (the sceptic, round X). */
 export function leaveHint(s: UIState): string {
   let face = '';
-  if (s.system.panel !== 'none') {
-    if (s.alarms.degraded && s.system.storage_lasts) {
-      face = s.system.data_away
-        ? ' While Dawn\'s data disk is away, the face still rings the next alarm it remembers, leave or not: stop it on the face when it rings, or, if it is among the alarms here, switch it off until the leave is over.'
-        : ' While Dawn\'s alarms are not known, the face still rings the next alarm it remembers, once, leave or not: stop it on the face when it rings.';
-    } else if (s.alarms.engine_alive === false) {
-      face = ' While Dawn\'s alarm engine is not running, the face rings the next alarm it remembers, leave or not: stop it on the face when it rings.';
-    }
+  if (s.system.panel !== 'none' && s.alarms.degraded && s.system.storage_lasts) {
+    face = s.system.data_away
+      ? ' While Dawn\'s data disk is away, the face still rings the next alarm it remembers, leave or not: stop it on the face when it rings, or, if it is among the alarms here, switch it off until the leave is over.'
+      : ' While Dawn\'s alarms are not known, the face still rings the next alarm it remembers, once, leave or not: stop it on the face when it rings.';
   }
   return `Inclusive. One-off alarms still ring.${face}`;
 }

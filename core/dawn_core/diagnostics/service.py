@@ -192,9 +192,14 @@ class DiagnosticsService(Service):
             if hit and time.monotonic() - hit[0] < 20:
                 return hit[1]
             out = await asyncio.to_thread(self.history.series, list(key[0]), hours, points)
-        if len(self._series_cache) > 32:
-            self._series_cache.clear()
-        self._series_cache[key] = (time.monotonic(), out)
+        # (a few answers, none older than they are reused for: each can be some MiB, and 32 of them were kept until a
+        # 33rd came; security review, round X)
+        now = time.monotonic()
+        for k in [k for k, (at, _) in self._series_cache.items() if now - at >= 20]:
+            del self._series_cache[k]
+        while len(self._series_cache) >= 4:
+            del self._series_cache[next(iter(self._series_cache))]
+        self._series_cache[key] = (now, out)
         return out
 
     async def _sample_loop(self) -> None:

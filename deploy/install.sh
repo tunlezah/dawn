@@ -571,8 +571,8 @@ DATA_OPTS="defaults,noatime,nosuid,nodev,data=journal,nofail,x-systemd.device-ti
 # not mounted there, either one says that the copy is not Dawn's data: it did not finish (too little space, Ctrl-C, the
 # power), or it did and Dawn went on with the data it had, so the copy is older. Either way the copy is made again.
 UNFINISHED=.dawn-copy-unfinished COPIED=.dawn-copy-complete
-# left on the SD card, in $DATA_MP, by the move of Dawn's data off it: what is there is as old as that day, however the
-# line in /etc/fstab goes later (the sceptic, round Q: taken out, the run that copied it said nothing of its age)
+# left on the SD card, in $DATA_MP, by the move of Dawn's data off it: what is there is as Dawn last left it, that day
+# or a run on the card since, however the line in /etc/fstab goes later (the sceptic, round Q: taken out, the run that copied it said nothing of its age)
 MOVED_OFF=.dawn-moved-off MOVED_OFF_TOUCHED=0 MOVED_OFF_WAS=""  # (moved_off_note, card_ran_since_move: install-lib.sh)
 blk() {  # blk <TYPE|PTTYPE|UUID> <device or image>: what blkid finds there ("" for nothing); status 1 when it cannot tell
   local out rc=0
@@ -727,14 +727,16 @@ copy_data_onto() {
     # is erased after the reboot is named by its filesystem's UUID, and the disk to name then by a name that stays its
     # own, as a kernel name can be another disk's once a second one is connected (security review); and Dawn's image
     # is not made again from a disk that is mounted (data_image), so for it the fix is the disk alone)
-    back="put that disk's line back in /etc/fstab, in place of the one for ${dev%.new} in it (the file before a run changed it is kept in /etc/fstab.dawn-bak; a line taken out before, in /etc/fstab.dawn-keep), connect that disk and reboot"
+    # (and where that line is, if it was kept, or how to write it again: the sceptic, round X, followed the installer's
+    # own way there and neither file was made)
+    back="put that disk's line back in /etc/fstab, in place of the one for ${dev%.new} in it (a line taken out before is in /etc/fstab.dawn-keep if it was kept so, and the file before a run changed it in /etc/fstab.dawn-bak; otherwise write one like UUID=... $DATA_MP ext4 ${DATA_OPTS:-defaults,nofail} 0 2, with the UUID that sudo blkid shows for that disk), connect that disk and reboot"
     case "$dev" in
       /var/dawn-data.img|/var/dawn-data.img.new)
         fix="$back: Dawn runs on that disk's data again, and the image, which holds this copy, can be removed then (sudo rm /var/dawn-data.img)";;
       *)
         uuid="$(blkid -c /dev/null -o value -s UUID -- "$dev" 2>/dev/null | printable || true)"
         named="$(stable_name "$dev" | printable)"
-        if [[ "$uuid" =~ ^[0-9A-Fa-f-]+$ ]]; then erase="sudo wipefs -a /dev/disk/by-uuid/$uuid: the filesystem on $dev now, which holds this copy, named by its UUID, as a disk's kernel name can change at a reboot"
+        if [[ "$uuid" =~ ^[0-9A-Fa-f-]+$ ]]; then erase="sudo wipefs -a /dev/disk/by-uuid/$uuid: the filesystem on $dev now, which holds this copy, named by its UUID, as a disk's kernel name can change at a reboot; first see with lsblk -f that only one disk carries that UUID, and that it is not the one mounted at $DATA_MP"
         else erase="sudo wipefs -a $dev, once lsblk -f shows that $dev is still the disk this copy went onto"; fi
         if [ -n "$named" ]; then again="--data-device $(printf '%q' "$named")"; else again="--data-device and that disk's name then (lsblk -f)"; fi
         fix="$back; then erase what this run put on ${dev} ($erase), and run this again with $again: the data moves from that disk onto it";;
@@ -1074,7 +1076,7 @@ bring_up_fstab_data() {
 # lost_disk_way <where the copy goes>: what taking out the line for a disk that is lost means. The copy on the SD card
 # is as Dawn last left it there, and nothing in it says so: said here, where it is chosen.
 lost_disk_way() {
-  echo "If that disk is lost: take its line out of /etc/fstab and run this again. Dawn's data is then the copy on the SD card under $DATA_MP, as Dawn last left it there (what was changed on that disk is lost, and an alarm deleted there is back), and that is what goes onto $1; a backup saved since (Settings → Backup) can be restored once Dawn runs"
+  echo "If that disk is lost: take its line out of /etc/fstab, keeping the file as it was (sudo cp -p /etc/fstab /etc/fstab.dawn-keep first: should the disk turn up again, its line is there), and run this again. Dawn's data is then the copy on the SD card under $DATA_MP, as Dawn last left it there (what was changed on that disk is lost, and an alarm deleted there is back), and that is what goes onto $1; a backup saved since (Settings → Backup) can be restored once Dawn runs"
 }
 # uuid_alone <uuid> <device>: the run stops when another disk carries the same UUID (a copy made with dd, say)
 uuid_alone() {

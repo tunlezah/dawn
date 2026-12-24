@@ -7,7 +7,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, Header, HTTPException, Response
 
 from ..alarms.schemas import AlarmIn, LeaveIn, TestRingIn
-from ..alarms.service import AlarmConflict, AlarmService, RingBusy
+from ..alarms.service import AlarmConflict, AlarmService, RingBusy, TooManyAlarms
 from ..audio.sources import source_problem
 from ..context import DawnContext
 from .deps import get_ctx
@@ -61,7 +61,10 @@ def _playable(source: str) -> None:
 @router.post("", status_code=201)
 async def create_alarm(body: AlarmIn, a: AlarmService = Depends(alarms)) -> dict[str, Any]:
     _playable(body.source)
-    return a.to_out(a.create(body)).model_dump()
+    try:
+        return a.to_out(a.create(body)).model_dump()
+    except TooManyAlarms as e:
+        raise HTTPException(409, str(e)) from e
 
 
 @router.post("/snooze")

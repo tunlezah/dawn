@@ -9,6 +9,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
@@ -48,6 +49,9 @@ SECURITY_HEADERS = {
     "Referrer-Policy": "same-origin",
 }
 _ORIGIN = re.compile(r"https?://[A-Za-z0-9.\-]+(:[0-9]{1,5})?|https?://\[[0-9A-Fa-f:.]+\](:[0-9]{1,5})?")
+
+
+VALIDATION_ERRORS_SHOWN = 20  # (a 422 answer: what was wrong, the first of it)
 
 
 def security_headers(cors_origins: list[str]) -> dict[str, str]:
@@ -136,6 +140,16 @@ def create_app(cfg_mgr: ConfigManager | None = None) -> FastAPI:
         for name, value in security_headers(ctx.config.web.cors_origins).items():
             response.headers.setdefault(name, value)
         return response
+
+    @app.exception_handler(RequestValidationError)
+    async def invalid(request: Request, exc: RequestValidationError) -> JSONResponse:
+        # what was wrong, the first few things, each by where and what: FastAPI's own answer had every error with the
+        # input that made it, and 64 KiB of {"days": [{}, {}, ...]} made 21,841 of them, an answer of 2 MiB (security
+        # review, round X)
+        errors = exc.errors()
+        shown = [{k: e[k] for k in ("loc", "msg", "type") if k in e} for e in errors[:VALIDATION_ERRORS_SHOWN]]
+        more = {"more": len(errors) - len(shown)} if len(errors) > len(shown) else {}
+        return JSONResponse({"detail": shown, **more}, status_code=422)
 
     @app.exception_handler(Exception)
     async def crashed(request: Request, exc: Exception) -> PlainTextResponse:

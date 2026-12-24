@@ -299,6 +299,36 @@ def test_history_minutes_and_series() -> None:
     assert h.prune(7) == 1
 
 
+def test_history_is_read_in_chunks_each_read_whole(monkeypatch) -> None:
+    """The sceptic, round X: a read of 31 days held some 50 MiB (every row fetched before it was folded), and a long
+    read holds the database while Dawn's data disk is away, which a change waits for. Read a chunk at a time, each
+    whole, in a session of its own: the same answer."""
+    import json as _json
+
+    from dawn_core.diagnostics import history as history_mod
+
+    assert history_mod.HISTORY_CHUNK == 2000  # (a chunk some hundreds of KiB: round Y)
+    monkeypatch.setattr(history_mod, "HISTORY_CHUNK", 7)
+    db = Database(":memory:")
+    h = History(db)
+    t0 = (int(time.time() // 60) - 30) * 60.0
+    with db.session() as s:
+        for i in range(30):  # a row a minute, the value its minute
+            s.add(MetricRow(at=datetime.fromtimestamp(t0 + i * 60, UTC), data=_json.dumps({"dab.snr": [i, i, i]})))
+        s.commit()
+    opened = []
+    real = db.session
+
+    def counted():
+        opened.append(1)
+        return real()
+
+    monkeypatch.setattr(db, "session", counted)
+    out = h.series(["dab.snr"], hours=1, points=60, now=t0 + 30 * 60)
+    pts = out["dab.snr"]["points"]
+    assert len(opened) == 5 and len(pts) == 30 and [p[1] for p in pts] == [float(i) for i in range(30)], (len(opened), pts[:3], len(pts))
+
+
 async def test_privileged_chronyc_is_reused_until_forgotten() -> None:
     """Every sudo is a journal entry: selectdata/ntpdata are reused for max_age_s; a fix (forget) re-reads them."""
     from types import SimpleNamespace

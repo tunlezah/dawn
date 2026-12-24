@@ -145,8 +145,8 @@ async def collect(ctx: DawnContext, host: Host) -> dict[str, Any]:
 
 def _data_away(s: dict[str, Any], add: Any) -> None:
     """Dawn's data on a disk that was not mounted when dawn-core started. A copy of the SD card's copy under it is worked
-    on (db/engine.py: the owner's choices after the sceptic's rounds O and Q), so its alarms ring as they were the day
-    the data moved off the card, and what is changed lasts until the disk is back or the Pi restarts; or, with none to
+    on (db/engine.py: the owner's choices after the sceptic's rounds O and Q), so its alarms ring as Dawn last left them
+    on the card, and what is changed lasts until the disk is back or the Pi restarts; or, with none to
     use, nothing is known. Then: mounted since, the line taken out since, or neither, the disk connected or not (the
     sceptic, round O: one that fails its check at boot is)."""
     d, copy = s.get("data_dir"), s.get("db_mode") == "away"

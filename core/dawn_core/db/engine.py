@@ -148,16 +148,26 @@ class Database:
             try:
                 if work_dir is None:
                     raise OSError("no runtime directory to make a copy in")
-                work, bound = self._working_copy(work_dir)
-                c = sqlite3.connect(work)  # a copy that opens and is not Dawn's is not taken
+                made, again = work_dir / "copied-from.json", ""
+                kept = made.is_file()
                 try:
-                    c.execute("SELECT 1 FROM kv, alarm, preset LIMIT 0").fetchall()
-                finally:
-                    c.close()
-                self.engine = self._open(f"sqlite:///{work}", create=True, max_bytes=bound)
+                    work = self._run_on_copy(work_dir)
+                except AwayTooLarge:
+                    raise
+                except Exception as e:  # noqa: BLE001
+                    if not kept:
+                        raise
+                    # a copy kept from earlier in this boot that cannot be used now (one an older dawn-core made with a
+                    # write-ahead log, in a /run with no room left to switch it: the sceptic, round X, and its fault
+                    # was put on the SD card's copy): made again from the SD card's copy, and what was changed on the
+                    # one before is lost, as said
+                    log.error("the copy in %s, made earlier in this boot, cannot be used (%s): made again from %s", work_dir, _why(e), self.path)
+                    made.unlink(missing_ok=True)
+                    work = self._run_on_copy(work_dir)
+                    again = "; the copy made of it earlier in this boot could not be used, and was made again: what was changed on it is lost"
                 self.mode, self.work_path = "away", work
                 self.keeps = "until Dawn's data disk is back, or the Pi restarts"
-                self.open_error = f"{away}: Dawn runs on a copy of the copy on the SD card under it, as Dawn last left it there"
+                self.open_error = f"{away}: Dawn runs on a copy of the copy on the SD card under it, as Dawn last left it there{again}"
                 log.critical("%s is copied to %s and run on: %s", self.path, work, away)
                 return
             except AwayTooLarge as e:
@@ -172,6 +182,17 @@ class Database:
         log.critical("%s not used: %s; running with an empty in-memory database: no alarms are known", self.path, self.open_error)
         self.engine = self._open("sqlite://", create=True)
         self.mode = "memory"
+
+    def _run_on_copy(self, work_dir: Path) -> Path:
+        """The copy (_working_copy) checked to be Dawn's, and opened as the database."""
+        work, bound = self._working_copy(work_dir)
+        c = sqlite3.connect(work)  # a copy that opens and is not Dawn's is not taken
+        try:
+            c.execute("SELECT 1 FROM kv, alarm, preset LIMIT 0").fetchall()
+        finally:
+            c.close()
+        self.engine = self._open(f"sqlite:///{work}", create=True, max_bytes=bound)
+        return work
 
     def _working_copy(self, work_dir: Path) -> tuple[Path, int]:
         """dawn.db and its -wal, copied into `work_dir` (made the first time in this boot, or when the SD card's files
@@ -290,7 +311,12 @@ class Database:
                 if mode != AWAY_JOURNAL:
                     cur.close()
                     raise sqlite3.OperationalError(f"its journal could not be made a rollback journal (it is {mode})")
-                pragmas = ["PRAGMA synchronous=NORMAL", "PRAGMA foreign_keys=ON", f"PRAGMA max_page_count={max(1, max_bytes // page)}"]
+                # (the bound checked as the journal is: set, or not run on; security review, round X)
+                most = max(1, max_bytes // page)
+                if cur.execute(f"PRAGMA max_page_count={most}").fetchone()[0] > max(most, cur.execute("PRAGMA page_count").fetchone()[0]):
+                    cur.close()
+                    raise sqlite3.OperationalError("its bound could not be set")
+                pragmas = ["PRAGMA synchronous=NORMAL", "PRAGMA foreign_keys=ON"]
             for pragma in pragmas:
                 try:
                     cur.execute(pragma)
@@ -298,13 +324,17 @@ class Database:
                     log.debug("%s: %s", pragma, e)
             cur.close()
 
-        if create:
-            SQLModel.metadata.create_all(engine)
-        else:
-            # prove it can be read, and is Dawn's, before relying on it: an empty file, or another SQLite database, opens
-            # all the same, and every service that reads it then failed to start (security review, round Q)
-            with engine.connect() as conn:
-                conn.execute(text("SELECT 1 FROM kv, alarm, preset LIMIT 0")).fetchall()
+        try:
+            if create:
+                SQLModel.metadata.create_all(engine)
+            else:
+                # prove it can be read, and is Dawn's, before relying on it: an empty file, or another SQLite database,
+                # opens all the same, and every service that reads it then failed to start (security review, round Q)
+                with engine.connect() as conn:
+                    conn.execute(text("SELECT 1 FROM kv, alarm, preset LIMIT 0")).fetchall()
+        except BaseException:
+            engine.dispose()  # (nothing of it left open: the copy it would have worked on may be made again)
+            raise
         return engine
 
     @property

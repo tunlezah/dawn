@@ -2157,10 +2157,13 @@ def test_copying_the_sd_cards_copy_after_a_move_says_how_old_it_is(tmp_path: Pat
         # own (security review, round W: kernel names can swap once a second disk is connected, and the disk with the
         # newer data would have been erased)
         assert ("should a disk that Dawn's data was on since then still be readable, and its data be wanted instead of this copy's: put that "
-                f"disk's line back in {etc / 'fstab'}, in place of the one for /dev/sdc1 in it (the file before a run changed it is kept in "
-                f"{etc / 'fstab.dawn-bak'}; a line taken out before, in {etc / 'fstab.dawn-keep'}), connect that disk and reboot; then erase "
+                f"disk's line back in {etc / 'fstab'}, in place of the one for /dev/sdc1 in it (a line taken out before is in "
+                f"{etc / 'fstab.dawn-keep'} if it was kept so, and the file before a run changed it in {etc / 'fstab.dawn-bak'}; otherwise write "
+                f"one like UUID=... {sd} ext4 defaults,nofail 0 2, with the UUID that sudo blkid shows for that disk), connect that disk and "
+                "reboot; then erase "
                 "what this run put on /dev/sdc1 (sudo wipefs -a /dev/disk/by-uuid/0a1b2c3d-4e5f-6789-abcd-ef0123456789: the filesystem on "
-                "/dev/sdc1 now, which holds this copy, named by its UUID, as a disk's kernel name can change at a reboot), and run this again "
+                "/dev/sdc1 now, which holds this copy, named by its UUID, as a disk's kernel name can change at a reboot; first see with lsblk -f "
+                f"that only one disk carries that UUID, and that it is not the one mounted at {sd}), and run this again "
                 f"with --data-device {tmp_path / 'disk' / 'by-id' / 'usb-Some_Disk_0123-0:0-part1'}: the data moves from that disk onto it. "
                 "Otherwise a backup saved since then (Settings → Backup) can be restored once Dawn runs, and puts its data in place of this "
                 "copy's") in r.stdout, r.stdout
@@ -2182,8 +2185,10 @@ def test_the_copy_age_fix_for_an_image_goes_back_to_the_disk(tmp_path: Path) -> 
     r = run_part(script, stand_ins(tmp_path))
     assert r.returncode == 0 and "warnings: 1" in r.stdout, r.stdout
     assert "what goes onto /var/dawn-data.img is the copy" in r.stdout and ("put that disk's line back in /etc/fstab, in place of the one for "
-                                                                         "/var/dawn-data.img in it (the file before a run changed it is kept in "
-                                                                         "/etc/fstab.dawn-bak; a line taken out before, in /etc/fstab.dawn-keep), "
+                                                                         "/var/dawn-data.img in it (a line taken out before is in "
+                                                                         "/etc/fstab.dawn-keep if it was kept so, and the file before a run changed "
+                                                                         f"it in /etc/fstab.dawn-bak; otherwise write one like UUID=... {sd} ext4 "
+                                                                         "defaults,nofail 0 2, with the UUID that sudo blkid shows for that disk), "
                                                                          "connect that disk and reboot: Dawn runs on that disk's data again, and "
                                                                          "the image, which holds this copy, can be removed then (sudo rm "
                                                                          "/var/dawn-data.img). Otherwise") in r.stdout, r.stdout
@@ -2210,7 +2215,8 @@ def test_a_line_for_a_disk_that_is_not_mounted_says_what_taking_it_out_means(tmp
     script = PART_HEAD.format(lib=LIB, mp="/var/lib/dawn") + install_fns("lost_disk_way") + "lost_disk_way /dev/sdc1\n"
     r = run_part(script, stand_ins(tmp_path))
     assert r.returncode == 0 and r.stdout.strip() == (
-        "If that disk is lost: take its line out of /etc/fstab and run this again. Dawn's data is then the copy on the SD card under "
+        "If that disk is lost: take its line out of /etc/fstab, keeping the file as it was (sudo cp -p /etc/fstab /etc/fstab.dawn-keep "
+        "first: should the disk turn up again, its line is there), and run this again. Dawn's data is then the copy on the SD card under "
         "/var/lib/dawn, as Dawn last left it there (what was changed on that disk is lost, and an alarm deleted there is back), and that is "
         "what goes onto /dev/sdc1; a backup saved since (Settings → Backup) can be restored once Dawn runs"), r.stdout
 

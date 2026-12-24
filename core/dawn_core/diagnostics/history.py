@@ -49,6 +49,7 @@ METRICS: dict[str, tuple[str, str]] = {
     "audio.flowing": ("Audio flowing while playing", "%"),
 }
 FRACTIONS = {k for k in METRICS if k.rsplit(".", 1)[1] in ("sync", "synced", "online", "flowing")}
+HISTORY_CHUNK = 2000  # rows read at a time by series (a minute's row is some hundreds of bytes)
 
 
 class History:
@@ -124,15 +125,24 @@ class History:
                     cur[2] = min(cur[2], v[1])
                     cur[3] = max(cur[3], v[2])
 
-        # one pass over (at, data) pairs, folded as they stream in: memory stays at the size of the answer
-        with self.db.session() as s:
-            q = select(MetricRow.at, MetricRow.data).where(MetricRow.at >= datetime.fromtimestamp(start, UTC)).order_by(MetricRow.at)  # type: ignore[arg-type]
-            for at, raw in s.exec(q):
+        # read in chunks, each whole before it is folded and the next is asked for: memory stays at a chunk and the
+        # answer, and no read holds the database long, which a change waits for while Dawn's data disk is away (the
+        # sceptic, round X: one read of 31 days held some 50 MiB, the rows fetched whole however the loop was written)
+        since, last = datetime.fromtimestamp(start, UTC), 0
+        while True:
+            q = (select(MetricRow.id, MetricRow.at, MetricRow.data).where(MetricRow.at >= since, MetricRow.id > last)  # type: ignore[arg-type,operator]
+                 .order_by(MetricRow.id).limit(HISTORY_CHUNK))  # type: ignore[arg-type]
+            with self.db.session() as s:
+                rows = s.exec(q).all()
+            for _rid, at, raw in rows:
                 at = at if at.tzinfo else at.replace(tzinfo=UTC)
                 try:
                     fold(at.timestamp(), json.loads(raw))
                 except ValueError:
                     continue
+            if len(rows) < HISTORY_CHUNK:
+                break
+            last = rows[-1][0]
         if self._minute is not None and self._acc:
             fold(self._minute * 60.0, self._fold(self._acc))
         out: dict[str, Any] = {}

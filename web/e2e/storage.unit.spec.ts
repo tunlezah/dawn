@@ -60,11 +60,10 @@ test("the leave setting says, while Dawn's data disk is away, that the face stil
   expect(leaveHint({ ...s, system: { ...s.system, panel: 'none' } })).toBe('Inclusive. One-off alarms still ring.');
   // core's alarms known (not degraded): the face rings none of its own (the sceptic, round V: this case was not tried)
   expect(leaveHint({ ...s, alarms: { ...s.alarms, degraded: false } })).toBe('Inclusive. One-off alarms still ring.');
-  // the alarm engine not running (the sceptic, round W): the face rings its remembered alarm through the leave too
+  // the alarm engine not running, core's alarms known: the face remembers core's next alarm, which the leave has moved
+  // already, so there is nothing to say (the sceptic, round X: said, it was not so)
   const stuck = { ...EMPTY_STATE, system: { ...EMPTY_STATE.system, panel: 'waveshare-7' }, alarms: { ...EMPTY_STATE.alarms, engine_alive: false } };
-  expect(leaveHint(stuck)).toBe("Inclusive. One-off alarms still ring. While Dawn's alarm engine is not running, the face rings the next alarm it "
-    + 'remembers, leave or not: stop it on the face when it rings.');
-  expect(leaveHint({ ...stuck, system: { ...stuck.system, panel: 'none' } })).toBe('Inclusive. One-off alarms still ring.');
+  expect(leaveHint(stuck)).toBe('Inclusive. One-off alarms still ring.');
   // the database read only: nothing is the face's to ring for core, and nothing changed is kept (no storage_lasts)
   expect(leaveHint(with_({ storage_error: 'read-only', storage_lasts: null }))).toBe('Inclusive. One-off alarms still ring.');
 });

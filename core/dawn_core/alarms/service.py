@@ -60,6 +60,15 @@ class RingBusy(RuntimeError):
     """A test ring was asked for while an alarm rings."""
 
 
+# the most alarms Dawn keeps: more is no clock's, and each is looked at every second (security review, round X: 10,000
+# restored in one request kept dawn-core busy for minutes, its health unanswered; backup.restore_backup holds to it too)
+MAX_ALARMS = 100
+
+
+class TooManyAlarms(RuntimeError):
+    """A new alarm past MAX_ALARMS."""
+
+
 class AlarmConflict(RuntimeError):
     """A change was made against a version of the alarm that is no longer the stored one (someone else changed it)."""
 
@@ -383,6 +392,8 @@ class AlarmService(Service):
     def create(self, data: AlarmIn, *, now: datetime | None = None) -> AlarmRow:
         row = AlarmRow(**data.model_dump(exclude={"days"}), days=",".join(map(str, data.days)), last_fired_occurrence=self._armed(now))
         with self.ctx.db.session() as s:
+            if len(s.exec(select(AlarmRow.id)).all()) >= MAX_ALARMS:
+                raise TooManyAlarms(f"Dawn keeps {MAX_ALARMS} alarms at most: delete one first")
             s.add(row)
             s.commit()
             s.refresh(row)

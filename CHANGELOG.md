@@ -248,8 +248,12 @@ A review of this release looked at what the `dawn` user (the web server's accoun
 value in `config.yaml` could make the root-run installer and updater do. What it found is fixed here:
 - **A request to dawn-core may send 64 KiB at most** (a backup to restore, 2 MiB, read only once it can be
   restored), and must say its length: a larger one is refused (413) before anything reads it, one sent in chunks too
-  (411); a request's head may hold 16 KiB, a WebSocket message 64 KiB (not compressed), and some tens of connections
-  are served at once. One alarm with a label of 20 MiB was one change to the database: with Dawn's data disk away,
+  (411); a request's head of some hundreds of KiB is refused, and a WebSocket message may hold 64 KiB (not
+  compressed). There is no limit on connections at once: idle ones held open by another device would shut out the
+  face's stop button, its page and every phone. A restore takes 100 alarms, 500 presets, 5,000 DAB services, 500
+  ensembles and 1,000 settings at most (one of 172 KiB with 10,000 alarms kept dawn-core busy for minutes, its health
+  unanswered), and Dawn keeps 100 alarms at most; an answer to a request that was not right names the first 20 things
+  wrong (64 KiB of empty objects made 21,841, an answer of 2 MiB). One alarm with a label of 20 MiB was one change to the database: with Dawn's data disk away,
   its log took what was left of `/run`, which `sudo`, logind and the installer need, for the rest of the boot; and a
   body, a header or a WebSocket message was held in memory whole as it was read, and parsed (hundreds of MiB for one
   of 16 MiB, with a PIN set too, for a header).

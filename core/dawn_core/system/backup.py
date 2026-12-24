@@ -17,6 +17,10 @@ from ..db.models import KV, AlarmRow, DabEnsembleRow, DabServiceRow, PresetRow
 log = logging.getLogger("dawn.backup")
 
 TABLES = {"alarms": AlarmRow, "presets": PresetRow, "dab_services": DabServiceRow, "dab_ensembles": DabEnsembleRow}
+# the most rows of each that a restore takes, and of settings: well past what a clock has (a DAB scan finds some
+# hundreds of services where most are), and refused whole beyond (security review, round X: a backup of 172 KiB with
+# 10,000 alarms kept dawn-core busy for minutes after it was restored, its health unanswered)
+MOST = {"alarms": 100, "presets": 500, "dab_services": 5000, "dab_ensembles": 500, "kv": 1000}
 
 
 # What stays this clock's own, neither written to a backup nor taken from one: its secrets, and what its microphone
@@ -57,6 +61,10 @@ async def restore_backup(ctx: DawnContext, doc: dict[str, Any], *, kept: list[st
         tidy_plain(cfg_doc, "backup")  # ...and so is one from before decoder arguments and the branch had to be plain
         cfg_doc = policy.own_pin(ctx.config, cfg_doc)  # a backup carries no PIN: this clock keeps the one it has
     cfg = DawnConfig.model_validate(cfg_doc)
+    for name, most in MOST.items():
+        rows = (doc.get("db") or {}).get(name)
+        if isinstance(rows, list | dict) and len(rows) > most:
+            raise ValueError(f"the backup holds more {name.replace('_', ' ')} than a clock keeps ({most} at most)")
     for r in doc.get("db", {}).get("alarms") or []:
         _check_alarm(dict(r))
     counts: dict[str, int] = {}

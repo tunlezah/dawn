@@ -1057,3 +1057,26 @@ def test_a_copy_that_cannot_keep_a_rollback_journal_is_not_run_on(tmp_path: Path
     monkeypatch.setattr(engine, "AWAY_JOURNAL", "nonsense")  # (SQLite leaves the journal as it is for a mode it does not know)
     db = Database(sd / "dawn.db", away="away for the test", work_dir=tmp_path / "work")
     assert db.mode == "memory" and "its journal could not be made a rollback journal (it is" in (db.open_error or ""), db.open_error
+
+
+def test_a_copy_kept_from_earlier_that_cannot_be_used_is_made_again(tmp_path: Path) -> None:
+    """The sceptic, round X: a copy kept in /run from earlier in the boot that could not be used (one an older dawn-core
+    made with a write-ahead log, /run too full to switch it) left Dawn with no alarms, said to be the SD card's fault,
+    and stayed in /run. It is made again from the SD card's copy, and that what was changed on it is lost is said."""
+    sd = tmp_path / "sd"
+    sd.mkdir()
+    seed_sd_copy(sd / "dawn.db")
+    work = tmp_path / "work"
+    db = Database(sd / "dawn.db", away="away for the test", work_dir=work)
+    assert db.mode == "away"
+    db.set("audio.volume", 50)
+    db.engine.dispose()
+    (work / "dawn.db").write_bytes(b"not a database, now" * 300)
+    again = Database(sd / "dawn.db", away="away for the test", work_dir=work)
+    assert again.mode == "away" and again.get("audio.volume") == 77, again.open_error
+    assert again.open_error.endswith("the copy made of it earlier in this boot could not be used, and was made again: what was changed on it is lost")
+    # a fresh copy that cannot be used is not made again and again: memory, with why
+    again.engine.dispose()
+    (sd / "dawn.db").write_bytes(b"not a database either" * 300)
+    os.utime(sd / "dawn.db", (1_900_000_000, 1_900_000_000))
+    assert Database(sd / "dawn.db", away="away for the test", work_dir=work).mode == "memory"
