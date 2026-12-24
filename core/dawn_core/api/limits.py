@@ -2,9 +2,11 @@
 
 One alarm with a label of 20 MiB was one change to the database: with Dawn's data disk away, its write-ahead log took
 what was left of /run, which sudo, logind and the installer need too. And a body is held in memory whole as it is
-read: on a Pi Zero, a large enough one is more than dawn-core has. No route takes more than a few tens of KiB but the
-restore of a backup (alarms, presets, stations and settings). A body must say its length (Content-Length), which the
-server holds it to; one sent in chunks, which no page of Dawn's sends, is refused before it is read.
+read, and parsed: a JSON body of 1 MiB made dawn-core hold some 37 MiB more, one of 16 MiB some 400 (security review,
+round W). No route takes more than a few KiB but the restore of a backup (alarms, presets, stations and settings),
+which reads it only once it can be restored. A body must say its length (Content-Length), which the server holds it
+to; one sent in chunks, which no page of Dawn's sends, is refused before it is read. What a request's head, and a
+WebSocket message, may hold is uvicorn's to bound (__main__.serve_options).
 """
 
 from __future__ import annotations
@@ -13,8 +15,8 @@ from collections.abc import Awaitable, Callable, MutableMapping
 from typing import Any
 
 KIB = 1024
-BODY_MAX = 1024 * KIB
-BODY_MAX_FOR = {"/api/system/restore": 16 * 1024 * KIB}
+BODY_MAX = 64 * KIB  # (the whole of the settings, as JSON, is some 6 KiB)
+BODY_MAX_FOR = {"/api/system/restore": 2 * 1024 * KIB}  # (a backup: alarms, presets, stations and settings)
 
 Scope = MutableMapping[str, Any]
 Message = MutableMapping[str, Any]

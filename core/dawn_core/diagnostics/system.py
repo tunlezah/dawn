@@ -150,9 +150,11 @@ def _data_away(s: dict[str, Any], add: Any) -> None:
     use, nothing is known. Then: mounted since, the line taken out since, or neither, the disk connected or not (the
     sceptic, round O: one that fails its check at boot is)."""
     d, copy = s.get("data_dir"), s.get("db_mode") == "away"
-    runs_on = ("a copy of the copy of its database on the SD card under it, as old as the day the data moved off the card, made in memory: its "
-               "alarms ring as they were that day (one deleted since can ring: switch it off, skip it or delete it, here or on the face; one added "
-               "since does not), and alarms, presets and stations, the volume, the brightness and a leave changed now last until the disk is back or the Pi restarts (its database on the SD card is not written)"
+    # (as Dawn last left that copy: the day the data moved off the card, or a run on the card since; the sceptic, round W:
+    # "as old as the day the data moved off the card" was not so after a run on the card)
+    runs_on = ("a copy of the copy of its database on the SD card under it, as Dawn last left it there (the day the data moved off the card, or "
+               "a run on the card since), made in memory: its alarms ring as they were then (one deleted on the disk since can ring: switch it off, "
+               "skip it or delete it, here or on the face; one added there since does not), and alarms, presets and stations, the volume, the brightness and a leave changed now last until the disk is back or the Pi restarts (its database on the SD card is not written)"
                if copy else
                # (and why: the copy too large for memory, not Dawn's, unreadable; the sceptic, round U)
                f"an empty in-memory database, with no copy on the SD card under it that it can use ({_away_why(s.get('db_open_error'))}): no alarms, "
@@ -166,8 +168,8 @@ def _data_away(s: dict[str, Any], add: Any) -> None:
     elif s.get("data_line_gone"):
         add("system", "database", "Database", "fail", f"Dawn's data is on a disk of its own, which was not mounted at {d} when dawn-core started, and "
             f"/etc/fstab no longer names it; dawn-core still runs on {runs_on}.",
-            face + "To run Dawn on the copy on the SD card, and change it (its alarms, presets, stations, volume, brightness and leave as they were the "
-            "day the data moved off the card; the settings in /etc/dawn are as they are now): sudo systemctl restart dawn-core (or reboot); what is "
+            face + "To run Dawn on the copy on the SD card, and change it (its alarms, presets, stations, volume, brightness and leave as Dawn last "
+            "left them there; the settings in /etc/dawn are as they are now): sudo systemctl restart dawn-core (or reboot); what is "
             "changed then stays on the SD card, under the disk, once the line is back. "
             "To use the disk instead: put its line back in /etc/fstab, connect it, and reboot.")
     else:
@@ -183,8 +185,8 @@ def _data_away(s: dict[str, Any], add: Any) -> None:
                 "Connect the disk and reboot, or run the installer (sudo /opt/dawn/deploy/install.sh --update): it mounts the disk once it is sure "
                 "it holds Dawn's data, and starts Dawn on it. ") +
             # (what that copy holds, as the other branch says: the sceptic, round V)
-            "To run Dawn on the copy on the SD card and change it (its alarms, presets, stations, volume, brightness and leave as they were the day "
-            f"the data moved off the card; the settings in /etc/dawn are as they are now), take the line for {d} out of /etc/fstab (keep it, to put "
+            "To run Dawn on the copy on the SD card and change it (its alarms, presets, stations, volume, brightness and leave as Dawn last left "
+            f"them there; the settings in /etc/dawn are as they are now), take the line for {d} out of /etc/fstab (keep it, to put "
             "it back) and reboot: what is changed then stays on the SD card, under the disk, once the line is back.")
 
 

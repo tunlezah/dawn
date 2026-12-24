@@ -46,6 +46,9 @@ class DiagnosticsService(Service):
         self._problems: dict[str, Check] = {}  # last published, to log what appears and clears
         self._pruned_at = time.monotonic()
         self._series_cache: dict[tuple[tuple[str, ...], float, int], tuple[float, dict[str, Any]]] = {}
+        # one history read at a time: each holds a read of the database open while it folds what it reads, and a
+        # change waits for it while Dawn's data disk is away (security review and the sceptic, round W)
+        self._series_lock = asyncio.Lock()
 
     async def start(self) -> None:
         await self._prune()
@@ -184,7 +187,11 @@ class DiagnosticsService(Service):
         hit = self._series_cache.get(key)
         if hit and time.monotonic() - hit[0] < 20:
             return hit[1]
-        out = await asyncio.to_thread(self.history.series, list(key[0]), hours, points)
+        async with self._series_lock:
+            hit = self._series_cache.get(key)  # (made meanwhile by the read before)
+            if hit and time.monotonic() - hit[0] < 20:
+                return hit[1]
+            out = await asyncio.to_thread(self.history.series, list(key[0]), hours, points)
         if len(self._series_cache) > 32:
             self._series_cache.clear()
         self._series_cache[key] = (time.monotonic(), out)

@@ -4,7 +4,7 @@ import { test, expect } from '@playwright/test';
 import { alarmsBanner, leaveHint, savedToast, storageNotice } from '../src/shared/storage';
 import { EMPTY_STATE, type UIState } from '../src/shared/types';
 
-const away = "its data disk, UUID=c0ffee, was not mounted at /var/lib/dawn when dawn-core started: Dawn runs on a copy of the copy on the SD card under it, as old as the day the data moved off the card";
+const away = "its data disk, UUID=c0ffee, was not mounted at /var/lib/dawn when dawn-core started: Dawn runs on a copy of the copy on the SD card under it, as Dawn last left it there";
 const lasts = "until Dawn's data disk is back, or the Pi restarts";
 const with_ = (system: Partial<UIState['system']>, degraded = true): UIState =>
   ({ ...EMPTY_STATE, system: { ...EMPTY_STATE.system, panel: 'waveshare-7', ...system }, alarms: { ...EMPTY_STATE.alarms, degraded } });
@@ -51,7 +51,7 @@ test("the leave setting says, while Dawn's data disk is away, that the face stil
   // to be away, and to switch off an alarm core does not have
   const s = with_({ storage_error: away, storage_lasts: lasts, data_away: true });
   expect(leaveHint(s)).toBe("Inclusive. One-off alarms still ring. While Dawn's data disk is away, the face still rings the next alarm it "
-    + 'remembers, leave or not: stop it on the face when it rings, or switch that alarm off until the leave is over.');
+    + 'remembers, leave or not: stop it on the face when it rings, or, if it is among the alarms here, switch it off until the leave is over.');
   expect(leaveHint(s)).not.toContain('skip');
   const memory = with_({ storage_error: 'DatabaseError: file is not a database', storage_lasts: 'until Dawn restarts', data_away: false });
   expect(leaveHint(memory)).toBe("Inclusive. One-off alarms still ring. While Dawn's alarms are not known, the face still rings the next "
@@ -60,6 +60,11 @@ test("the leave setting says, while Dawn's data disk is away, that the face stil
   expect(leaveHint({ ...s, system: { ...s.system, panel: 'none' } })).toBe('Inclusive. One-off alarms still ring.');
   // core's alarms known (not degraded): the face rings none of its own (the sceptic, round V: this case was not tried)
   expect(leaveHint({ ...s, alarms: { ...s.alarms, degraded: false } })).toBe('Inclusive. One-off alarms still ring.');
+  // the alarm engine not running (the sceptic, round W): the face rings its remembered alarm through the leave too
+  const stuck = { ...EMPTY_STATE, system: { ...EMPTY_STATE.system, panel: 'waveshare-7' }, alarms: { ...EMPTY_STATE.alarms, engine_alive: false } };
+  expect(leaveHint(stuck)).toBe("Inclusive. One-off alarms still ring. While Dawn's alarm engine is not running, the face rings the next alarm it "
+    + 'remembers, leave or not: stop it on the face when it rings.');
+  expect(leaveHint({ ...stuck, system: { ...stuck.system, panel: 'none' } })).toBe('Inclusive. One-off alarms still ring.');
   // the database read only: nothing is the face's to ring for core, and nothing changed is kept (no storage_lasts)
   expect(leaveHint(with_({ storage_error: 'read-only', storage_lasts: null }))).toBe('Inclusive. One-off alarms still ring.');
 });

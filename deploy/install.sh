@@ -280,7 +280,7 @@ held() { env --ignore-signal=INT,TERM "$@"; }
 # sd_instead: how to run Dawn on the copy of its data on the SD card, under $DATA_MP, and change it, while the disk
 # /etc/fstab names for it is not there (dawn-core only reads that copy while the line is in /etc/fstab: away_runs_on)
 sd_instead() {
-  echo "To run Dawn on the copy on the SD card and change it, with the alarms, presets, stations, volume, brightness and leave it had that day (the settings in /etc/dawn are as they are now): sudo cp -p /etc/fstab /etc/fstab.dawn-keep, take the line for $DATA_MP out of /etc/fstab, then sudo systemctl daemon-reload && sudo systemctl restart dawn-core. What is changed then stays on the SD card, hidden under the disk once the line is back (sudo cp -p /etc/fstab.dawn-keep /etc/fstab) and the disk mounted"
+  echo "To run Dawn on the copy on the SD card and change it, with the alarms, presets, stations, volume, brightness and leave Dawn last left there (the settings in /etc/dawn are as they are now): sudo cp -p /etc/fstab /etc/fstab.dawn-keep, take the line for $DATA_MP out of /etc/fstab, then sudo systemctl daemon-reload && sudo systemctl restart dawn-core. What is changed then stays on the SD card, hidden under the disk once the line is back (sudo cp -p /etc/fstab.dawn-keep /etc/fstab) and the disk mounted"
 }
 # away_runs_on: what Dawn runs on while /etc/fstab names a disk for $DATA_MP that is not mounted. dawn-core works on a
 # copy of the copy of its database on the SD card under it (with its write-ahead log), made in memory
@@ -292,7 +292,7 @@ sd_instead() {
 away_runs_on() {
   local why
   if dawn_db_ok "$DATA_MP" && ! why="$(away_copy_too_large)"; then
-    echo "Until Dawn starts with $DATA_MP mounted, it runs on a copy of its data on the SD card under $DATA_MP, made in memory: its alarms ring as they were the day the data moved off the card (one deleted since can ring: switch it off from the phone or the face; one added since does not), alarms, presets and stations, the volume, the brightness and a leave changed meanwhile last until the disk is back or the Pi restarts (Dawn's database on the SD card is not written), and the face also rings the next alarm it remembers"
+    echo "Until Dawn starts with $DATA_MP mounted, it runs on a copy of its data on the SD card under $DATA_MP, made in memory: its alarms ring as Dawn last left them there, the day the data moved off the card or a run on the card since (one deleted on the disk since can ring: switch it off from the phone or the face; one added there since does not), alarms, presets and stations, the volume, the brightness and a leave changed meanwhile last until the disk is back or the Pi restarts (Dawn's database on the SD card is not written), and the face also rings the next alarm it remembers"
   else
     echo "Until Dawn starts with $DATA_MP mounted, it runs without its data (${why:-there is no copy of it on the SD card under $DATA_MP to use}): only the face rings, the next alarm it remembers, once, and only where there is a panel; a clock without one rings nothing"
   fi
@@ -301,7 +301,7 @@ away_runs_on() {
 # When Dawn's data was on a device of its own (DATA_WAS_ON: as this run began, or since) and is not mounted now (a move
 # cut off, or one whose mounts did not work), what /etc/fstab names is mounted first, as at boot. Should that not work,
 # Dawn starts all the same, as it does at boot then: while /etc/fstab names a disk for $DATA_MP that is not mounted,
-# dawn-core works on a copy of the copy on the SD card under it (as old as the day the data moved off the card), made
+# dawn-core works on a copy of the copy on the SD card under it (as Dawn last left it there), made
 # in memory, and writes nothing to the card (away_runs_on). With no line for $DATA_MP in /etc/fstab (a disk that was mounted there by hand, and a move off
 # it whose mounts did not work: the file is put back as it was), dawn-core would run on that copy and change it, now
 # and at the next boot: Dawn is left stopped then, and what a reboot does is said.
@@ -324,8 +324,8 @@ start_after_data() {
     if [ -z "$(fstab_line_for /etc/fstab "$DATA_MP")" ]; then
       units="${STOPPED_FOR_DATA[*]:-dawn-core dawn-timed dawn-dab}"
       STOPPED_FOR_DATA=()
-      fail_later "Dawn's data was on $DATA_WAS_ON, and $DATA_MP is not mounted now, nor named in /etc/fstab: $units are left stopped, so no alarm rings until it is. Started, Dawn would run on the copy on the SD card, which is as old as the day the data moved off it, and change it, and a reboot starts it so: with no line for $DATA_MP in /etc/fstab, that copy is Dawn's data" \
-                 "before a reboot, give $DATA_MP a line in /etc/fstab again: the one in /etc/fstab.dawn-bak (the file before this run changed it), if it has one; otherwise (a disk that was mounted there by hand) one like UUID=... $DATA_MP ext4 ${DATA_OPTS:-defaults,nofail} 0 2, with the UUID that sudo blkid $DATA_WAS_ON shows. Then run this again: that mounts it and starts Dawn on it. (To run Dawn on the copy on the SD card instead, with the alarms, presets, stations, volume, brightness and leave it had that day, the settings in /etc/dawn as they are now: sudo systemctl start $units)"
+      fail_later "Dawn's data was on $DATA_WAS_ON, and $DATA_MP is not mounted now, nor named in /etc/fstab: $units are left stopped, so no alarm rings until it is. Started, Dawn would run on the copy on the SD card, as Dawn last left it there (what was changed on $DATA_WAS_ON is not in it), and change it, and a reboot starts it so: with no line for $DATA_MP in /etc/fstab, that copy is Dawn's data" \
+                 "before a reboot, give $DATA_MP a line in /etc/fstab again: the one in /etc/fstab.dawn-bak (the file before this run changed it), if it has one; otherwise (a disk that was mounted there by hand) one like UUID=... $DATA_MP ext4 ${DATA_OPTS:-defaults,nofail} 0 2, with the UUID that sudo blkid $DATA_WAS_ON shows. Then run this again: that mounts it and starts Dawn on it. (To run Dawn on the copy on the SD card instead, with the alarms, presets, stations, volume, brightness and leave Dawn last left there, the settings in /etc/dawn as they are now: sudo systemctl start $units)"
       return 0
     fi
     fail_later "Dawn's data was on $DATA_WAS_ON, and $DATA_MP is not mounted now: $DATA_NOT_UP. $(away_runs_on)" \
@@ -649,7 +649,7 @@ sd_copy_fix() {
 # card: a move cut off once /etc/fstab named its new device leaves one, and the data on it is newer than the card's
 # (bring_up_fstab_data mounts it; when that did not work, this run stops).
 copy_data_onto() {
-  local dev="$1" moving="$3" in_fstab="${4:-0}" full=1 from="the SD card" marked=0 room what aged when moved erase again
+  local dev="$1" moving="$3" in_fstab="${4:-0}" full=1 from="the SD card" marked=0 room what aged when moved erase again back fix uuid named
   if [ "$moving" = 1 ]; then from="$(src_name "$(findmnt -n -o SOURCE --mountpoint "$DATA_MP")")"; fi
   stage_mount "$dev" "$2"
   if data_is_empty "$STAGE"; then full=0; fi
@@ -723,14 +723,24 @@ copy_data_onto() {
     when="$(card_copy_date)"
     moved=""; if moved_off_note; then moved="$(date -r "$DATA_MP/$MOVED_OFF" '+%Y-%m-%d %H:%M' 2>/dev/null || true)"; fi
     # (the fix as it can be followed once this run has put this copy on $dev, and its line in /etc/fstab: the sceptic,
-    # round V, ran it as it was said before, and nothing moved, or $dev, holding this copy, was refused)
+    # round V, ran it as it was said before, and nothing moved, or $dev, holding this copy, was refused. Round W: what
+    # is erased after the reboot is named by its filesystem's UUID, and the disk to name then by a name that stays its
+    # own, as a kernel name can be another disk's once a second one is connected (security review); and Dawn's image
+    # is not made again from a disk that is mounted (data_image), so for it the fix is the disk alone)
+    back="put that disk's line back in /etc/fstab, in place of the one for ${dev%.new} in it (the file before a run changed it is kept in /etc/fstab.dawn-bak; a line taken out before, in /etc/fstab.dawn-keep), connect that disk and reboot"
     case "$dev" in
-      /var/dawn-data.img|/var/dawn-data.img.new) erase="remove the image (sudo rm /var/dawn-data.img: what is in it is this copy)"
-        again="--data-image-mb $(( $(stat -c %s -- "$dev" 2>/dev/null || echo 0) / 1048576 ))";;
-      *) erase="erase ${dev} (sudo wipefs -a $dev: what is on it is this copy)"; again="--data-device $dev";;
+      /var/dawn-data.img|/var/dawn-data.img.new)
+        fix="$back: Dawn runs on that disk's data again, and the image, which holds this copy, can be removed then (sudo rm /var/dawn-data.img)";;
+      *)
+        uuid="$(blkid -c /dev/null -o value -s UUID -- "$dev" 2>/dev/null | printable || true)"
+        named="$(stable_name "$dev" | printable)"
+        if [[ "$uuid" =~ ^[0-9A-Fa-f-]+$ ]]; then erase="sudo wipefs -a /dev/disk/by-uuid/$uuid: the filesystem on $dev now, which holds this copy, named by its UUID, as a disk's kernel name can change at a reboot"
+        else erase="sudo wipefs -a $dev, once lsblk -f shows that $dev is still the disk this copy went onto"; fi
+        if [ -n "$named" ]; then again="--data-device $(printf '%q' "$named")"; else again="--data-device and that disk's name then (lsblk -f)"; fi
+        fix="$back; then erase what this run put on ${dev} ($erase), and run this again with $again: the data moves from that disk onto it";;
     esac
     warn "what goes onto ${dev%.new} is the copy of Dawn's data on the SD card under $DATA_MP, as Dawn last left it there (${when:-when the data moved off the card}): what was changed on a disk of its own since the data moved off the card${moved:+ ($moved)} is not in it, and an alarm deleted there since is back" \
-         "should a disk that Dawn's data was on since then still be readable, and its data be wanted instead of this copy's: put that disk's line back in /etc/fstab, in place of the one this run writes for ${dev%.new} (the file as it was is kept in /etc/fstab.dawn-bak; a line taken out before, in /etc/fstab.dawn-keep), connect that disk and reboot; then $erase, and run this again with $again: the data moves from that disk onto it. Otherwise a backup saved since then (Settings → Backup) can be restored once Dawn runs, and puts its data in place of this copy's"
+         "should a disk that Dawn's data was on since then still be readable, and its data be wanted instead of this copy's: $fix. Otherwise a backup saved since then (Settings → Backup) can be restored once Dawn runs, and puts its data in place of this copy's"
   fi
   echo "copying Dawn's data (alarms, presets, stations) from $from onto $dev"
   # (what of Dawn's is there: the lost+found at the top of a device in use is no part of it)
@@ -1062,9 +1072,9 @@ bring_up_fstab_data() {
   return 0
 }
 # lost_disk_way <where the copy goes>: what taking out the line for a disk that is lost means. The copy on the SD card
-# is as old as the day the data moved onto that disk, and nothing in it says so: said here, where it is chosen.
+# is as Dawn last left it there, and nothing in it says so: said here, where it is chosen.
 lost_disk_way() {
-  echo "If that disk is lost: take its line out of /etc/fstab and run this again. Dawn's data is then the copy on the SD card under $DATA_MP, as old as the day the data moved onto that disk (what was changed since is lost, and an alarm deleted since is back), and that is what goes onto $1; a backup saved since (Settings → Backup) can be restored once Dawn runs"
+  echo "If that disk is lost: take its line out of /etc/fstab and run this again. Dawn's data is then the copy on the SD card under $DATA_MP, as Dawn last left it there (what was changed on that disk is lost, and an alarm deleted there is back), and that is what goes onto $1; a backup saved since (Settings → Backup) can be restored once Dawn runs"
 }
 # uuid_alone <uuid> <device>: the run stops when another disk carries the same UUID (a copy made with dd, say)
 uuid_alone() {
@@ -1102,7 +1112,7 @@ data_device() {
   if [ -n "$cur" ]; then
     if [ "$(readlink -f "$cur")" = "$real" ]; then echo "$DATA_MP is already mounted from $DATA_DEVICE"; return 0; fi
     # Dawn's data is on another device: it moves, copied from that device as it is now. (The copy on the SD card under
-    # it is as old as the day the data first moved off the card: copied instead, it would lose everything since.)
+    # it is as Dawn last left it on the card: copied instead, it would lose everything since.)
     from="$(src_name "$cur")"
     echo "Dawn's data is on $from now: it is copied onto $DATA_DEVICE, which $DATA_MP is then mounted from instead"
   fi

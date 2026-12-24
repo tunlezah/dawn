@@ -170,7 +170,7 @@ def test_the_sd_cards_copy_is_worked_on_in_a_copy_while_the_data_disk_is_away(tm
     away = "its data disk (UUID=x) is not mounted"
     db = Database(sd / "dawn.db", away=away, work_dir=run)
     assert db.mode == "away" and not db.degraded and db.away == away and db.work_path == run / "dawn.db"
-    assert db.open_error == f"{away}: Dawn runs on a copy of the copy on the SD card under it, as old as the day the data moved off the card"
+    assert db.open_error == f"{away}: Dawn runs on a copy of the copy on the SD card under it, as Dawn last left it there"
     assert db.keeps == "until Dawn's data disk is back, or the Pi restarts"
     assert db.get("audio.volume") == 33  # from the -wal
     with db.session() as s:
@@ -332,7 +332,7 @@ async def test_dawn_core_rings_the_old_copy_and_takes_changes_while_its_disk_is_
             assert [a["label"] for a in state["alarms"]["items"]] == ["old copy 1"] and state["alarms"]["next"]["label"] == "old copy 1"
             assert state["alarms"]["degraded"]  # the face keeps the next alarm it heard of before, and rings it too
             reason = (f"its data disk, UUID=feed-0001, was not mounted at {data} when dawn-core started: Dawn runs on a copy of the copy on the SD "
-                      "card under it, as old as the day the data moved off the card")
+                      "card under it, as Dawn last left it there")
             assert state["alarms"]["degraded_reason"] == reason and state["system"]["storage_error"] == reason
             assert state["system"]["storage_lasts"] == "until Dawn's data disk is back, or the Pi restarts"
             # changes work (the sceptic, round Q: each was a 500): the old alarm switched off, a new one set
@@ -368,7 +368,9 @@ async def test_dawn_core_rings_the_old_copy_and_takes_changes_while_its_disk_is_
             checks = {x["id"]: x for x in diag.json()["checks"]}
             away = checks["system.database"]
             assert away["status"] == "fail" and "it was not mounted when dawn-core started. Until dawn-core starts with it mounted, it runs on a copy of the copy of its database" in away["detail"]
-            assert "its alarms ring as they were that day (one deleted since can ring: switch it off, skip it or delete it, here or on the face" in away["detail"]
+            # (as Dawn last left that copy, not "that day": the sceptic, round W, a run on the card since made it newer)
+            assert ("as Dawn last left it there (the day the data moved off the card, or a run on the card since), made in memory: its alarms ring "
+                    "as they were then (one deleted on the disk since can ring: switch it off, skip it or delete it, here or on the face") in away["detail"], away["detail"]
             assert "alarms, presets and stations, the volume, the brightness and a leave changed now last until the disk is back or the Pi restarts (its database on the SD card is not written)" in away["detail"]
             assert away["hint"].startswith("The face also rings the next alarm it remembers, where there is a panel. Connect the disk and reboot")
             assert "system.db_writes" not in checks and not any("Could not run" in x.get("detail", "") for x in checks.values())  # it all runs
@@ -680,10 +682,11 @@ async def test_every_change_the_person_makes_while_away_is_told_to_the_face(tmp_
             assert (await c.get("/api/state")).json()["alarms"]["changed_away"] == changed
 
 
-def test_the_away_copy_and_its_growth_take_three_eighths_of_what_is_free_and_its_log_is_kept_short(tmp_path: Path, monkeypatch) -> None:
+def test_the_away_copy_and_its_growth_take_three_eighths_of_what_is_free_and_it_keeps_a_rollback_journal(tmp_path: Path, monkeypatch) -> None:
     """The sceptic, round T (MC4, MC5): the limit set by what is free, and the bounds on the write-ahead log, could each
     be taken out with no test noticing. Here 4 MiB free: the copy is made, and it and what it may grow by take three
-    eighths of that (security review, round V: a log as large again); the log is checkpointed and cut back at 1 MiB."""
+    eighths of that (security review, round V: a journal as large again); it keeps a rollback journal, not a write-ahead
+    log (security review and the sceptic, round W)."""
     sd = tmp_path / "sd"
     sd.mkdir()
     seed_sd_copy(sd / "dawn.db")
@@ -697,14 +700,13 @@ def test_the_away_copy_and_its_growth_take_three_eighths_of_what_is_free_and_its
     monkeypatch.setattr(engine.os, "statvfs", lambda p: Little(real(p)))
     db = Database(sd / "dawn.db", away="away for the test", work_dir=tmp_path / "work")
     bound = json.loads((tmp_path / "work" / "copied-from.json").read_text())["bound"]
-    assert db.mode == "away" and bound == 4 * 1024 * 1024 * 3 // 8 - engine.AWAY_LOG, (bound, size)
+    assert db.mode == "away" and bound == 4 * 1024 * 1024 * 3 // 8 - engine.AWAY_SLACK, (bound, size)
     with db.engine.connect() as conn:
         page = conn.exec_driver_sql("PRAGMA page_size").fetchone()[0]
         assert conn.exec_driver_sql("PRAGMA max_page_count").fetchone()[0] == bound // page
-        assert conn.exec_driver_sql("PRAGMA journal_size_limit").fetchone()[0] == engine.AWAY_LOG
-        assert conn.exec_driver_sql("PRAGMA wal_autocheckpoint").fetchone()[0] * page == engine.AWAY_LOG
-    # and with 4 MiB free, a copy of more than 0.25 MiB is not made (1.5 MiB, less the log's 0.25 MiB, and the 1 MiB it
-    # may at least grow by)
+        assert conn.exec_driver_sql("PRAGMA journal_mode").fetchone()[0] == "truncate"
+    # and with 4 MiB free, a copy of more than 0.25 MiB is not made (1.5 MiB, less the journal's 0.25 MiB, and the 1 MiB
+    # it may at least grow by)
     (sd / "dawn.db-wal").write_bytes(b"\0" * (256 * 1024 - size + 1))
     assert Database(sd / "dawn.db", away="away for the test", work_dir=tmp_path / "work2").mode == "memory"
     (sd / "dawn.db-wal").write_bytes(b"\0" * (256 * 1024 - size))
@@ -755,7 +757,7 @@ def test_a_copy_of_weeks_of_history_is_made_on_a_pi_zero(tmp_path: Path, monkeyp
     monkeypatch.setattr(engine.os, "statvfs", lambda p: PiZero(real(p)))
     db = Database(sd / "dawn.db", away="away for the test", work_dir=tmp_path / "work")
     bound = json.loads((tmp_path / "work" / "copied-from.json").read_text())["bound"]
-    assert db.mode == "away" and bound == 41 * 1024 * 1024 * 3 // 8 - engine.AWAY_LOG and bound - 14 * 1024 * 1024 > 1024 * 1024, bound
+    assert db.mode == "away" and bound == 41 * 1024 * 1024 * 3 // 8 - engine.AWAY_SLACK and bound - 14 * 1024 * 1024 > 1024 * 1024, bound
     (sd / "dawn.db-wal").write_bytes(b"\0" * (14 * 1024 * 1024 + 256 * 1024 - size))
     db = Database(sd / "dawn.db", away="away for the test", work_dir=tmp_path / "work2")
     assert db.mode == "memory" and "is 14.2 MiB, more than may be copied into memory (14.1 MiB at most there" in (db.open_error or ""), db.open_error
@@ -822,12 +824,12 @@ def test_a_batch_of_a_prune_is_2000_rows(tmp_path: Path, monkeypatch) -> None:
     assert History(db).prune(30) == 4001 and len(opened) == 3
 
 
-def test_the_copy_and_its_log_leave_a_quarter_of_what_is_free(tmp_path: Path, monkeypatch) -> None:
+def test_the_copy_and_its_journal_leave_a_quarter_of_what_is_free(tmp_path: Path, monkeypatch) -> None:
     """Security review, round V: the copy mostly history from before the data moved off the card, which the prune at
     start frees, and then one change as large as what that freed and the growth: its write-ahead log took that much
-    again beside the file, and /run stayed full for the rest of the boot. One change makes file and log as large as
-    they get (SQLite puts a page in the log once in a transaction): the two together take three quarters of what is
-    free at most (a little more: the log's frame headers, and its index)."""
+    again beside the file, and /run stayed full for the rest of the boot. Round W: the copy keeps a rollback journal,
+    which holds the pages one change changes, once, and is emptied as it commits; the file is bound. After the largest
+    change the copy allows, there is no write-ahead log, the journal is empty, and the file is within its bound."""
     import sqlite3
     from datetime import UTC, datetime, timedelta
 
@@ -862,12 +864,12 @@ def test_the_copy_and_its_log_leave_a_quarter_of_what_is_free(tmp_path: Path, mo
     with db.engine.connect() as conn:
         page, most, pages, unused = (conn.exec_driver_sql(f"PRAGMA {p}").fetchone()[0] for p in ("page_size", "max_page_count", "page_count", "freelist_count"))
     db.set("filler", "x" * ((most - pages + unused) * page - 64 * 1024))  # one change: what the prune freed, and the growth
-    with db.engine.connect() as conn:
-        conn.exec_driver_sql("PRAGMA wal_checkpoint(PASSIVE)").fetchone()  # (what the change's commit does: into the file)
     files = {f.name: f.stat().st_size for f in work.iterdir() if f.name.startswith("dawn.db")}
-    assert files["dawn.db"] >= (most - 24) * page and sum(files.values()) <= free * 3 // 4 + free // 100 + 64 * 1024, (files, free)
-    db.set("audio.volume", 50)  # and the next change is made, its log cut back
-    assert db.get("audio.volume") == 50 and (work / "dawn.db-wal").stat().st_size <= engine.AWAY_LOG + 64 * 1024
+    assert "dawn.db-wal" not in files and "dawn.db-shm" not in files and files.get("dawn.db-journal", 0) == 0, files
+    assert (most - 24) * page <= files["dawn.db"] <= most * page, (files, most * page)
+    db.set("audio.volume", 50)  # and the next change is made
+    assert db.get("audio.volume") == 50 and not (work / "dawn.db-wal").exists()
+
 
 
 async def test_what_an_older_dawn_core_kept_beside_the_copy_is_read(tmp_config: Path, tmp_path: Path, monkeypatch, caplog) -> None:
@@ -908,6 +910,9 @@ async def test_what_an_older_dawn_core_kept_beside_the_copy_is_read(tmp_config: 
     kept.write_text(json.dumps({"base": {str(first["id"]): 5}, "changed": [first["id"]]}))
     told = await run(("second", ""))
     assert [(x["id"], x["at"]) for x in told] == [(second["id"], second["next_at"])] and told[0]["created"], told
+    # one whose numbers are no ids (Infinity: an OverflowError went by; security review, round W): made again
+    kept.write_text('{"base": {"1": [null, null]}, "changed": [Infinity]}')
+    assert await run() == [] and json.loads(kept.read_text())["changed"] == []
     # one that cannot be read: made again, and said once
     kept.write_text("{not json")
     caplog.clear()
@@ -922,6 +927,7 @@ async def test_an_alarm_is_named_by_when_it_was_made_which_an_edit_and_a_restore
     round V: a restore made it new, and switched off on the SD card's copy while the disk was away, the alarm still
     rang from the face)."""
     import asyncio
+    from datetime import datetime, timedelta, timezone
 
     app = create_app(ConfigManager(tmp_config, poll_s=10))
     async with app.router.lifespan_context(app):
@@ -939,6 +945,14 @@ async def test_an_alarm_is_named_by_when_it_was_made_which_an_edit_and_a_restore
             assert (await c.post("/api/system/restore", json=backup)).status_code == 200
             restored = (await c.get("/api/state")).json()["alarms"]["next"]
             assert restored["id"] == first["id"] and restored["created"] == first["created"], (first, restored)
+            # one written with no offset (by an install whose SQLModel is 0.0.44 or older), and one with another
+            # offset: the same instant, in UTC (the sceptic, round W: a restore refused the first whole)
+            for stamp in (first["created"][:26], (datetime.fromisoformat(first["created"]).astimezone(timezone(timedelta(hours=11)))).isoformat()):
+                for a in backup["db"]["alarms"]:
+                    a["created_at"] = stamp
+                r = await c.post("/api/system/restore", json=backup)
+                assert r.status_code == 200, r.text
+                assert (await c.get("/api/state")).json()["alarms"]["next"]["created"] == first["created"], stamp
             # one in a backup with no time of making (hand-made, or older): made now, as before
             for a in backup["db"]["alarms"]:
                 a.pop("created_at", None)
@@ -1002,3 +1016,44 @@ def test_the_copy_grows_by_16_mib_and_is_128_mib_at_most_however_much_is_free(tm
     db = Database(sd / "dawn.db", away="away for the test", work_dir=tmp_path / "work2")
     assert db.mode == "memory" and "is 129.0 MiB, more than may be copied into memory (128.0 MiB at most there" in (db.open_error or ""), db.open_error
     assert not list((tmp_path / "work2").glob("dawn.db*"))
+
+
+def test_a_reader_held_open_makes_a_change_to_the_copy_wait_and_nothing_grows(tmp_path: Path) -> None:
+    """Security review and the sceptic, round W: reads kept in flight (Diagnostics' history, the events) held the copy's
+    write-ahead log open, every change made meanwhile was appended to it, past the bound, and /run was full until a
+    reboot. The copy keeps a rollback journal: a change waits for the reader, and nothing grows meanwhile. A copy whose
+    tables are all in the card's -wal (a dawn-core stopped with SIGTERM) is read whole into the file as it is made."""
+    import sqlite3
+    import threading
+
+    sd = tmp_path / "sd"
+    sd.mkdir()
+    wal_only_copy(sd)
+    work = tmp_path / "work"
+    db = Database(sd / "dawn.db", away="away for the test", work_dir=work)
+    assert db.mode == "away" and not (work / "dawn.db-wal").exists(), sorted(f.name for f in work.iterdir())
+    with db.engine.connect() as conn:
+        assert conn.exec_driver_sql("PRAGMA journal_mode").fetchone()[0] == "truncate"
+    bound = json.loads((work / "copied-from.json").read_text())["bound"]
+    reader = sqlite3.connect(work / "dawn.db", check_same_thread=False, isolation_level=None)
+    reader.execute("BEGIN")
+    reader.execute("SELECT count(*) FROM kv").fetchone()  # (a read, held open until its transaction ends)
+    threading.Timer(1.0, lambda: reader.execute("COMMIT")).start()
+    sizes = []
+    for i in range(20):
+        db.set(f"filler {i}", "x" * (64 * 1024))
+        sizes.append(sum(f.stat().st_size for f in work.iterdir() if f.name.startswith("dawn.db")))
+    reader.close()
+    assert not (work / "dawn.db-wal").exists() and max(sizes) <= bound + 64 * 1024, (sizes, bound)
+    assert all(db.get(f"filler {i}") == "x" * (64 * 1024) for i in range(20))
+
+
+def test_a_copy_that_cannot_keep_a_rollback_journal_is_not_run_on(tmp_path: Path, monkeypatch) -> None:
+    """Security review and the sceptic, round W: the copy keeps a rollback journal (with a write-ahead log, reads kept in
+    flight let it grow until /run was full). One that cannot switch to it is not run on: memory, with why."""
+    sd = tmp_path / "sd"
+    sd.mkdir()
+    seed_sd_copy(sd / "dawn.db")
+    monkeypatch.setattr(engine, "AWAY_JOURNAL", "nonsense")  # (SQLite leaves the journal as it is for a mode it does not know)
+    db = Database(sd / "dawn.db", away="away for the test", work_dir=tmp_path / "work")
+    assert db.mode == "memory" and "its journal could not be made a rollback journal (it is" in (db.open_error or ""), db.open_error

@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 from contextlib import suppress
 from typing import Any
 
-from fastapi import APIRouter, Body, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ValidationError
 
@@ -27,7 +28,8 @@ async def get_backup(ctx: DawnContext = Depends(get_ctx)) -> JSONResponse:
 
 
 @router.post("/restore")
-async def post_restore(doc: dict[str, Any] = Body(...), ctx: DawnContext = Depends(get_ctx)) -> dict[str, Any]:
+async def post_restore(request: Request, ctx: DawnContext = Depends(get_ctx)) -> dict[str, Any]:
+    # (the body is read once the backup can be restored: one refused is not parsed; security review, round W)
     if ctx.db.mode != "rw":
         # the alarms, presets and stations would be kept only until dawn-core starts again, and the backup's settings
         # (config.yaml) for good: the two would not match (the sceptic, round O)
@@ -36,6 +38,12 @@ async def post_restore(doc: dict[str, Any] = Body(...), ctx: DawnContext = Depen
         raise HTTPException(409, f"Dawn cannot save its alarms, presets and stations for good right now ({ctx.db.open_error or 'its database is not writable'}): "
                                  f"restored now, {lasts}, and the backup's settings would stay for good. Put that right "
                                  "first (Settings → Diagnostics → System → Database says how), then restore.")
+    try:
+        doc = json.loads(await request.body())
+    except ValueError as e:
+        raise HTTPException(422, "that is not a backup of Dawn's: it is not JSON") from e
+    if not isinstance(doc, dict):
+        raise HTTPException(422, "that is not a backup of Dawn's")
     kept: list[str] = []  # settings that belong to the install: the backup's values for them are not taken
     try:
         counts = await backup.restore_backup(ctx, doc, kept=kept)

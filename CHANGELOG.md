@@ -48,15 +48,16 @@ end it still restarts Dawn's services and the ones around them, as every run did
   fstab line names the filesystem by UUID and has `nofail`, so a clock whose data partition has gone still boots, and
   Dawn starts (dawn-core and the DAB decoder wait for the partition at boot, up to 30 s, but do not need it) on a
   copy of the old copy on the SD card under the mount point, made in memory, while `/etc/fstab` names a partition
-  there: its alarms ring as they were the day the data moved off the card (one deleted since can ring, and can be
-  switched off; one added since does not), alarms, presets and stations, the volume, the brightness and a leave changed
+  there: its alarms ring as Dawn last left them there, the day the data moved off the card or a run on the card since
+  (one deleted on the partition since can ring, and can be switched off; one added there since does not), alarms, presets and stations, the volume, the brightness and a leave changed
   meanwhile last until the partition is back or the Pi restarts (the copy is bounded, and goes once Dawn runs on the
   partition again), and Dawn's database on the SD card is not changed, which would be hidden once the partition is
   back; the face also rings the next alarm it remembers, but not one switched off, skipped, moved or deleted meanwhile
   (a leave set meanwhile does not quiet it, as the leave setting says then), and the face, the web app and *Diagnostics
   → System → Database* say why and what to do. A PIN changed meanwhile ends the sessions made before, once the
-  partition is back too. The copy, what it may grow by and its write-ahead log take three quarters of what is free in
-  memory at most (one change can put the whole file in its log). With no copy there (a first install straight onto
+  partition is back too. The copy, what it may grow by and its journal take three quarters of what is free in memory
+  at most: it keeps a rollback journal, which holds what one change changes and is emptied as it commits, and a
+  change waits for a reader (with a write-ahead log, reads kept in flight let every change be appended to it). With no copy there (a first install straight onto
   the partition), or one too large for that (more than a week of *Diagnostics* history on a Pi Zero 2 W), nothing is
   known, only the face rings its one remembered alarm, and a clock without a panel rings nothing: said so too, with
   why. A restore of a backup keeps when each alarm was made, by which the face knows it. Taking the line out of `/etc/fstab` puts Dawn on the
@@ -245,10 +246,13 @@ end it still restarts Dawn's services and the ones around them, as every run did
 ### Security
 A review of this release looked at what the `dawn` user (the web server's account), a device on the network, or a
 value in `config.yaml` could make the root-run installer and updater do. What it found is fixed here:
-- **A request to dawn-core may send 1 MiB at most** (a backup to restore, 16 MiB), and must say its length: a larger
-  one is refused (413) before anything reads it, one sent in chunks too (411). One alarm with a label of 20 MiB was
-  one change to the database: with Dawn's data disk away, its log took what was left of `/run`, which `sudo`, logind
-  and the installer need, for the rest of the boot; and a body is held in memory whole as it is read.
+- **A request to dawn-core may send 64 KiB at most** (a backup to restore, 2 MiB, read only once it can be
+  restored), and must say its length: a larger one is refused (413) before anything reads it, one sent in chunks too
+  (411); a request's head may hold 16 KiB, a WebSocket message 64 KiB (not compressed), and some tens of connections
+  are served at once. One alarm with a label of 20 MiB was one change to the database: with Dawn's data disk away,
+  its log took what was left of `/run`, which `sudo`, logind and the installer need, for the rest of the boot; and a
+  body, a header or a WebSocket message was held in memory whole as it was read, and parsed (hundreds of MiB for one
+  of 16 MiB, with a PIN set too, for a header).
 - **Root no longer opens a path in the `dawn` user's directories** (`/etc/dawn`, `/var/lib/dawn`, `/opt/dawn`):
   a link the `dawn` user put at such a name would have been followed. `config.yaml` is made and edited as the `dawn`
   user (one that is a link, or not a file, stops the install with what to do), and so are the remembered output and

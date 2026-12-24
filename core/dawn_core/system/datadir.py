@@ -2,9 +2,10 @@
 
 The installer can put Dawn's data on a disk of its own (`--data-device`, `--data-image-mb`), mounted over the data
 directory by a line in /etc/fstab with `nofail`: a disk missing at boot (or slower than its 30 s, or failing its check
-at boot) does not stop the Pi. What is in the directory then is the copy on the SD card from the day the data moved off
-it. dawn-core works on a copy of the database in it, with its write-ahead log, made in memory (db/engine.py): its
-alarms ring as they were that day (one deleted since can ring, and can be switched off; one added since does not),
+at boot) does not stop the Pi. What is in the directory then is the copy on the SD card, as Dawn last left it there
+(the day the data moved off it, or a run on the card since). dawn-core works on a copy of the database in it, with its
+write-ahead log, made in memory (db/engine.py): its alarms ring as they were then (one deleted on the disk since can
+ring, and can be switched off; one added there since does not),
 what is changed lasts until the disk is back or the Pi restarts, and nothing on the SD card is written (what was
 changed there would be hidden, without a word, once the disk is mounted again). Without such a copy, it runs on an
 empty in-memory database. Either way the face also rings the next alarm it remembers, and the face, the web app and

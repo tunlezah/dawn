@@ -1358,8 +1358,10 @@ def test_dawn_is_started_when_its_data_is_away_and_says_what_rings(tmp_path: Pat
         if case == "away":
             # (the owner's choices after the sceptic's rounds O and Q: the old copy's alarms ring, and what is changed lasts
             # until the disk is back)
-            assert (said + f"it runs on a copy of its data on the SD card under {sd}, made in memory: its alarms ring as they were the day the "
-                    "data moved off the card (one deleted since can ring: switch it off from the phone or the face; one added since does not), "
+            # (as Dawn last left them there: the sceptic, round W, a run on the card since made the copy newer than the move)
+            assert (said + f"it runs on a copy of its data on the SD card under {sd}, made in memory: its alarms ring as Dawn last left them "
+                    "there, the day the data moved off the card or a run on the card since (one deleted on the disk since can ring: switch it off "
+                    "from the phone or the face; one added there since does not), "
                     "alarms, presets and stations, the volume, the brightness and a leave changed meanwhile last until the disk is back or the Pi restarts (Dawn's database on the SD card is not written), and "
                     "the face also rings the next alarm it remembers") in r.stdout, r.stdout
         else:
@@ -1371,8 +1373,9 @@ def test_dawn_is_started_when_its_data_is_away_and_says_what_rings(tmp_path: Pat
     else:
         assert starts == [] and "failures: 1" in r.stdout, r.stdout
         assert (f"ERROR: Dawn's data was on /dev/sdb1, and {sd} is not mounted now, nor named in /etc/fstab: dawn-core dawn-timed are left "
-                "stopped, so no alarm rings until it is. Started, Dawn would run on the copy on the SD card, which is as old as the day the data moved "
-                f"off it, and change it, and a reboot starts it so: with no line for {sd} in /etc/fstab, that copy is Dawn's data") in r.stdout
+                "stopped, so no alarm rings until it is. Started, Dawn would run on the copy on the SD card, as Dawn last left it there (what was "
+                f"changed on /dev/sdb1 is not in it), and change it, and a reboot starts it so: with no line for {sd} in /etc/fstab, that copy is "
+                "Dawn's data") in r.stdout
         # (a disk mounted there by hand had no line: a move off it whose mounts did not work puts back a file with none)
         assert (f"fix: before a reboot, give {sd} a line in /etc/fstab again: the one in /etc/fstab.dawn-bak (the file before this run changed "
                 f"it), if it has one; otherwise (a disk that was mounted there by hand) one like UUID=... {sd} ext4 defaults,nofail 0 2, "
@@ -1994,7 +1997,7 @@ def test_a_disk_named_by_uuid_or_label_is_only_ever_a_block_device(tmp_path: Pat
 def test_the_away_text_says_when_the_cards_copy_is_too_large_for_memory(tmp_path: Path) -> None:
     """The sceptic, round U: a copy larger than dawn-core copies into memory was said to ring its alarms, and dawn-core
     ran with none. Said before: Dawn runs without its data then, and why. The rule is db/engine.py's (security review,
-    round V: the copy, what it may grow by and its log in three quarters of what is free in /run): dawn.db and its -wal
+    rounds V and W: the copy, what it may grow by and its journal in three quarters of what is free in /run): dawn.db and its -wal
     counted, what is free in /run (not /), 128 MiB at most; and what dawn-core's own copy takes in /run now counts as
     free (the sceptic, round V: every run while dawn-core ran on its copy called that copy too large)."""
     data = tmp_path / "data"
@@ -2022,7 +2025,7 @@ def test_the_away_text_says_when_the_cards_copy_is_too_large_for_memory(tmp_path
     assert "it runs on a copy of its data on the SD card" in said(100 * 1048576)
     out = said(4 * 1048576)
     assert (f"it runs without its data (the copy on the SD card under {data} is 3.0 MiB, more than is copied into memory: 0.3 MiB at most "
-            "here, as the copy, what it may grow by and its log take no more than three quarters of what is free in /run): only the face "
+            "here, as the copy, what it may grow by and its journal take no more than three quarters of what is free in /run): only the face "
             "rings") in out, out
     # what is free in /run, not on /
     assert "it runs without its data" in said(4 * 1048576, root=1000 * 1048576)
@@ -2032,6 +2035,19 @@ def test_the_away_text_says_when_the_cards_copy_is_too_large_for_memory(tmp_path
     # is free as the copy is made (at a boot): 39 MiB, 13.4 MiB at most
     assert "is 12.0 MiB, more than is copied into memory: 10.0 MiB at most" in said(30 * 1048576, wal=9 * 1048576)
     assert "it runs on a copy of its data on the SD card" in said(30 * 1048576, held=9 * 1048576, wal=9 * 1048576)
+    # what else the dawn user puts there is not counted: a file of 1 MiB given 20 names, nor one not of the copy
+    # (security review, round W: each name of a file was counted, and the answer was the dawn user's to choose)
+    away.mkdir(exist_ok=True)
+    for f in away.iterdir():
+        f.unlink()
+    (away / "dawn.db").write_bytes(b"\1" * 1048576)
+    for i in range(20):
+        os.link(away / "dawn.db", away / f"dawn.db-x{i}")
+    (away / "other").write_bytes(b"\1" * 9 * 1048576)
+    env = stand_ins(tmp_path, df='printf "Avail\\n%s\\n" 31457280')
+    (data / "dawn.db-wal").write_bytes(b"\0" * 9 * 1048576)
+    r = run_part(PART_HEAD.format(lib=LIB, mp=data) + f"AWAY_DIR={away}\n" + install_fns("away_runs_on") + "away_runs_on\n", env)
+    assert "is 12.0 MiB, more than is copied into memory: 10.0 MiB at most" in r.stdout, r.stdout
     # 128 MiB at most, however much is free
     assert "is 129.0 MiB, more than is copied into memory: 128.0 MiB at most" in said(4096 * 1048576, db=129 * 1048576)
     assert "it runs on a copy of its data on the SD card" in said(4096 * 1048576, db=127 * 1048576)
@@ -2119,9 +2135,12 @@ def test_copying_the_sd_cards_copy_after_a_move_says_how_old_it_is(tmp_path: Pat
         (tmp_path / "elsewhere").write_text("")
         (sd / ".dawn-moved-off").symlink_to(tmp_path / "elsewhere")
     moving, in_fstab = ("1" if case == "a move off a disk" else "0"), ("1" if case == "the line names it" else "0")
+    # (the disk by a name that stays its own: a link in by-id; security review, round W)
+    (tmp_path / "disk" / "by-id").mkdir(parents=True)
+    (tmp_path / "disk" / "by-id" / "usb-Some_Disk_0123-0:0-part1").symlink_to("/dev/sdc1")
     script = (PART_HEAD.format(lib=LIB, mp=sd) + install_fns("warn") + f'dev=/dev/sdc1 moving={moving} in_fstab={in_fstab} MOVED_OFF=.dawn-moved-off\n'
-              + block.replace("/etc/fstab", str(etc / "fstab")) + 'echo "warnings: ${#WARNINGS[@]}"\n')
-    r = run_part(script, stand_ins(tmp_path))
+              + f'DISK_BY="{tmp_path / "disk"}"\n' + block.replace("/etc/fstab", str(etc / "fstab")) + 'echo "warnings: ${#WARNINGS[@]}"\n')
+    r = run_part(script, stand_ins(tmp_path, blkid='[ "${*: -1}" = /dev/sdc1 ] && echo 0a1b2c3d-4e5f-6789-abcd-ef0123456789'))
     assert r.returncode == 0 and f"warnings: {int(said)}" in r.stdout, r.stdout
     if said:
         newest = [f for f in (sd / "dawn.db-wal", sd / "dawn.db") if f.exists()]
@@ -2134,18 +2153,24 @@ def test_copying_the_sd_cards_copy_after_a_move_says_how_old_it_is(tmp_path: Pat
                 f"changed on a disk of its own since the data moved off the card{moved} is not in it, and an alarm deleted there since is back") in r.stdout, r.stdout
         # the fix as it can be followed once this run has put the copy on the disk, and its line in /etc/fstab (the
         # sceptic, round V: followed as it was said before, nothing moved, or the disk, holding the copy, was refused)
+        # ... and what is erased after the reboot by its filesystem's UUID, the disk named then by a name that stays its
+        # own (security review, round W: kernel names can swap once a second disk is connected, and the disk with the
+        # newer data would have been erased)
         assert ("should a disk that Dawn's data was on since then still be readable, and its data be wanted instead of this copy's: put that "
-                f"disk's line back in {etc / 'fstab'}, in place of the one this run writes for /dev/sdc1 (the file as it was is kept in "
+                f"disk's line back in {etc / 'fstab'}, in place of the one for /dev/sdc1 in it (the file before a run changed it is kept in "
                 f"{etc / 'fstab.dawn-bak'}; a line taken out before, in {etc / 'fstab.dawn-keep'}), connect that disk and reboot; then erase "
-                "/dev/sdc1 (sudo wipefs -a /dev/sdc1: what is on it is this copy), and run this again with --data-device /dev/sdc1: the data "
-                "moves from that disk onto it. Otherwise a backup saved since then (Settings → Backup) can be restored once Dawn runs, and "
-                "puts its data in place of this copy's") in r.stdout, r.stdout
+                "what this run put on /dev/sdc1 (sudo wipefs -a /dev/disk/by-uuid/0a1b2c3d-4e5f-6789-abcd-ef0123456789: the filesystem on "
+                "/dev/sdc1 now, which holds this copy, named by its UUID, as a disk's kernel name can change at a reboot), and run this again "
+                f"with --data-device {tmp_path / 'disk' / 'by-id' / 'usb-Some_Disk_0123-0:0-part1'}: the data moves from that disk onto it. "
+                "Otherwise a backup saved since then (Settings → Backup) can be restored once Dawn runs, and puts its data in place of this "
+                "copy's") in r.stdout, r.stdout
     assert "note: what goes onto" not in r.stdout, r.stdout
 
 
-def test_the_copy_age_fix_for_an_image_removes_the_image_and_asks_for_one_again(tmp_path: Path) -> None:
-    """The sceptic, round V: the fix said to run again with --data-device; for Dawn's image (--data-image-mb) that is
-    the image removed, and asked for again at its size."""
+def test_the_copy_age_fix_for_an_image_goes_back_to_the_disk(tmp_path: Path) -> None:
+    """The sceptic, round V: the fix said to run again with --data-device. Round W: for Dawn's image it said to remove
+    the image and ask for one again, which does nothing while a disk is mounted there (data_image): Dawn runs on the
+    disk again, and the image can go. And with no UUID and no lasting name for a disk, what to check first."""
     text = INSTALL.read_text()
     start = text.index("  # The copy on the SD card is Dawn's data only until the data first moves off the card.")
     block = text[start:text.index("\n  fi\n", start) + 6]
@@ -2156,9 +2181,19 @@ def test_the_copy_age_fix_for_an_image_removes_the_image_and_asks_for_one_again(
               + 'stat() { [ "$*" = "-c %s -- /var/dawn-data.img.new" ] && echo 67108864; }\n' + block + 'echo "warnings: ${#WARNINGS[@]}"\n')
     r = run_part(script, stand_ins(tmp_path))
     assert r.returncode == 0 and "warnings: 1" in r.stdout, r.stdout
-    assert "what goes onto /var/dawn-data.img is the copy" in r.stdout and ("then remove the image (sudo rm /var/dawn-data.img: what is in it is "
-                                                                         "this copy), and run this again with --data-image-mb 64: the data moves "
-                                                                         "from that disk onto it") in r.stdout, r.stdout
+    assert "what goes onto /var/dawn-data.img is the copy" in r.stdout and ("put that disk's line back in /etc/fstab, in place of the one for "
+                                                                         "/var/dawn-data.img in it (the file before a run changed it is kept in "
+                                                                         "/etc/fstab.dawn-bak; a line taken out before, in /etc/fstab.dawn-keep), "
+                                                                         "connect that disk and reboot: Dawn runs on that disk's data again, and "
+                                                                         "the image, which holds this copy, can be removed then (sudo rm "
+                                                                         "/var/dawn-data.img). Otherwise") in r.stdout, r.stdout
+    assert "--data-image-mb" not in r.stdout
+    # a disk with no UUID said and no lasting name: what to check before erasing, and to name it as it is then
+    script = (PART_HEAD.format(lib=LIB, mp=sd) + install_fns("warn") + 'dev=/dev/sdq1 moving=0 in_fstab=0 MOVED_OFF=.dawn-moved-off\n'
+              + f'DISK_BY="{tmp_path / "nothing"}"\n' + block + 'echo "warnings: ${#WARNINGS[@]}"\n')
+    r = run_part(script, stand_ins(tmp_path, blkid="exit 2"))
+    assert ("then erase what this run put on /dev/sdq1 (sudo wipefs -a /dev/sdq1, once lsblk -f shows that /dev/sdq1 is still the disk this copy "
+            "went onto), and run this again with --data-device and that disk's name then (lsblk -f)") in r.stdout, r.stdout
 
 
 def test_a_line_for_a_disk_that_is_not_mounted_says_what_taking_it_out_means(tmp_path: Path) -> None:
@@ -2176,8 +2211,8 @@ def test_a_line_for_a_disk_that_is_not_mounted_says_what_taking_it_out_means(tmp
     r = run_part(script, stand_ins(tmp_path))
     assert r.returncode == 0 and r.stdout.strip() == (
         "If that disk is lost: take its line out of /etc/fstab and run this again. Dawn's data is then the copy on the SD card under "
-        "/var/lib/dawn, as old as the day the data moved onto that disk (what was changed since is lost, and an alarm deleted since is "
-        "back), and that is what goes onto /dev/sdc1; a backup saved since (Settings → Backup) can be restored once Dawn runs"), r.stdout
+        "/var/lib/dawn, as Dawn last left it there (what was changed on that disk is lost, and an alarm deleted there is back), and that is "
+        "what goes onto /dev/sdc1; a backup saved since (Settings → Backup) can be restored once Dawn runs"), r.stdout
 
 
 def test_a_data_device_with_the_uuid_of_dawns_own_image_is_given_a_uuid_of_its_own(tmp_path: Path) -> None:

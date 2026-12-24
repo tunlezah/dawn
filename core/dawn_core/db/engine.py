@@ -10,9 +10,10 @@ When Dawn's data is on a disk that is not mounted (`away`), the file here is
 the SD card's old copy (system/datadir.py). Dawn works on a copy of it, with
 its write-ahead log (what a stopped dawn-core leaves holds its newest changes,
 or every table, only there), made in the runtime directory: in memory, kept
-until the Pi restarts. Its alarms ring as they were the day the data moved
-off the card; what is changed lasts until the disk is back or the Pi
-restarts; nothing on the SD card, nor on the disk, is written.
+until the Pi restarts. Its alarms ring as Dawn last left them on the SD card
+(the day the data moved off it, or a run on the card since); what is changed
+lasts until the disk is back or the Pi restarts; nothing on the SD card, nor
+on the disk, is written.
 
 An in-memory database exists only on its connection: it is one connection,
 shared by every thread (Diagnostics and its history run in threads of their
@@ -59,7 +60,8 @@ MIB = 1024 * 1024
 AWAY_COPY_MAX = 128 * MIB  # the largest copy made
 AWAY_GROWTH = 16 * MIB  # how much it may grow, at most
 AWAY_MIN_GROWTH = 1 * MIB  # and at least: a copy with no room for that is not made
-AWAY_LOG = MIB // 4  # its write-ahead log, between checkpoints (deletes are made in batches: prune_in_batches)
+AWAY_SLACK = MIB // 4  # what its journal adds to the pages it holds (a header; 8 bytes a page), with room to spare
+AWAY_JOURNAL = "truncate"  # a rollback journal, emptied as each change commits (Database._open)
 PRUNE_BATCH = 2000  # rows deleted in one transaction
 
 
@@ -133,7 +135,7 @@ class Database:
 
     def _away(self, away: str, work_dir: Path | None) -> None:
         """Dawn's data disk away. The SD card's copy is copied, with its write-ahead log, into `work_dir` and opened
-        there as Dawn's database: its alarms ring as they were the day the data moved off the card (the owner's choice
+        there as Dawn's database: its alarms ring as Dawn last left them on the SD card (the owner's choice
         after the sceptic's round-O review: rather than none but the face's one remembered alarm, and on a clock without
         a panel, none), and what is changed on it lasts until the disk is back or the Pi restarts (the owner's choice
         after round Q: refused, an old alarm could be neither switched off nor skipped). The copy is read as a rw open
@@ -147,12 +149,15 @@ class Database:
                 if work_dir is None:
                     raise OSError("no runtime directory to make a copy in")
                 work, bound = self._working_copy(work_dir)
-                with sqlite3.connect(work) as c:  # its -wal read in; a copy that opens and is not Dawn's is not taken
+                c = sqlite3.connect(work)  # a copy that opens and is not Dawn's is not taken
+                try:
                     c.execute("SELECT 1 FROM kv, alarm, preset LIMIT 0").fetchall()
+                finally:
+                    c.close()
                 self.engine = self._open(f"sqlite:///{work}", create=True, max_bytes=bound)
                 self.mode, self.work_path = "away", work
                 self.keeps = "until Dawn's data disk is back, or the Pi restarts"
-                self.open_error = f"{away}: Dawn runs on a copy of the copy on the SD card under it, as old as the day the data moved off the card"
+                self.open_error = f"{away}: Dawn runs on a copy of the copy on the SD card under it, as Dawn last left it there"
                 log.critical("%s is copied to %s and run on: %s", self.path, work, away)
                 return
             except AwayTooLarge as e:
@@ -173,10 +178,11 @@ class Database:
         have changed since: their sizes and times are kept beside the copy), and how large it may grow. That is in
         memory (/run), which the rest of the system needs too (sudo, logind, the installer). The copy and what it may
         grow by (16 MiB at most, 1 MiB at least) take no more than three eighths of what is free there as it is made,
-        less AWAY_LOG (the copy 128 MiB at most): one change can put every page of the file in its write-ahead log
-        (once: SQLite puts a page there once in a transaction), after what is left there of the changes before it
-        (AWAY_LOG at most: it goes back into the file then), and the log goes back into the file only when the file has
-        room to grow; so file and log together take three quarters of what is free at most, and a quarter is left. Set as it is made, the same at every start in that boot (security review, rounds S and T:
+        less AWAY_SLACK (the copy 128 MiB at most). It keeps a rollback journal, not a write-ahead log: a change
+        journals the pages it changes, once, and the journal is emptied as it commits; a reader makes a change wait,
+        not the journal grow. So file and journal together take three quarters of what is free at most, and a quarter
+        is left (security review and the sceptic, round W: with a write-ahead log, reads kept in flight held it open,
+        and every change made meanwhile was appended to it, past the bound, until /run was full for the boot). Set as it is made, the same at every start in that boot (security review, rounds S and T:
         changes from the LAN, with no PIN set, filled /run; the bound, taken afresh at each start, grew by 4 MiB at
         each; a card's copy of 64 MiB filled it as it was copied. The sceptic, round U: a quarter of what is free
         refused a copy with two weeks of Diagnostics history on a Pi Zero 2 W, and no alarm rang. Security review,
@@ -208,11 +214,11 @@ class Database:
         st = os.statvfs(work_dir)
         free = st.f_bavail * st.f_frsize
         size = sum(s[0] for s in stamps if s)
-        room = free * 3 // 8 - AWAY_LOG  # (the copy and what it may grow by; a log as large again, and what was in it before)
+        room = free * 3 // 8 - AWAY_SLACK  # (the copy and what it may grow by; a journal as large again)
         most = min(AWAY_COPY_MAX, room - AWAY_MIN_GROWTH)
         if size > most:
             raise AwayTooLarge(f"the copy on the SD card under it is {size / MIB:.1f} MiB, more than may be copied into memory "
-                               f"({max(0, most) / MIB:.1f} MiB at most there: the copy, what it may grow by and its log take no "
+                               f"({max(0, most) / MIB:.1f} MiB at most there: the copy, what it may grow by and its journal take no "
                                "more than three quarters of what is free)")
         bound = size + min(AWAY_GROWTH, room - size)
         try:
@@ -273,12 +279,18 @@ class Database:
             cur = dbapi_conn.cursor()
             pragmas = ["PRAGMA journal_mode=WAL", "PRAGMA synchronous=NORMAL", "PRAGMA foreign_keys=ON"]
             if max_bytes is not None:
-                # (a bound on the file, set on every connection: SQLite keeps it per connection; a write past it fails
-                # as "database or disk is full", which Diagnostics shows. Its log is checkpointed at 1 MiB and cut back
-                # to that at the next write; a change logs what it writes, so deletes are made in batches)
+                # the copy worked on while Dawn's data disk is away (_working_copy): a rollback journal (a copy made
+                # by an older dawn-core in this boot is switched to one here), and a bound on the file, set on every
+                # connection: SQLite keeps it per connection; a write past it fails as "database or disk is full",
+                # which Diagnostics shows. A change journals what it changes, so deletes are made in batches
                 page = cur.execute("PRAGMA page_size").fetchone()[0] or 4096
-                pragmas += [f"PRAGMA max_page_count={max(1, max_bytes // page)}", f"PRAGMA wal_autocheckpoint={max(1, AWAY_LOG // page)}",
-                            f"PRAGMA journal_size_limit={AWAY_LOG}"]
+                # (the card's -wal goes into the file as the first connection switches; one that cannot switch is not
+                # run on, as its log could fill /run: Dawn runs with no data then, and says why)
+                mode = cur.execute(f"PRAGMA journal_mode={AWAY_JOURNAL}").fetchone()[0]
+                if mode != AWAY_JOURNAL:
+                    cur.close()
+                    raise sqlite3.OperationalError(f"its journal could not be made a rollback journal (it is {mode})")
+                pragmas = ["PRAGMA synchronous=NORMAL", "PRAGMA foreign_keys=ON", f"PRAGMA max_page_count={max(1, max_bytes // page)}"]
             for pragma in pragmas:
                 try:
                     cur.execute(pragma)

@@ -146,7 +146,7 @@ def _away_read(f: Path) -> tuple[dict[int, tuple[str | None, str | None]], set[i
     try:
         base = {int(k): entry(v) for k, v in kept["base"].items()}
         changed = {int(i) for i in kept.get("changed") or []}
-    except (KeyError, TypeError, ValueError, AttributeError) as e:
+    except (KeyError, TypeError, ValueError, AttributeError, OverflowError) as e:  # (Infinity: security review, round W)
         log.warning("which alarms the SD card's copy had is not kept as this dawn-core keeps it (%s): made again from the copy "
                     "as it is now", e)
         return None

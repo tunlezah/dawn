@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 
 from sqlmodel import delete, select
@@ -76,9 +76,14 @@ async def restore_backup(ctx: DawnContext, doc: dict[str, Any], *, kept: list[st
                 made = r.pop("created_at", None)
                 if isinstance(made, str):
                     try:
-                        r["created_at"] = datetime.fromisoformat(made)
+                        when = datetime.fromisoformat(made)
                     except ValueError:
-                        pass
+                        when = None
+                    if when is not None:
+                        # as Dawn keeps it, in UTC: a backup from an install whose SQLModel wrote it with no offset (up
+                        # to 0.0.44) says UTC so; a newer one refuses a time with none (the sceptic, round W: such a
+                        # backup was refused whole)
+                        r["created_at"] = when.replace(tzinfo=UTC) if when.tzinfo is None else when.astimezone(UTC)
                 s.add(model(**r))
             counts[name] = len(rows)
         kv = doc.get("db", {}).get("kv")
